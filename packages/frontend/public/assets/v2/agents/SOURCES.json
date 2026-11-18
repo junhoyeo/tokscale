@@ -425,6 +425,14 @@
       "readme_row": "Raven",
       "retrieved": "2026-11-25",
       "note": "Rasterized the released SVG to PNG. See raven-LICENSE.txt."
+    },
+    "client-empryo.webp": {
+      "clients": [
+        "empryo"
+      ],
+      "source": ".github/assets/client-empryo.png",
+      "readme_row": "Empryo",
+      "retrieved": "2026-11-18"
     }
   }
 }
