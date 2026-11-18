@@ -1284,6 +1284,7 @@ pub enum ClientFilter {
     Qoder,
     Capy,
     Raven,
+    Empryo,
     Synthetic,
 }
 
@@ -1357,6 +1358,7 @@ impl ClientFilter {
             Self::Qoder => "qoder",
             Self::Capy => "capy",
             Self::Raven => "raven",
+            Self::Empryo => "empryo",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1433,6 +1435,7 @@ impl ClientFilter {
             Self::Qoder => Some(ClientId::Qoder),
             Self::Capy => Some(ClientId::Capy),
             Self::Raven => Some(ClientId::Raven),
+            Self::Empryo => Some(ClientId::Empryo),
             Self::Synthetic => None,
         }
     }
@@ -1505,6 +1508,7 @@ impl ClientFilter {
             ClientId::Qoder => Self::Qoder,
             ClientId::Capy => Self::Capy,
             ClientId::Raven => Self::Raven,
+            ClientId::Empryo => Self::Empryo,
         }
     }
 
@@ -11747,6 +11751,23 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("tokscale warp"));
         assert!(warnings[0].contains("does not infer tokens from request counts"));
+    }
+
+    #[test]
+    fn client_filter_round_trips_empryo() {
+        assert_eq!(
+            ClientFilter::from_filter_str("empryo"),
+            Some(ClientFilter::Empryo)
+        );
+        assert_eq!(ClientFilter::Empryo.as_filter_str(), "empryo");
+        assert_eq!(
+            ClientFilter::Empryo.to_client_id(),
+            Some(tokscale_core::ClientId::Empryo)
+        );
+        assert_eq!(
+            ClientFilter::from_client_id(tokscale_core::ClientId::Empryo),
+            ClientFilter::Empryo
+        );
     }
 
     #[test]
