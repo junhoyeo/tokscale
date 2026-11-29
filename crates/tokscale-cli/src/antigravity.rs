@@ -75,7 +75,7 @@ static HTTPS_RPC_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 #[cfg(not(target_os = "windows"))]
 static HTTPS_RPC_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-static RPC_TRANSPORT: OnceLock<Mutex<HashMap<u16, RpcTransport>>> = OnceLock::new();
+static RPC_TRANSPORT: OnceLock<Mutex<HashMap<u16, (u32, RpcTransport)>>> = OnceLock::new();
 
 /// Which transport an Antigravity RPC port has already answered on.
 ///
@@ -92,19 +92,20 @@ enum RpcTransport {
     Https,
 }
 
-fn rpc_transport_cache() -> &'static Mutex<HashMap<u16, RpcTransport>> {
+fn rpc_transport_cache() -> &'static Mutex<HashMap<u16, (u32, RpcTransport)>> {
     RPC_TRANSPORT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// A poisoned lock only means some other thread panicked mid-update; the cache
 /// is an optimization, so treat that as "unknown" rather than propagating.
-fn cached_rpc_transport(port: u16) -> Option<RpcTransport> {
-    rpc_transport_cache().lock().ok()?.get(&port).copied()
+fn cached_rpc_transport(pid: u32, port: u16) -> Option<RpcTransport> {
+    let (cached_pid, transport) = rpc_transport_cache().lock().ok()?.get(&port).copied()?;
+    (cached_pid == pid).then_some(transport)
 }
 
-fn remember_rpc_transport(port: u16, transport: RpcTransport) {
+fn remember_rpc_transport(pid: u32, port: u16, transport: RpcTransport) {
     if let Ok(mut cache) = rpc_transport_cache().lock() {
-        cache.insert(port, transport);
+        cache.insert(port, (pid, transport));
     }
 }
 
@@ -1266,7 +1267,7 @@ pub fn detect_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
     for candidate in candidates {
         let ports = candidate_probe_ports(&candidate, find_listening_ports(candidate.pid)?);
         for port in ports {
-            if probe_heartbeat(port, &candidate.csrf_token) {
+            if probe_heartbeat(candidate.pid, port, &candidate.csrf_token) {
                 connections.push(AntigravityConnection {
                     pid: candidate.pid,
                     port,
@@ -1682,10 +1683,10 @@ fn parse_port_from_line(line: &str) -> Option<u16> {
     None
 }
 
-fn probe_heartbeat(port: u16, csrf_token: &str) -> bool {
+fn probe_heartbeat(pid: u32, port: u16, csrf_token: &str) -> bool {
     // On a new port, a plaintext request makes TLS-only agy listeners log an
     // error in the user's terminal. Reuse a known transport across refreshes.
-    let transports = match cached_rpc_transport(port) {
+    let transports = match cached_rpc_transport(pid, port) {
         Some(RpcTransport::PlainHttp) => [RpcTransport::PlainHttp, RpcTransport::Https],
         _ => [RpcTransport::Https, RpcTransport::PlainHttp],
     };
@@ -1695,7 +1696,7 @@ fn probe_heartbeat(port: u16, csrf_token: &str) -> bool {
             RpcTransport::PlainHttp => probe_plain_http_heartbeat(port, csrf_token),
         };
         if answered {
-            remember_rpc_transport(port, transport);
+            remember_rpc_transport(pid, port, transport);
             return true;
         }
     }
@@ -2303,7 +2304,7 @@ fn rpc_request_with_deadline(
 ) -> Result<Value> {
     // A port already known to speak TLS will never answer plaintext, so the
     // plaintext leg here is pure latency — see [`RpcTransport`].
-    if cached_rpc_transport(connection.port) == Some(RpcTransport::Https) {
+    if cached_rpc_transport(connection.pid, connection.port) == Some(RpcTransport::Https) {
         return https_rpc_request(
             connection,
             method,
@@ -2320,12 +2321,12 @@ fn rpc_request_with_deadline(
         rpc_timeout_for_deadline(deadline)?,
     ) {
         Ok(value) => {
-            remember_rpc_transport(connection.port, RpcTransport::PlainHttp);
+            remember_rpc_transport(connection.pid, connection.port, RpcTransport::PlainHttp);
             Ok(value)
         }
         Err(http_err) => {
             if is_rpc_cap_error(&http_err) {
-                remember_rpc_transport(connection.port, RpcTransport::PlainHttp);
+                remember_rpc_transport(connection.pid, connection.port, RpcTransport::PlainHttp);
                 return Err(http_err);
             }
             let value = https_rpc_request(
@@ -2339,7 +2340,7 @@ fn rpc_request_with_deadline(
                     "HTTP RPC failed ({http_err:#}); HTTPS fallback also failed for Antigravity RPC {method}"
                 )
             })?;
-            remember_rpc_transport(connection.port, RpcTransport::Https);
+            remember_rpc_transport(connection.pid, connection.port, RpcTransport::Https);
             Ok(value)
         }
     }
@@ -4702,14 +4703,14 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_tries_tls_first_on_new_ports_then_reuses_working_plaintext() {
+    fn heartbeat_reuses_transport_only_for_the_same_process_and_port() {
         for _ in 0..2 {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             rpc_transport_cache().lock().unwrap().remove(&port);
             let (sent, received) = mpsc::channel();
             thread::spawn(move || {
-                for stream in listener.incoming().take(5) {
+                for stream in listener.incoming().take(8) {
                     let mut stream = stream.unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -4745,12 +4746,16 @@ mod tests {
                 }
             });
 
-            assert!(probe_heartbeat(port, "test-token"));
+            assert!(probe_heartbeat(1, port, "test-token"));
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
-            assert_eq!(cached_rpc_transport(port), Some(RpcTransport::PlainHttp));
-            assert!(probe_heartbeat(port, "test-token"));
+            assert_eq!(cached_rpc_transport(1, port), Some(RpcTransport::PlainHttp));
+            assert!(probe_heartbeat(1, port, "test-token"));
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert!(probe_heartbeat(2, port, "test-token"));
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
             assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
         }
@@ -4763,7 +4768,7 @@ mod tests {
         // plaintext against a TLS-only DesktopAgent, paying that leg's read
         // timeout each time.
         let (port, plaintext, tls) = serve_transport_counter();
-        remember_rpc_transport(port, RpcTransport::Https);
+        remember_rpc_transport(1, port, RpcTransport::Https);
         let connection = AntigravityConnection {
             pid: 1,
             port,
@@ -4801,7 +4806,7 @@ mod tests {
         rpc_request(&connection, "X", &serde_json::json!({})).unwrap();
 
         assert_eq!(
-            cached_rpc_transport(port),
+            cached_rpc_transport(connection.pid, port),
             Some(RpcTransport::PlainHttp),
             "a working plaintext port must be remembered, so the TLS leg is not tried later"
         );
@@ -4959,9 +4964,9 @@ mod tests {
             "GetCascadeTrajectoryGeneratorMetadata" => Some(metadata.clone()),
             _ => None,
         });
-        // The transport cache is keyed by port and outlives individual tests,
+        // The transport cache outlives individual tests,
         // so pin it rather than depend on which leg a recycled port last used.
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
 
@@ -5025,7 +5030,7 @@ mod tests {
             "GetCascadeTrajectory" => Some(trajectory.clone()),
             _ => None,
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
 
@@ -5369,7 +5374,7 @@ mod tests {
             "GetCascadeTrajectoryGeneratorMetadata" => Some(metadata.clone()),
             _ => None, // GetCascadeTrajectory fails
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
 
@@ -5468,7 +5473,7 @@ mod tests {
             "GetCascadeTrajectory" => Some(oversized_trajectory.clone()),
             _ => None,
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
         let summary = TrajectorySummary {
@@ -5580,7 +5585,7 @@ mod tests {
             "GetCascadeTrajectory" => Some(trajectory.clone()),
             _ => None,
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
         let summary = TrajectorySummary {
@@ -6237,7 +6242,7 @@ mod tests {
             }
             _ => None,
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let deadline = SyncDeadline::with_clock(DEADLINE_TEST_BUDGET, deadline_test_clock);
 
