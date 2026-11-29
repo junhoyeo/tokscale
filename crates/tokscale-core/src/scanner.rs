@@ -722,11 +722,16 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
                 }
                 "sessions.json" => file_name == "sessions.json",
                 // Mistral Vibe (CLI): session directories contain `meta.json`
-                // with cumulative token counts and session metadata. Legacy
-                // Vibe 1.x stored one flat `<prefix>_*.json` per session, where
-                // the prefix is configurable (`session_logging.session_prefix`,
-                // default `session`) and is the agent name for a subagent, so
-                // the suffix rather than the prefix is what identifies these.
+                // with session metadata. The unified session store (current
+                // Vibe) nests it as `unified/<uuid>/meta.json` and keeps no
+                // cumulative token counts there — the parser aggregates the
+                // sibling `journal/*.jsonl` instead. The older `session_*`
+                // directories carried a `stats` block directly in `meta.json`.
+                // Legacy Vibe 1.x stored one flat `<prefix>_*.json` per
+                // session, where the prefix is configurable
+                // (`session_logging.session_prefix`, default `session`) and is
+                // the agent name for a subagent, so the suffix rather than the
+                // prefix is what identifies these.
                 //
                 // Two sibling files share the directory and must not be parsed
                 // as sessions: the shared index `.session_index.json` and the
