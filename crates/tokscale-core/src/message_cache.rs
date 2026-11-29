@@ -6865,6 +6865,66 @@ mod tests {
         assert_eq!(scan(), rebuilt, "the rebuilt v2 entry must be a warm hit");
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn workbuddy_rebuilds_cached_session_keys_before_deduping_copies() {
+        let cache_home = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_home.path());
+        let project = home.path().join(".workbuddy/projects/fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        for session in ["original", "copy"] {
+            let record = serde_json::json!({
+                "id": "event",
+                "type": "function_call",
+                "sessionId": session,
+                "timestamp": 1782883200000_i64,
+                "providerData": {"messageId": "provider", "requestModelId": "glm-5.2",
+                    "rawUsage": {"prompt_tokens": 10, "completion_tokens": 5}}
+            });
+            std::fs::write(project.join(format!("{session}.jsonl")), record.to_string()).unwrap();
+        }
+        let source = project.join("original.jsonl");
+        let current = CacheIdentity::for_client(ClientId::WorkBuddy);
+        let old = CacheIdentity {
+            parser_version: 3,
+            ..current
+        };
+        let mut stale = crate::sessions::workbuddy::parse_workbuddy_file(&source);
+        stale[0].dedup_key = Some("workbuddy:original:provider".to_string());
+        let entry = CachedSourceEntry::new(
+            old,
+            &source,
+            SourceFingerprint::from_path(&source).unwrap(),
+            stale,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(current, &source);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, old, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+        for _ in 0..2 {
+            let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["workbuddy".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            );
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].tokens.total(), 15);
+        }
+        let cache = SourceMessageCache::load();
+        let rebuilt = cache.get(current, &source).unwrap();
+        assert_eq!(rebuilt.parser_version, 4);
+        assert!(rebuilt.messages[0]
+            .dedup_key
+            .as_deref()
+            .unwrap()
+            .starts_with("workbuddy-copy:"));
+    }
+
     /// Successive parser changes each need their own version. #1285 took v2
     /// for the compressed-archive decode. #1278 then needed v3, not a reuse of
     /// 2: a warm v2 cache carries neither the dedup keys nor the reasoning

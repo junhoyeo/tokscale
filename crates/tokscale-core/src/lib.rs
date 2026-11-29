@@ -5555,24 +5555,34 @@ fn merge_workbuddy_messages(
         .filter(|message| !message.session_id.is_empty())
         .map(|message| message.session_id.clone())
         .collect();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut seen_copies = HashSet::new();
-    let mut merged: Vec<UnifiedMessage> = detailed_messages
+    // Group by both keys before keeping a row. An overlapping file can
+    // connect an alternate record to a copy regardless of scan order.
+    let mut parents: Vec<_> = (0..detailed_messages.len()).collect();
+    let mut sessions = HashMap::new();
+    let mut copies = HashMap::new();
+    for (index, message) in detailed_messages.iter().enumerate() {
+        let Some(key) = message.dedup_key.as_deref() else {
+            continue;
+        };
+        let (copy, session_key) = key
+            .strip_prefix("workbuddy-copy:")
+            .and_then(|key| key.split_once('\0'))
+            .map_or((None, key), |(copy, session)| (Some(copy), session));
+        let by_session = *sessions.entry(session_key).or_insert(index);
+        let by_copy = copy.map_or(index, |key| *copies.entry(key).or_insert(index));
+        for previous in [by_session, by_copy] {
+            let left = sessions::utils::disjoint_set_root(&mut parents, previous);
+            let right = sessions::utils::disjoint_set_root(&mut parents, index);
+            parents[left.max(right)] = left.min(right);
+        }
+    }
+    let mut merged: Vec<_> = detailed_messages
         .into_iter()
-        .filter(|message| {
-            let Some((copy_key, session_key)) = message
-                .dedup_key
-                .as_deref()
-                .and_then(|key| key.strip_prefix("workbuddy-copy:"))
-                .and_then(|key| key.split_once('\0'))
-            else {
-                return should_keep_deduped_message(&mut seen, message);
-            };
-            let new_session_message = seen.insert(session_key.to_owned());
-            seen_copies.insert(copy_key.to_owned()) && new_session_message
-        })
+        .enumerate()
+        .filter_map(|(index, message)| (parents[index] == index).then_some(message))
         .collect();
 
+    let mut seen = HashSet::new();
     merged.extend(fallback_messages.into_iter().filter(|message| {
         !detailed_sessions.contains(&message.session_id)
             && should_keep_deduped_message(&mut seen, message)
@@ -12933,10 +12943,19 @@ mod tests {
             assert_eq!(messages.len(), 1);
             detailed.extend(messages);
         }
-        let merged = super::merge_workbuddy_messages(detailed, Vec::new());
-        assert_eq!(merged.len(), 4);
-        assert_eq!(merged.iter().map(|m| m.tokens.total()).sum::<i64>(), 60);
-        assert!(merged.iter().all(|m| m.session_id != "copy"));
+        for order in [[0, 1, 2], [1, 2, 0], [2, 1, 0], [2, 0, 1]] {
+            let rows = order
+                .into_iter()
+                .chain(3..detailed.len())
+                .map(|index| detailed[index].clone())
+                .collect();
+            let merged = super::merge_workbuddy_messages(rows, Vec::new());
+            assert_eq!(merged.len(), 4, "file order {order:?}");
+            assert_eq!(merged.iter().map(|m| m.tokens.total()).sum::<i64>(), 60);
+            for session in ["other-call", "no-provider-a", "no-provider-b"] {
+                assert!(merged.iter().any(|message| message.session_id == session));
+            }
+        }
     }
 
     #[test]

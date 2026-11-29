@@ -12,6 +12,21 @@ use std::path::Path;
 use std::time::SystemTime;
 use tracing::warn;
 
+/// Find the root and shorten the path for later lookups.
+pub(crate) fn disjoint_set_root(parents: &mut [usize], node: usize) -> usize {
+    let mut root = node;
+    while parents[root] != root {
+        root = parents[root];
+    }
+    let mut walk = node;
+    while parents[walk] != root {
+        let next = parents[walk];
+        parents[walk] = root;
+        walk = next;
+    }
+    root
+}
+
 /// Iterate a reader line by line without letting one undecodable byte discard
 /// the rest of the stream.
 ///
