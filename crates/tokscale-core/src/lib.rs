@@ -5556,9 +5556,21 @@ fn merge_workbuddy_messages(
         .map(|message| message.session_id.clone())
         .collect();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_copies = HashSet::new();
     let mut merged: Vec<UnifiedMessage> = detailed_messages
         .into_iter()
-        .filter(|message| should_keep_deduped_message(&mut seen, message))
+        .filter(|message| {
+            let Some((copy_key, session_key)) = message
+                .dedup_key
+                .as_deref()
+                .and_then(|key| key.strip_prefix("workbuddy-copy:"))
+                .and_then(|key| key.split_once('\0'))
+            else {
+                return should_keep_deduped_message(&mut seen, message);
+            };
+            let new_session_message = seen.insert(session_key.to_owned());
+            seen_copies.insert(copy_key.to_owned()) && new_session_message
+        })
         .collect();
 
     merged.extend(fallback_messages.into_iter().filter(|message| {
@@ -12875,6 +12887,56 @@ mod tests {
             cost,
             dedup_key.map(str::to_string),
         )
+    }
+
+    #[test]
+    fn workbuddy_counts_a_copied_provider_call_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut detailed = Vec::new();
+        for (file, session, event, provider_message) in [
+            (
+                "original",
+                "original",
+                "original-event",
+                Some("provider-message"),
+            ),
+            ("copy", "copy", "original-event", Some("provider-message")),
+            (
+                "overlap",
+                "original",
+                "another-record",
+                Some("provider-message"),
+            ),
+            (
+                "other-call",
+                "other-call",
+                "different-event",
+                Some("provider-message"),
+            ),
+            ("no-provider-a", "no-provider-a", "local-event", None),
+            ("no-provider-b", "no-provider-b", "local-event", None),
+        ] {
+            let path = dir.path().join(format!("{file}.jsonl"));
+            let record = serde_json::json!({
+                "id": event,
+                "type": "function_call",
+                "sessionId": session,
+                "timestamp": 1782883200000_i64,
+                "providerData": {
+                    "messageId": provider_message,
+                    "requestModelId": "glm-5.2",
+                    "rawUsage": {"prompt_tokens": 10, "completion_tokens": 5}
+                }
+            });
+            std::fs::write(&path, format!("{record}\n")).unwrap();
+            let messages = crate::sessions::workbuddy::parse_workbuddy_file(&path);
+            assert_eq!(messages.len(), 1);
+            detailed.extend(messages);
+        }
+        let merged = super::merge_workbuddy_messages(detailed, Vec::new());
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged.iter().map(|m| m.tokens.total()).sum::<i64>(), 60);
+        assert!(merged.iter().all(|m| m.session_id != "copy"));
     }
 
     #[test]

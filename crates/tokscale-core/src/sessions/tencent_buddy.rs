@@ -312,12 +312,29 @@ pub(crate) fn parse_jsonl_file(
             message.set_workspace(Some(workspace_key), workspace_label);
         }
 
-        let dedup_key = provider_data
-            .and_then(|provider| provider.message_id.as_deref())
+        let provider_message_id = provider_data.and_then(|provider| provider.message_id.as_deref());
+        let dedup_key = provider_message_id
             .or_else(|| provider_data.and_then(|provider| provider.trace_id.as_deref()))
             .or(item.id.as_deref())
             .map(|key| format!("{client}:{session_id}:{key}"));
-        message.dedup_key = dedup_key.clone();
+        // Copies retain these three fields. Carry both keys so overlapping
+        // files for the same session still fold by provider message.
+        message.dedup_key = match (
+            client,
+            provider_message_id,
+            item.id.as_deref(),
+            item.timestamp,
+            &dedup_key,
+        ) {
+            ("workbuddy", Some(provider_id), Some(event_id), Some(at), Some(session_key))
+                if !provider_id.trim().is_empty() && !event_id.trim().is_empty() =>
+            {
+                Some(format!(
+                    "workbuddy-copy:{at}:{provider_id:?}:{event_id:?}\0{session_key}"
+                ))
+            }
+            _ => dedup_key.clone(),
+        };
 
         if let Some(key) = dedup_key {
             if let Some(existing_index) = keyed_indices.get(&key).copied() {
