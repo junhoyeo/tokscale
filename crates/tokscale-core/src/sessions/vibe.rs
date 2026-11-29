@@ -9,9 +9,9 @@
 //!     └── messages.jsonl
 //!
 //! Unified session store (current Vibe):
-//!   ~/.vibe/logs/session/unified/<session-uuid>/
+//!   `~/.vibe/logs/session/unified/<session-uuid>/`
 //!     ├── meta.json
-//!     └── journal/<sequence>.jsonl
+//!     └── `journal/<sequence>.jsonl`
 //!
 //! Legacy Vibe 1.x flat format:
 //!   ~/.vibe/logs/session/session_*.json
