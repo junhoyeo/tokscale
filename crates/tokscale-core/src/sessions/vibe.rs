@@ -135,9 +135,18 @@ fn resolve_model(meta: &Value) -> String {
 /// `cached_input_tokens` and `cache_write_tokens` are counted inside
 /// `input_tokens`, and `reasoning_tokens` inside `output_tokens`, so the sums
 /// are split out into their own breakdown buckets here rather than
-/// double-counted. Other journal events — notably the `contextUsage` envelope
-/// that `projection_delta` events carry — are context snapshots, not billing
-/// records, and are ignored.
+/// double-counted.
+///
+/// The journal is a *recovery* log, not an archive: on every generation
+/// rollover Vibe deletes the segments older generations needed, so calls
+/// whose segments already rotated away are no longer enumerable. Their usage
+/// survives in the cumulative `tokenUsage` snapshot that `set_envelope`
+/// deltas carry (`payload.delta[].state.session.tokenUsage` — not to be
+/// confused with `contextUsage`, which is the current context composition,
+/// not billing data). The snapshot and the retained per-call records cover
+/// different windows, so each bucket takes the larger of the two: the
+/// envelope recovers rotated-away history, while fresh calls appended between
+/// envelope updates are only in the per-call sums.
 ///
 /// Line-level failures are skipped rather than treated as fatal: the journal of
 /// a live session ends in a partially written line, and segments are rewritten
@@ -146,6 +155,8 @@ fn resolve_model(meta: &Value) -> String {
 fn read_journal_usage(session_dir: &Path) -> (TokenBreakdown, i64) {
     let mut tokens = TokenBreakdown::default();
     let mut llm_calls: i64 = 0;
+    // Latest cumulative snapshot: (inputTokens, outputTokens, cachedInputTokens).
+    let mut envelope: Option<(i64, i64, i64)> = None;
 
     let Ok(entries) = std::fs::read_dir(session_dir.join("journal")) else {
         return (tokens, llm_calls);
@@ -165,8 +176,40 @@ fn read_journal_usage(session_dir: &Path) -> (TokenBreakdown, i64) {
             let Ok(event) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if event.get("type").and_then(Value::as_str) != Some("action_result") {
-                continue;
+            match event.get("type").and_then(Value::as_str) {
+                Some("action_result") => {}
+                Some("projection_delta") => {
+                    let Some(delta) = event.pointer("/payload/delta").and_then(Value::as_array)
+                    else {
+                        continue;
+                    };
+                    for op in delta {
+                        if op.get("op").and_then(Value::as_str) != Some("set_envelope") {
+                            continue;
+                        }
+                        if let Some(usage) = op
+                            .pointer("/state/session/tokenUsage")
+                            .filter(|value| value.is_object())
+                        {
+                            envelope = Some((
+                                usage
+                                    .get("inputTokens")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                                usage
+                                    .get("outputTokens")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                                usage
+                                    .get("cachedInputTokens")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
             }
             if event
                 .pointer("/payload/result/type")
@@ -216,17 +259,60 @@ fn read_journal_usage(session_dir: &Path) -> (TokenBreakdown, i64) {
         }
     }
 
+    // Reconcile the two bases before splitting the subsets out. The envelope
+    // has no cache-write or reasoning split, so those buckets keep their
+    // per-call sums.
+    let raw_input = tokens.input;
+    let raw_output = tokens.output;
+    if let Some((env_input, env_output, env_cached)) = envelope {
+        tokens.input = raw_input.max(env_input);
+        tokens.output = raw_output.max(env_output);
+        tokens.cache_read = tokens.cache_read.max(env_cached);
+    }
+
     // Split the subset buckets out of the summed totals so `total()` matches
-    // the journal's own `total_tokens` sums: cached and cache-written prompt
+    // the sources' own `total_tokens` sums: cached and cache-written prompt
     // tokens are part of `input_tokens`, reasoning part of `output_tokens`.
     tokens.input = tokens
         .input
         .saturating_sub(tokens.cache_read)
         .saturating_sub(tokens.cache_write)
         .max(0);
-    tokens.output = tokens.output.saturating_sub(tokens.reasoning).max(0);
+    // The envelope's `outputTokens` already counts reasoning, and it carries
+    // no split, so when the envelope's figure wins the journal's reasoning
+    // bucket must not be added on top of it.
+    if tokens.output == raw_output {
+        tokens.output = tokens.output.saturating_sub(tokens.reasoning).max(0);
+    } else {
+        tokens.reasoning = 0;
+    }
 
     (tokens, llm_calls)
+}
+
+/// Journal segments a unified-layout `meta.json` parse reads, as
+/// `(segment file name, path)` pairs for the source cache's related-file
+/// fingerprints. Journal appends and rotation change usage without touching
+/// `meta.json`, so the retained segment set has to participate in cache
+/// invalidation.
+pub(crate) fn vibe_journal_paths(meta_path: &Path) -> Vec<(String, PathBuf)> {
+    let Some(session_dir) = meta_path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(session_dir.join("journal")) else {
+        return Vec::new();
+    };
+    let mut segments: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_string();
+            Some((name, path))
+        })
+        .collect();
+    segments.sort();
+    segments
 }
 
 pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -516,7 +602,11 @@ mod tests {
         // context snapshot (not billing data), failed completions carry no
         // usage, and the trailing line of a live journal is torn.
         let journal_one = concat!(
-            "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"set_envelope\",\"state\":{\"session\":{\"contextUsage\":{\"inputTokens\":999999,\"outputTokens\":999999,\"cachedInputTokens\":0,\"totalTokens\":1999998}}}}]}}\n",
+            // `contextUsage` is the current context composition, not billing
+            // data, and must stay ignored. The `tokenUsage` snapshot is a
+            // stale cumulative figure that the retained calls already exceed,
+            // so the per-call sums win every bucket.
+            "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"set_envelope\",\"state\":{\"session\":{\"contextUsage\":{\"inputTokens\":999999,\"outputTokens\":999999,\"cachedInputTokens\":0,\"totalTokens\":1999998},\"tokenUsage\":{\"inputTokens\":5000,\"outputTokens\":100,\"cachedInputTokens\":4000,\"totalTokens\":5100}}}}]}}\n",
             "{\"type\":\"action_result\",\"payload\":{\"action_id\":\"a1\",\"result\":{\"action_id\":\"a1\",\"type\":\"completion_succeeded\",\"result\":{\"finish_reason\":\"tool_call\",\"usage\":{\"input_tokens\":30000,\"output_tokens\":1200,\"cached_input_tokens\":25000,\"cache_write_tokens\":500,\"reasoning_tokens\":300,\"total_tokens\":31200}}}}}\n",
             "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_failed\",\"result\":{\"error\":\"boom\"}}}}\n",
             "  {\"type\": \"action_result\"\n",
@@ -567,6 +657,52 @@ mod tests {
             Some("/home/ataide/developer/OSS/tokscale")
         );
         assert!(msg.timestamp > 0);
+    }
+
+    #[test]
+    fn test_parse_vibe_unified_envelope_recovers_rotated_journal_usage() {
+        let dir = tempdir().unwrap();
+
+        let meta_json = r#"{
+            "session_id": "02319c03-8ba2-c2ba-9b18-713e5bde0ddd",
+            "start_time": "2026-11-29T18:30:22.205000+00:00",
+            "end_time": "2026-11-29T19:15:00.000000+00:00",
+            "config": {
+                "active_model": "zai-glm-5-3"
+            }
+        }"#;
+
+        // A post-rotation journal: only the two most recent calls are still
+        // enumerable, while the cumulative `tokenUsage` envelope carries the
+        // whole session, including the calls whose segments rotated away.
+        let journal = concat!(
+            "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"set_envelope\",\"state\":{\"session\":{\"tokenUsage\":{\"inputTokens\":1000000,\"outputTokens\":50000,\"cachedInputTokens\":900000,\"totalTokens\":1050000}}}}]}}\n",
+            "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":30000,\"output_tokens\":1200,\"cached_input_tokens\":25000,\"cache_write_tokens\":500,\"reasoning_tokens\":300,\"total_tokens\":31200}}}}}\n",
+            "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":10000,\"output_tokens\":800,\"cached_input_tokens\":8000,\"cache_write_tokens\":0,\"reasoning_tokens\":200,\"total_tokens\":10800}}}}}\n",
+        );
+
+        let meta_file = write_unified_session(
+            dir.path(),
+            meta_json,
+            &[("0000000000002125.jsonl", journal)],
+        );
+
+        let msgs = parse_vibe_file(&meta_file);
+        assert_eq!(msgs.len(), 1);
+        let msg = &msgs[0];
+        // The envelope wins every bucket it covers: 1000000 raw input -
+        // 900000 cached - 500 cache-written.
+        assert_eq!(msg.tokens.input, 99500);
+        // The envelope's output figure carries no reasoning split, so the
+        // journal's reasoning bucket must not be added on top of it.
+        assert_eq!(msg.tokens.output, 50000);
+        assert_eq!(msg.tokens.cache_read, 900000);
+        assert_eq!(msg.tokens.cache_write, 500);
+        assert_eq!(msg.tokens.reasoning, 0);
+        // Buckets sum back to the envelope's own total.
+        assert_eq!(msg.tokens.total(), 1050000);
+        // Call counts stay journal-based: the envelope carries no count.
+        assert_eq!(msg.message_count, 2);
     }
 
     #[test]
