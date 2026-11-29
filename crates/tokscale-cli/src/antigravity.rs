@@ -1683,16 +1683,21 @@ fn parse_port_from_line(line: &str) -> Option<u16> {
 }
 
 fn probe_heartbeat(port: u16, csrf_token: &str) -> bool {
-    // Discovery is the one place that legitimately has to try both. Record the
-    // winner so the per-session RPCs that follow do not re-derive it.
-    if probe_plain_http_heartbeat(port, csrf_token) {
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
-        return true;
-    }
-
-    if probe_https_heartbeat(port, csrf_token) {
-        remember_rpc_transport(port, RpcTransport::Https);
-        return true;
+    // On a new port, a plaintext request makes TLS-only agy listeners log an
+    // error in the user's terminal. Reuse a known transport across refreshes.
+    let transports = match cached_rpc_transport(port) {
+        Some(RpcTransport::PlainHttp) => [RpcTransport::PlainHttp, RpcTransport::Https],
+        _ => [RpcTransport::Https, RpcTransport::PlainHttp],
+    };
+    for transport in transports {
+        let answered = match transport {
+            RpcTransport::Https => probe_https_heartbeat(port, csrf_token),
+            RpcTransport::PlainHttp => probe_plain_http_heartbeat(port, csrf_token),
+        };
+        if answered {
+            remember_rpc_transport(port, transport);
+            return true;
+        }
     }
 
     false
@@ -4694,6 +4699,61 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         counter.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn heartbeat_tries_tls_first_on_new_ports_then_reuses_working_plaintext() {
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            rpc_transport_cache().lock().unwrap().remove(&port);
+            let (sent, received) = mpsc::channel();
+            thread::spawn(move || {
+                for stream in listener.incoming().take(5) {
+                    let mut stream = stream.unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut first = [0_u8; 1];
+                    stream.read_exact(&mut first).unwrap();
+                    if sent.send(first[0]).is_err() {
+                        return;
+                    }
+                    if first[0] == b'P' {
+                        let mut request = BufReader::new(&mut stream);
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if request.read_line(&mut line).unwrap() == 0 || line.trim().is_empty()
+                            {
+                                break;
+                            }
+                            if let Some(value) = line.strip_prefix("Content-Length:") {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
+                        request.read_exact(&mut vec![0; length]).unwrap();
+                        let body =
+                            r#"{"trajectorySummaries":[{"cascadeId":"fixture","stepCount":1}]}"#;
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                    }
+                }
+            });
+
+            assert!(probe_heartbeat(port, "test-token"));
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert_eq!(cached_rpc_transport(port), Some(RpcTransport::PlainHttp));
+            assert!(probe_heartbeat(port, "test-token"));
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+        }
     }
 
     #[test]
