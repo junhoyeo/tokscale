@@ -705,6 +705,7 @@ impl SourceFingerprint {
     /// segments its parse reads. Unified-layout usage lives in
     /// `journal/*.jsonl`, so an append or a rotation that changes the retained
     /// segment set changes the parse result without touching `meta.json`.
+    #[cfg(test)]
     pub(crate) fn from_vibe_path(path: &Path) -> Option<Self> {
         Self::from_path_with_related_mode(
             path,
