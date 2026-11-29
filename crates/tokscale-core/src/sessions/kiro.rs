@@ -677,6 +677,7 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
         context_usage_percentage: f64,
         elapsed_ms: Option<i64>,
         request_count: i32,
+        credits: f64,
     }
 
     let mut turns: Vec<IdeTurn> = Vec::new();
@@ -763,21 +764,30 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                         }
                     }
                     "usage_summary" => {
-                        if let Some(elapsed) = payload.get("elapsedTime").and_then(|v| v.as_i64()) {
-                            if let Some(turn) = current_turn.as_mut() {
+                        if let Some(turn) = current_turn.as_mut() {
+                            if let Some(elapsed) =
+                                payload.get("elapsedTime").and_then(Value::as_i64)
+                            {
                                 turn.elapsed_ms = Some(elapsed);
                             }
-                        }
-                        // `requestIds.len()` is the per-turn request-count
-                        // signal (maps to message_count). It carries no
-                        // tokens and no credit.
-                        if let Some(request_count) = payload
-                            .get("requestIds")
-                            .and_then(|v| v.as_array())
-                            .map(|a| a.len())
-                        {
-                            if let Some(turn) = current_turn.as_mut() {
-                                turn.request_count = request_count as i32;
+                            if let Some(ids) = payload.get("requestIds").and_then(Value::as_array) {
+                                turn.request_count = ids.len() as i32;
+                            }
+                            if let Some(summaries) =
+                                payload.get("promptTurnSummaries").and_then(Value::as_array)
+                            {
+                                let credits: f64 = summaries
+                                    .iter()
+                                    .filter(|entry| {
+                                        entry.get("unit").and_then(Value::as_str) == Some("credit")
+                                    })
+                                    .filter_map(|entry| entry.get("usage").and_then(Value::as_f64))
+                                    .filter(|credit| credit.is_finite() && *credit > 0.0)
+                                    .sum();
+                                if credits.is_finite() && credits > 0.0 {
+                                    // This is a turn total, so repeated summaries replace it.
+                                    turn.credits = credits;
+                                }
                             }
                         }
                     }
@@ -883,9 +893,12 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                         cache_write_1h: 0,
                         reasoning: 0,
                     },
-                    0.0,
+                    turn.credits * CREDIT_TO_USD,
                     Some(format!("{}:ide:{}", session_id, index)),
                 );
+                if turn.credits > 0.0 {
+                    message.mark_provider_reported_cost();
+                }
                 message.message_count = turn.request_count.max(1);
                 message.is_turn_start = true;
                 message.duration_ms = duration_ms;
@@ -5870,6 +5883,59 @@ not valid json at all
             messages_b[0].message_count, 1,
             "message_count = 1 when requestIds absent"
         );
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_prices_structured_turn_credits_once() {
+        use crate::sessions::CostSource;
+
+        let dir = TempDir::new().unwrap();
+        let mut records = String::new();
+        let credit_summaries = [
+            serde_json::json!([{"unit": "credit", "usage": 1}]),
+            serde_json::json!([
+                {"unit": "credit", "usage": 1},
+                {"unit": "credit", "usage": 2},
+                {"unit": "tokens", "usage": 100},
+                {"unit": "credit", "usage": -1},
+                {"unit": "credit", "usage": "invalid"}
+            ]),
+            Value::Null,
+        ];
+        for summaries in credit_summaries {
+            let summary = serde_json::json!({
+                "type": "usage_summary",
+                "requestIds": ["request"],
+                "promptTurnSummaries": summaries
+            });
+            for payload in [
+                serde_json::json!({"type": "user", "content": "A short prompt"}),
+                serde_json::json!({"type": "assistant", "content": "A short reply"}),
+                summary.clone(),
+                summary,
+                serde_json::json!({"type": "turn_end"}),
+            ] {
+                records.push_str(&serde_json::json!({"payload": payload}).to_string());
+                records.push('\n');
+            }
+        }
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_credit",
+            r#"{"id":"sess_credit","modelId":"claude-sonnet-5-5"}"#,
+            &records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), 3);
+        for (message, cost) in messages.iter().zip([0.04, 0.12, 0.0]) {
+            assert_cost_approx(message.cost, cost, "structured turn");
+            assert_eq!(message.tokens, messages[0].tokens);
+            assert_eq!(message.message_count, 1);
+        }
+        assert_eq!(messages[0].cost_source, CostSource::ProviderReported);
+        assert_eq!(messages[1].cost_source, CostSource::ProviderReported);
+        assert_eq!(messages[2].cost_source, CostSource::Unknown);
     }
 
     // Unit: IDE no double count across two structured turns. Turn 1 carries a
