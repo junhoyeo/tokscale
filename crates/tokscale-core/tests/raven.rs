@@ -51,3 +51,24 @@ fn scans_raven_telemetry_with_versioned_token_buckets() {
     assert_eq!(messages[2].tokens.output, 5);
     assert_eq!(messages[2].cost_source, CostSource::Unknown);
 }
+
+#[test]
+fn counts_raven_call_with_explicit_zero_cost_and_missing_tokens() {
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("usage-2026-11-24.jsonl");
+    fs::write(
+        &log,
+        r#"{"ts":"2026-11-24T12:00:00Z","schema_version":2,"model":"gpt-5","input_tokens":null,"output_tokens":null,"cost_usd":0}
+{"ts":"2026-11-24T12:00:01Z","schema_version":2,"model":"gpt-5","input_tokens":null,"output_tokens":null,"cost_usd":null}
+"#,
+    )
+    .unwrap();
+
+    let messages = parse_raven_file(&log);
+    assert_eq!(messages.len(), 1);
+    let call = &messages[0];
+    assert_eq!(call.message_count, 1);
+    assert_eq!(call.tokens.total(), 0);
+    assert_eq!(call.cost, 0.0);
+    assert_eq!(call.cost_source, CostSource::ProviderReported);
+}

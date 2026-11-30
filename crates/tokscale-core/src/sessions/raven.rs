@@ -60,7 +60,7 @@ impl UsageRow {
         let cost = self
             .cost_usd
             .filter(|cost| self.schema_version == 2 && cost.is_finite() && *cost >= 0.0);
-        if tokens.total() == 0 && !cost.is_some_and(|cost| cost > 0.0) {
+        if tokens.total() == 0 && cost.is_none() {
             return None;
         }
 
