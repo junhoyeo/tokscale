@@ -159,7 +159,11 @@ fn uses_default_claude_retention(root: &Path) -> bool {
     }
     match std::fs::read(root.join("settings.json")) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
-            .is_ok_and(|settings| !settings.contains_key("cleanupPeriodDays")),
+            .is_ok_and(|settings| {
+                settings
+                    .get("cleanupPeriodDays")
+                    .is_none_or(|days| days.as_f64() == Some(30.0))
+            }),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
@@ -210,11 +214,14 @@ mod tests {
         let settings = claude.join("settings.json");
         for (contents, expected) in [
             (r#"{"unrelated":"setting"}"#, true),
+            (r#"{"cleanupPeriodDays":30}"#, true),
+            (r#"{"cleanupPeriodDays":30.0}"#, true),
             (r#"{"cleanupPeriodDays":90}"#, false),
+            (r#"{"cleanupPeriodDays":"30"}"#, false),
             ("{", false),
         ] {
             std::fs::write(&settings, contents).unwrap();
-            assert_eq!(has_hint(), expected);
+            assert_eq!(has_hint(), expected, "{contents}");
             assert_eq!(std::fs::read_to_string(&settings).unwrap(), contents);
         }
     }
