@@ -174,7 +174,8 @@ pub fn has_credentials() -> bool {
         else {
             return false;
         };
-        rt.block_on(async { discover_quota().await.is_some() }) || saved_access_token().is_some()
+        rt.block_on(async { discover_quota().await.is_some() })
+            || saved_or_refreshed_access_token().is_some()
     })
     .unwrap_or(false)
 }
@@ -1273,7 +1274,7 @@ struct LoadCodeAssistResponse {
 /// hold the CLI's client secret, and `agy` refreshes the token whenever it
 /// runs. No usable token, or any failed call, is an error, never a reading.
 async fn direct_quota() -> Result<QuotaSummary> {
-    let access_token = saved_access_token().context(
+    let access_token = saved_or_refreshed_access_token().context(
         "Antigravity language server is not running and no unexpired agy sign-in was found",
     )?;
     let summary = fetch_direct_quota(CODE_ASSIST_URL, DAILY_CODE_ASSIST_URL, &access_token)
@@ -1365,6 +1366,91 @@ fn saved_access_token() -> Option<String> {
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .chain(std::iter::once_with(keychain_sign_in).flatten())
         .find_map(|saved| usable_access_token(&saved, now))
+}
+
+/// The saved access token, renewed through `agy` when it has expired.
+///
+/// `agy` refreshes its Google token only while it runs, so with no Antigravity
+/// session open the saved token lapses within an hour and the quota vanished.
+/// `agy models` lists models without a model turn: it renews and saves the
+/// token and spends no quota. Tried at most once per process.
+fn saved_or_refreshed_access_token() -> Option<String> {
+    if let Some(token) = saved_access_token() {
+        return Some(token);
+    }
+    static TRIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let renewed = *TRIED.get_or_init(|| has_saved_sign_in() && refresh_with_agy());
+    if renewed {
+        saved_access_token()
+    } else {
+        None
+    }
+}
+
+/// A saved sign-in exists, fresh or not, that `agy` can renew.
+fn has_saved_sign_in() -> bool {
+    token_file_paths()
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .chain(std::iter::once_with(keychain_sign_in).flatten())
+        .any(|saved| saved.contains("refresh_token"))
+}
+
+#[cfg(test)]
+fn refresh_with_agy() -> bool {
+    false
+}
+
+/// Runs `agy models` with a 30 second limit. True when it exited cleanly.
+#[cfg(not(test))]
+fn refresh_with_agy() -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    if std::env::var_os("TOKSCALE_NO_AGY_REFRESH").is_some() {
+        return false;
+    }
+    let Some(agy) = agy_binary() else {
+        return false;
+    };
+    let Ok(mut child) = Command::new(agy)
+        .arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// The `agy` binary: `TOKSCALE_AGY`, then the usual install places, then PATH.
+#[cfg(not(test))]
+fn agy_binary() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("TOKSCALE_AGY") {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Some(home) = tokscale_core::paths::home_dir() {
+        candidates.push(home.join(".local").join("bin").join("agy"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
+    candidates.push(PathBuf::from("/usr/local/bin/agy"));
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("agy")));
+    }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 fn token_file_paths() -> Vec<PathBuf> {

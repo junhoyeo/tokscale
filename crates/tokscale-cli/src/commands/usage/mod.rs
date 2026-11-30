@@ -795,6 +795,24 @@ pub fn run(json: bool, _light: bool, debug: bool) -> Result<()> {
         // Keep stdout pure JSON: do NOT emit provider warnings here, since they
         // would corrupt downstream `--json` consumers that read stderr too.
         println!("{}", serde_json::to_string_pretty(&report.outputs)?);
+        // Opt-in for apps that draw the JSON (Headroom): the providers that
+        // failed, as one JSON line on stderr, so a failed provider can show
+        // its reason instead of silently vanishing. stdout stays the array.
+        if std::env::var_os("TOKSCALE_DIAGNOSTICS_JSON").is_some() {
+            let list: Vec<serde_json::Value> = report
+                .diagnostics
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "provider": d.display_name(),
+                        "message": d.message,
+                        "severity": d.severity,
+                        "disposition": diagnostic_disposition(&report, d),
+                    })
+                })
+                .collect();
+            eprintln!("TOKSCALE_DIAGNOSTICS {}", serde_json::Value::Array(list));
+        }
     } else {
         for o in &report.outputs {
             render_light(o);
