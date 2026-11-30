@@ -209,6 +209,27 @@ fn first_positive(values: &[Option<i64>]) -> i64 {
         .max(0)
 }
 
+const WORKBUDDY_COPY_PREFIX: &str = "workbuddy-copy:";
+
+pub(crate) fn split_workbuddy_dedup_key(key: &str) -> (&str, &str) {
+    key.strip_prefix(WORKBUDDY_COPY_PREFIX)
+        .and_then(|key| key.split_once('\0'))
+        .map_or((key, ""), |(copies, session)| (session, copies))
+}
+
+fn merge_workbuddy_copy_keys(existing_key: String, incoming_key: String) -> String {
+    let (_, existing) = split_workbuddy_dedup_key(&existing_key);
+    let (session, incoming) = split_workbuddy_dedup_key(&incoming_key);
+    if existing.is_empty() {
+        incoming_key
+    } else if incoming.is_empty() || existing.lines().any(|key| key == incoming) {
+        existing_key
+    } else {
+        // The quoted IDs escape newlines, leaving the separator unambiguous.
+        format!("{WORKBUDDY_COPY_PREFIX}{existing}\n{incoming}\0{session}")
+    }
+}
+
 pub(crate) fn parse_jsonl_file(
     client: &'static str,
     default_model: &'static str,
@@ -330,7 +351,7 @@ pub(crate) fn parse_jsonl_file(
                 if !provider_id.trim().is_empty() && !event_id.trim().is_empty() =>
             {
                 Some(format!(
-                    "workbuddy-copy:{at}:{provider_id:?}:{event_id:?}\0{session_key}"
+                    "{WORKBUDDY_COPY_PREFIX}{at}:{provider_id:?}:{event_id:?}\0{session_key}"
                 ))
             }
             _ => dedup_key.clone(),
@@ -338,8 +359,23 @@ pub(crate) fn parse_jsonl_file(
 
         if let Some(key) = dedup_key {
             if let Some(existing_index) = keyed_indices.get(&key).copied() {
-                if message.tokens.total() >= messages[existing_index].tokens.total() {
-                    messages[existing_index] = message;
+                let existing = &mut messages[existing_index];
+                let replace = message.tokens.total() >= existing.tokens.total();
+                if client == "workbuddy" {
+                    // Either row's event ID can match a copy in another file.
+                    let merged_key = merge_workbuddy_copy_keys(
+                        existing.dedup_key.take().unwrap(),
+                        message.dedup_key.take().unwrap(),
+                    );
+                    let winner = if replace {
+                        &mut message
+                    } else {
+                        &mut *existing
+                    };
+                    winner.dedup_key = Some(merged_key);
+                }
+                if replace {
+                    *existing = message;
                 }
                 return;
             }

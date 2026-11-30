@@ -1857,11 +1857,11 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
     SharedParserFamily {
         // CodeBuddy and WorkBuddy parse their detailed JSONL transcripts
         // and extension logs through the shared `tencent_buddy` module.
-        // WorkBuddy's JSONL copy detection needs its own cache version. Its
-        // aggregate-DB fallback also lives outside the shared parser.
+        // WorkBuddy's JSONL copy detection has its own cache version.
+        // v4 adds copy keys, v5 preserves keys from overlapped records.
         name: "tencent buddy",
         base: crate::sessions::tencent_buddy::TENCENT_BUDDY_PARSER_BASE_VERSION,
-        members: &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 1)],
+        members: &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 2)],
     },
     SharedParserFamily {
         // Codebuff and Freebuff read the same `chat-messages.json` shape;
@@ -6873,56 +6873,76 @@ mod tests {
         let _cache_env = sandbox_cache_env(cache_home.path());
         let project = home.path().join(".workbuddy/projects/fixture");
         std::fs::create_dir_all(&project).unwrap();
-        for session in ["original", "copy"] {
-            let record = serde_json::json!({
-                "id": "event",
+        let record = |session: &str, event: &str, input: i64| {
+            serde_json::json!({
+                "id": event,
                 "type": "function_call",
                 "sessionId": session,
                 "timestamp": 1782883200000_i64,
                 "providerData": {"messageId": "provider", "requestModelId": "glm-5.2",
-                    "rawUsage": {"prompt_tokens": 10, "completion_tokens": 5}}
-            });
-            std::fs::write(project.join(format!("{session}.jsonl")), record.to_string()).unwrap();
-        }
-        let source = project.join("original.jsonl");
-        let current = CacheIdentity::for_client(ClientId::WorkBuddy);
-        let old = CacheIdentity {
-            parser_version: 3,
-            ..current
+                    "rawUsage": {"prompt_tokens": input, "completion_tokens": 5}}
+            })
         };
-        let mut stale = crate::sessions::workbuddy::parse_workbuddy_file(&source);
-        stale[0].dedup_key = Some("workbuddy:original:provider".to_string());
-        let entry = CachedSourceEntry::new(
-            old,
+        let source = project.join("original.jsonl");
+        std::fs::write(
             &source,
-            SourceFingerprint::from_path(&source).unwrap(),
-            stale,
-            Vec::new(),
-            None,
-        );
+            format!(
+                "{}\n{}\n",
+                record("original", "event", 10),
+                record("original", "overlap", 20)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("copy.jsonl"),
+            record("copy", "event", 10).to_string(),
+        )
+        .unwrap();
+
+        let current = CacheIdentity::for_client(ClientId::WorkBuddy);
         let shard = cache_shard_path(current, &source);
         ensure_cache_dir(shard.parent().unwrap()).unwrap();
-        write_shard_with_limit(&shard, old, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
-
-        for _ in 0..2 {
-            let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
-                home.path().to_str().unwrap(),
-                &["workbuddy".to_string()],
+        let parsed = crate::sessions::workbuddy::parse_workbuddy_file(&source);
+        assert_eq!(parsed.len(), 1);
+        for (parser_version, stale_key) in [
+            (3, "workbuddy:original:provider"),
+            (
+                4,
+                "workbuddy-copy:1782883200000:\"provider\":\"overlap\"\0workbuddy:original:provider",
+            ),
+        ] {
+            let old = CacheIdentity {
+                parser_version,
+                ..current
+            };
+            let mut stale = parsed.clone();
+            stale[0].dedup_key = Some(stale_key.to_string());
+            let entry = CachedSourceEntry::new(
+                old,
+                &source,
+                SourceFingerprint::from_path(&source).unwrap(),
+                stale,
+                Vec::new(),
                 None,
-                false,
-                &crate::scanner::ScannerSettings::default(),
             );
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].tokens.total(), 15);
+            write_shard_with_limit(&shard, old, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+            for _ in 0..2 {
+                let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
+                    home.path().to_str().unwrap(),
+                    &["workbuddy".to_string()],
+                    None,
+                    false,
+                    &crate::scanner::ScannerSettings::default(),
+                );
+                assert_eq!(messages.len(), 1, "stale cache version {parser_version}");
+                assert_eq!(messages[0].tokens.total(), 25);
+            }
+            let cache = SourceMessageCache::load();
+            let rebuilt = cache.get(current, &source).unwrap();
+            assert_eq!(rebuilt.parser_version, 5);
+            assert_eq!(rebuilt.messages[0].dedup_key, parsed[0].dedup_key);
         }
-        let cache = SourceMessageCache::load();
-        let rebuilt = cache.get(current, &source).unwrap();
-        assert_eq!(rebuilt.parser_version, 4);
-        assert!(rebuilt.messages[0]
-            .dedup_key
-            .as_deref()
-            .unwrap()
-            .starts_with("workbuddy-copy:"));
     }
 
     /// Successive parser changes each need their own version. #1285 took v2
@@ -7394,7 +7414,7 @@ mod tests {
         // fingerprints forever, so only the family version retires the v2 rows
         // that were cached before either duration source was read.
         assert_eq!(parser_version(ClientId::CodeBuddy), 3);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 4);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 5);
     }
 
     #[test]
@@ -9726,7 +9746,7 @@ mod tests {
             ),
             (
                 "tencent buddy",
-                &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 1)],
+                &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 2)],
             ),
             (
                 "codebuff chat",

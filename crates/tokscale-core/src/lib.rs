@@ -5555,25 +5555,34 @@ fn merge_workbuddy_messages(
         .filter(|message| !message.session_id.is_empty())
         .map(|message| message.session_id.clone())
         .collect();
-    // Group by both keys before keeping a row. An overlapping file can
-    // connect an alternate record to a copy regardless of scan order.
+    // Group by session key and every copy key. The largest row represents
+    // the group, with scan order breaking ties.
     let mut parents: Vec<_> = (0..detailed_messages.len()).collect();
     let mut sessions = HashMap::new();
     let mut copies = HashMap::new();
+    let completeness = |index: usize| {
+        (
+            detailed_messages[index].tokens.total(),
+            std::cmp::Reverse(index),
+        )
+    };
     for (index, message) in detailed_messages.iter().enumerate() {
         let Some(key) = message.dedup_key.as_deref() else {
             continue;
         };
-        let (copy, session_key) = key
-            .strip_prefix("workbuddy-copy:")
-            .and_then(|key| key.split_once('\0'))
-            .map_or((None, key), |(copy, session)| (Some(copy), session));
+        let (session_key, copy_keys) = sessions::tencent_buddy::split_workbuddy_dedup_key(key);
         let by_session = *sessions.entry(session_key).or_insert(index);
-        let by_copy = copy.map_or(index, |key| *copies.entry(key).or_insert(index));
-        for previous in [by_session, by_copy] {
+        let by_copy = copy_keys
+            .lines()
+            .map(|key| *copies.entry(key).or_insert(index));
+        for previous in std::iter::once(by_session).chain(by_copy) {
             let left = sessions::utils::disjoint_set_root(&mut parents, previous);
             let right = sessions::utils::disjoint_set_root(&mut parents, index);
-            parents[left.max(right)] = left.min(right);
+            if completeness(left) >= completeness(right) {
+                parents[right] = left;
+            } else {
+                parents[left] = right;
+            }
         }
     }
     let mut merged: Vec<_> = detailed_messages
@@ -12899,6 +12908,32 @@ mod tests {
         )
     }
 
+    fn parse_workbuddy_usage_fixture(
+        path: &Path,
+        session: &str,
+        rows: &[(&str, Option<&str>, i64)],
+    ) -> Vec<UnifiedMessage> {
+        let lines: String = rows
+            .iter()
+            .map(|(event, provider_message, input)| {
+                let record = serde_json::json!({
+                    "id": event,
+                    "type": "function_call",
+                    "sessionId": session,
+                    "timestamp": 1782883200000_i64,
+                    "providerData": {
+                        "messageId": provider_message,
+                        "requestModelId": "glm-5.2",
+                        "rawUsage": {"prompt_tokens": input, "completion_tokens": 5}
+                    }
+                });
+                format!("{record}\n")
+            })
+            .collect();
+        std::fs::write(path, lines).unwrap();
+        crate::sessions::workbuddy::parse_workbuddy_file(path)
+    }
+
     #[test]
     fn workbuddy_counts_a_copied_provider_call_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -12926,20 +12961,11 @@ mod tests {
             ("no-provider-a", "no-provider-a", "local-event", None),
             ("no-provider-b", "no-provider-b", "local-event", None),
         ] {
-            let path = dir.path().join(format!("{file}.jsonl"));
-            let record = serde_json::json!({
-                "id": event,
-                "type": "function_call",
-                "sessionId": session,
-                "timestamp": 1782883200000_i64,
-                "providerData": {
-                    "messageId": provider_message,
-                    "requestModelId": "glm-5.2",
-                    "rawUsage": {"prompt_tokens": 10, "completion_tokens": 5}
-                }
-            });
-            std::fs::write(&path, format!("{record}\n")).unwrap();
-            let messages = crate::sessions::workbuddy::parse_workbuddy_file(&path);
+            let messages = parse_workbuddy_usage_fixture(
+                &dir.path().join(format!("{file}.jsonl")),
+                session,
+                &[(event, provider_message, 10)],
+            );
             assert_eq!(messages.len(), 1);
             detailed.extend(messages);
         }
@@ -12955,6 +12981,45 @@ mod tests {
             for session in ["other-call", "no-provider-a", "no-provider-b"] {
                 assert!(merged.iter().any(|message| message.session_id == session));
             }
+        }
+    }
+
+    #[test]
+    fn workbuddy_matches_copies_of_rows_folded_within_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let smaller = ("copied-event", Some("provider-message"), 10);
+        let larger = ("overlapping-event", Some("provider-message"), 20);
+        let copy =
+            parse_workbuddy_usage_fixture(&dir.path().join("copy.jsonl"), "copy", &[smaller]);
+        for rows in [[smaller, larger], [larger, smaller]] {
+            let mut original = parse_workbuddy_usage_fixture(
+                &dir.path().join("original.jsonl"),
+                "original",
+                &rows,
+            );
+            assert_eq!(original.len(), 1);
+            original.extend(copy.iter().cloned());
+            let merged = super::merge_workbuddy_messages(original, Vec::new());
+            assert_eq!(merged.len(), 1, "record order {rows:?}");
+            assert_eq!(merged[0].tokens.total(), 25);
+        }
+    }
+
+    #[test]
+    fn workbuddy_keeps_the_larger_copy_in_either_scan_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut detailed = Vec::new();
+        for (session, input) in [("copy", 10), ("original", 20)] {
+            detailed.extend(parse_workbuddy_usage_fixture(
+                &dir.path().join(format!("{session}.jsonl")),
+                session,
+                &[("same-event", Some("provider-message"), input)],
+            ));
+        }
+        for rows in [detailed.clone(), detailed.into_iter().rev().collect()] {
+            let merged = super::merge_workbuddy_messages(rows, Vec::new());
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].tokens.total(), 25);
         }
     }
 
