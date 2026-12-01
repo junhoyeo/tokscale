@@ -475,6 +475,10 @@ impl From<Option<String>> for TargetCsrfToken {
 pub(crate) struct CandidateTarget {
     pub(crate) port: u16,
     pub(crate) csrf_token: TargetCsrfToken,
+    /// The port already answered over TLS (see
+    /// [`crate::antigravity::RpcTransport`]), so the quota request goes there
+    /// too: plaintext to a TLS-only `agy` port makes it log an error.
+    pub(crate) https: bool,
 }
 
 impl From<u16> for CandidateTarget {
@@ -482,6 +486,7 @@ impl From<u16> for CandidateTarget {
         Self {
             port,
             csrf_token: TargetCsrfToken::Fallback,
+            https: false,
         }
     }
 }
@@ -491,6 +496,7 @@ impl From<(u16, Option<String>)> for CandidateTarget {
         Self {
             port,
             csrf_token: csrf_token.into(),
+            https: false,
         }
     }
 }
@@ -500,14 +506,55 @@ impl From<(u16, &str)> for CandidateTarget {
         Self {
             port,
             csrf_token: TargetCsrfToken::Token(csrf_token.to_string()),
+            https: false,
         }
     }
 }
 
 impl From<(u16, TargetCsrfToken)> for CandidateTarget {
     fn from((port, csrf_token): (u16, TargetCsrfToken)) -> Self {
-        Self { port, csrf_token }
+        Self {
+            port,
+            csrf_token,
+            https: false,
+        }
     }
+}
+
+async fn call_target(client: reqwest::Client, target: &CandidateTarget) -> Result<QuotaSummary> {
+    if target.https {
+        return call_https_rpc(target).await;
+    }
+    call_rpc(client, target.port, target.csrf_token.clone()).await
+}
+
+/// The quota request over the loopback TLS client the IDE RPC path uses,
+/// for a port known to speak only TLS. Detected targets always carry a token.
+async fn call_https_rpc(target: &CandidateTarget) -> Result<QuotaSummary> {
+    let csrf_token = match &target.csrf_token {
+        TargetCsrfToken::Token(token) => token.clone(),
+        TargetCsrfToken::Unauthenticated => String::new(),
+        TargetCsrfToken::Fallback => resolve_csrf_token(None).unwrap_or_default(),
+    };
+    let connection = crate::antigravity::AntigravityConnection {
+        pid: 0,
+        port: target.port,
+        csrf_token,
+        fingerprint: format!("port:{}", target.port),
+    };
+    let method = RPC_PATH.rsplit('/').next().unwrap_or_default();
+    // `https_rpc_request` blocks on its own runtime thread.
+    let response = tokio::task::spawn_blocking(move || {
+        crate::antigravity::https_rpc_request(
+            &connection,
+            method,
+            &serde_json::json!({}),
+            DISCOVERY_ROUND_TIMEOUT,
+        )
+    })
+    .await??;
+    let envelope: QuotaSummaryEnvelope = serde_json::from_value(response)?;
+    Ok(envelope.response)
 }
 
 async fn call_rpc(
@@ -958,6 +1005,7 @@ fn targets_from_env() -> Vec<CandidateTarget> {
             targets.push(CandidateTarget {
                 port,
                 csrf_token: token.clone().into(),
+                https: false,
             });
         }
     }
@@ -968,6 +1016,7 @@ fn targets_from_env() -> Vec<CandidateTarget> {
                 targets.push(CandidateTarget {
                     port,
                     csrf_token: token.clone().into(),
+                    https: false,
                 });
             }
         }
@@ -1000,6 +1049,7 @@ fn targets_from_session() -> Vec<CandidateTarget> {
         targets.push(CandidateTarget {
             port,
             csrf_token: session.csrf_token.into(),
+            https: false,
         });
     }
     targets
@@ -1031,11 +1081,13 @@ fn targets_from_cli_log() -> Vec<CandidateTarget> {
             targets.push(CandidateTarget {
                 port,
                 csrf_token: TargetCsrfToken::Token(token.clone()),
+                https: false,
             });
         }
         targets.push(CandidateTarget {
             port,
             csrf_token: TargetCsrfToken::Unauthenticated,
+            https: false,
         });
     }
     targets
@@ -1044,16 +1096,19 @@ fn targets_from_cli_log() -> Vec<CandidateTarget> {
 /// Candidate targets of IDE language servers found by scanning processes.
 fn detected_targets() -> Vec<CandidateTarget> {
     crate::antigravity::detect_antigravity_connections()
-        .map(|connections| {
-            connections
-                .into_iter()
-                .map(|connection| CandidateTarget {
-                    port: connection.port,
-                    csrf_token: TargetCsrfToken::Token(connection.csrf_token),
-                })
-                .collect()
-        })
+        .map(|connections| connections.into_iter().map(target_for_connection).collect())
         .unwrap_or_default()
+}
+
+/// Detection already probed this connection's port, so the transport it
+/// answered on is reused for the quota request.
+fn target_for_connection(connection: crate::antigravity::AntigravityConnection) -> CandidateTarget {
+    CandidateTarget {
+        port: connection.port,
+        https: crate::antigravity::cached_rpc_transport(connection.pid, connection.port)
+            == Some(crate::antigravity::RpcTransport::Https),
+        csrf_token: TargetCsrfToken::Token(connection.csrf_token),
+    }
 }
 
 #[cfg(test)]
@@ -1141,9 +1196,7 @@ async fn race_for_quota_target_with(
     for (rank, target) in targets.into_iter().enumerate() {
         let client = client.clone();
         requests.spawn(async move {
-            let answer = call_rpc(client, target.port, target.csrf_token.clone())
-                .await
-                .ok();
+            let answer = call_target(client, &target).await.ok();
             (rank, target, answer)
         });
     }
@@ -1373,6 +1426,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(summary.groups[0].display_name, "Fixture Models");
+    }
+
+    /// A loopback listener that records whether each connection opened with a
+    /// TLS ClientHello (0x16) or with plaintext, then closes it.
+    fn first_byte_counter() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (plaintext, tls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (plaintext_seen, tls_seen) = (Arc::clone(&plaintext), Arc::clone(&tls));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut first = [0_u8; 1];
+                match std::io::Read::read(&mut stream, &mut first) {
+                    Ok(1) if first[0] == 0x16 => tls_seen.fetch_add(1, Ordering::SeqCst),
+                    Ok(1) => plaintext_seen.fetch_add(1, Ordering::SeqCst),
+                    _ => 0,
+                };
+            }
+        });
+        (port, plaintext, tls)
+    }
+
+    #[tokio::test]
+    async fn quota_request_uses_tls_on_a_detected_port_known_to_speak_tls() {
+        use std::sync::atomic::Ordering;
+        let (port, plaintext, tls) = first_byte_counter();
+        let pid = 4_000_000_000;
+        crate::antigravity::remember_rpc_transport(
+            pid,
+            port,
+            crate::antigravity::RpcTransport::Https,
+        );
+        let target = target_for_connection(crate::antigravity::AntigravityConnection {
+            pid,
+            port,
+            csrf_token: "abcdef0123456789abcdef0123456789".to_string(),
+            fingerprint: format!("pid:{pid}:port:{port}"),
+        });
+
+        // No TLS server stands behind the counter, so the request fails;
+        // what matters is which transport it was sent on.
+        let answer =
+            race_for_quota_target_with(vec![target], Duration::from_secs(2), &quota_client).await;
+        assert!(answer.is_none());
+        assert_eq!(
+            tls.load(Ordering::SeqCst),
+            1,
+            "the quota request must use TLS"
+        );
+        assert_eq!(
+            plaintext.load(Ordering::SeqCst),
+            0,
+            "a port known to speak TLS must not be sent plaintext"
+        );
     }
 
     #[cfg(unix)]
@@ -2482,6 +2596,7 @@ JSON"#,
             CandidateTarget {
                 port: 45015,
                 csrf_token: TargetCsrfToken::Token("mock-token-abc".to_string()),
+                https: false,
             }
         );
         assert_eq!(
@@ -2489,6 +2604,7 @@ JSON"#,
             CandidateTarget {
                 port: 45016,
                 csrf_token: TargetCsrfToken::Token("mock-token-abc".to_string()),
+                https: false,
             }
         );
     }
@@ -2677,6 +2793,7 @@ JSON"#,
             CandidateTarget {
                 port: 45019,
                 csrf_token: TargetCsrfToken::Token("file-token-9999".to_string()),
+                https: false,
             }
         );
     }
@@ -2727,6 +2844,7 @@ JSON"#,
             CandidateTarget {
                 port: 45015,
                 csrf_token: TargetCsrfToken::Token("log-token-123".to_string()),
+                https: false,
             }
         );
         assert_eq!(
@@ -2734,6 +2852,7 @@ JSON"#,
             CandidateTarget {
                 port: 45015,
                 csrf_token: TargetCsrfToken::Unauthenticated,
+                https: false,
             }
         );
     }
@@ -2763,6 +2882,7 @@ JSON"#,
             CandidateTarget {
                 port: 44437,
                 csrf_token: TargetCsrfToken::Token("candidate-token".to_string()),
+                https: false,
             }
         );
         assert_eq!(std::fs::read_to_string(session_file).unwrap(), original);
