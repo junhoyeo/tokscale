@@ -906,6 +906,7 @@ pub const FULL_HISTORY_SUBMIT_CLIENTS: &[&str] = &[
     "antigravity-extension",
     "copilot",
     "droid",
+    "goose",
     "micode",
     "micode-desktop",
 ];
