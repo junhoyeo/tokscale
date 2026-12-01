@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
-import { notFound, permanentRedirect } from 'next/navigation';
+import { notFound, permanentRedirect, redirect } from 'next/navigation';
 import type { ProfileDevice } from '@/components/profile';
+import { usernameRedirectStatus } from '@/lib/db/previousUsernames';
 import { loadPublicProfileDevicesForPage } from '@/lib/publicProfileDevices';
 import { loadPublicProfileForPage, parseProfileWindow } from '@/lib/publicProfileData';
 import { profileUrl } from '@/lib/seo/urls';
@@ -107,7 +108,11 @@ export default async function ProfilePage({
   }
 
   if (data.user?.username && data.user.username !== username) {
-    permanentRedirect(`/u/${data.user.username}${profilePeriodSearch(period, customRange)}`);
+    const target = `/u/${encodeURIComponent(data.user.username)}${profilePeriodSearch(period, customRange)}`;
+    if (usernameRedirectStatus(username, data.user.username) === 308) {
+      permanentRedirect(target);
+    }
+    redirect(target);
   }
 
   // Fetched outside the cached public payload: publicProfileData is

@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { unstable_cache } from "next/cache";
 import { db, users, submissions, dailyBreakdown } from "@/lib/db";
 import { eq, desc, sql, and, gte, lte } from "drizzle-orm";
@@ -9,6 +9,14 @@ import {
   normalizeUsernameCacheKey,
   usernameEqualsIgnoreCase,
 } from "@/lib/db/usernameLookup";
+import {
+  findCanonicalUsernameByPreviousUsername,
+  usernameRedirectStatus,
+} from "@/lib/db/previousUsernames";
+import {
+  maybeRefreshStaleGitHubUser,
+  maybeRefreshStaleGitHubUserById,
+} from "@/lib/auth/syncGitHubUser";
 import { buildSubmissionFreshness } from "@/lib/submissionFreshness";
 import { getPeriodSubmissionStats } from "@/lib/db/submissionDailyCounts";
 import { calculateIntensity } from "@/lib/utils";
@@ -132,6 +140,7 @@ export async function getPublicProfileResponse(
   request: Request,
   { params }: PublicProfileRouteParams,
   now: Date = new Date(),
+  options: { allowStaleSync?: boolean } = {},
 ) {
   try {
     const { username } = await params;
@@ -156,26 +165,54 @@ export async function getPublicProfileResponse(
     const matchingUsers = await db
       .select({
         id: users.id,
+        githubId: users.githubId,
         username: users.username,
         displayName: users.displayName,
         avatarUrl: users.avatarUrl,
         createdAt: users.createdAt,
+        updatedAt: users.updatedAt,
       })
       .from(users)
       .where(usernameEqualsIgnoreCase(username))
       .limit(USERNAME_LOOKUP_LIMIT);
-    const user = getSingleUsernameMatch(matchingUsers, username);
+    let user = getSingleUsernameMatch(matchingUsers, username);
 
     if (!user) {
+      const redirectedUsername = await findCanonicalUsernameByPreviousUsername(
+        db,
+        username,
+      );
+      if (redirectedUsername) {
+        const canonicalUrl = new URL(
+          `/api/users/${encodeURIComponent(redirectedUsername)}${profilePeriodSearch(period, customRange)}`,
+          request.url,
+        );
+        return NextResponse.redirect(canonicalUrl, 307);
+      }
       return NextResponse.json({ error: "User not found" }, { status: 404 });
+    }
+
+    if (options.allowStaleSync !== false) {
+      const refreshedUser = await maybeRefreshStaleGitHubUser(user, { now });
+      if (refreshedUser) {
+        user = {
+          ...user,
+          username: refreshedUser.username,
+          displayName: refreshedUser.displayName,
+          avatarUrl: refreshedUser.avatarUrl,
+        };
+      }
     }
 
     if (username !== user.username) {
       const canonicalUrl = new URL(
-        `/api/users/${user.username}${profilePeriodSearch(period, customRange)}`,
+        `/api/users/${encodeURIComponent(user.username)}${profilePeriodSearch(period, customRange)}`,
         request.url,
       );
-      return NextResponse.redirect(canonicalUrl, 308);
+      return NextResponse.redirect(
+        canonicalUrl,
+        usernameRedirectStatus(username, user.username),
+      );
     }
 
     // Preset windows are deliberately unbounded above: `submissions.dateEnd` is
@@ -852,9 +889,10 @@ export async function loadPublicProfileForPage(
         ),
         { params: Promise.resolve({ username }) },
         now,
+        { allowStaleSync: false },
       );
 
-      if (response.status === 308) {
+      if (response.status === 307 || response.status === 308) {
         return {
           kind: "redirect",
           location: response.headers.get("location") ?? "",
@@ -880,5 +918,20 @@ export async function loadPublicProfileForPage(
     },
   );
 
-  return load();
+  const result = await load();
+  if (result.kind === "data") {
+    const userId = (result.data as { user?: { id?: string } } | null)?.user?.id;
+    if (typeof userId === "string" && userId.length > 0) {
+      try {
+        after(() =>
+          maybeRefreshStaleGitHubUserById(userId).catch((error) => {
+            console.error("Background GitHub profile refresh failed:", error);
+          }),
+        );
+      } catch {
+        // `after` throws outside a Next.js request scope (e.g. unit tests).
+      }
+    }
+  }
+  return result;
 }

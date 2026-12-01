@@ -7,6 +7,7 @@ import {
   normalizeUsernameCacheKey,
   usernameEqualsIgnoreCase,
 } from "@/lib/db/usernameLookup";
+import { findPreviousUsernameUserId } from "@/lib/db/previousUsernames";
 import { eq, sql, and, gte, lte } from "drizzle-orm";
 import {
   getContributionIntensity,
@@ -71,7 +72,30 @@ async function fetchUserEmbedStats(
     .leftJoin(submissions, eq(submissions.userId, users.id))
     .where(usernameEqualsIgnoreCase(username))
     .limit(USERNAME_LOOKUP_LIMIT);
-  const result = getSingleUsernameMatch(matchingUsers, username);
+  let result = getSingleUsernameMatch(matchingUsers, username);
+  if (!result) {
+    const previousOwnerId = await findPreviousUsernameUserId(db, username);
+    if (previousOwnerId) {
+      const fallbackUsers = await db
+        .select({
+          id: users.id,
+          username: users.username,
+          displayName: users.displayName,
+          avatarUrl: users.avatarUrl,
+          totalTokens: sql<number>`COALESCE(${submissions.totalTokens}, 0)`,
+          totalCost: sql<number>`COALESCE(CAST(${submissions.totalCost} AS DECIMAL(18,4)), 0)`,
+          submissionCount: sql<number>`COALESCE(${submissions.submitCount}, 0)`,
+          latestDate: submissions.dateEnd,
+          updatedAt: submissions.updatedAt,
+          hasBackfill: sql<boolean>`COALESCE(${submissions.hasBackfill}, false)`,
+        })
+        .from(users)
+        .leftJoin(submissions, eq(submissions.userId, users.id))
+        .where(eq(users.id, previousOwnerId))
+        .limit(1);
+      result = fallbackUsers[0] ?? null;
+    }
+  }
 
   if (!result) {
     return null;
@@ -237,7 +261,13 @@ async function fetchUserEmbedContributions(
     .from(users)
     .where(usernameEqualsIgnoreCase(username))
     .limit(USERNAME_LOOKUP_LIMIT);
-  const user = getSingleUsernameMatch(matchingUsers, username);
+  let user = getSingleUsernameMatch(matchingUsers, username);
+  if (!user) {
+    const previousOwnerId = await findPreviousUsernameUserId(db, username);
+    if (previousOwnerId) {
+      user = { id: previousOwnerId };
+    }
+  }
 
   if (!user) return null;
 

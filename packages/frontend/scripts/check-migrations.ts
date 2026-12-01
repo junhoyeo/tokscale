@@ -199,6 +199,7 @@ try {
         'submission_daily_counts',
         'submissions',
         'submitted_devices',
+        'user_previous_usernames',
         'users'
       )
   `;
@@ -214,6 +215,7 @@ try {
     "submission_daily_counts",
     "submissions",
     "submitted_devices",
+    "user_previous_usernames",
     "users",
   ].filter((tableName) => !tableNames.has(tableName));
 
@@ -291,6 +293,7 @@ try {
         'idx_group_invites_invited_by',
         'idx_group_members_invited_by',
         'idx_submissions_leaderboard',
+        'idx_user_previous_usernames_user_id',
         'users_username_lower_unique'
       )
   `;
@@ -303,6 +306,7 @@ try {
       "idx_group_invites_invited_by",
       "idx_group_members_invited_by",
       "idx_submissions_leaderboard",
+      "idx_user_previous_usernames_user_id",
       "users_username_lower_unique",
     ].every((indexName) => indexes.has(indexName))
   );
@@ -416,6 +420,59 @@ try {
       }
       expect(`database rejects week start ${day}`, rejected);
     }
+
+    const [secondUser] = await sql<{ id: string }[]>`
+      INSERT INTO "users" ("github_id", "username")
+      VALUES (1002, 'ci_migration_replay_two')
+      RETURNING "id"
+    `;
+    await sql`
+      INSERT INTO "user_previous_usernames" ("username_lower", "username", "user_id")
+      VALUES ('oldhandle', 'OldHandle', ${user.id})
+    `;
+    await sql`
+      INSERT INTO "user_previous_usernames" ("username_lower", "username", "user_id")
+      VALUES ('oldhandle', 'oldHandle', ${secondUser.id})
+      ON CONFLICT ("username_lower")
+      DO UPDATE SET
+        "username" = EXCLUDED."username",
+        "user_id" = EXCLUDED."user_id",
+        "changed_at" = now()
+    `;
+    const [reassignedAlias] = await sql<{ username: string; user_id: string }[]>`
+      SELECT "username", "user_id"
+      FROM "user_previous_usernames"
+      WHERE "username_lower" = 'oldhandle'
+    `;
+    expect(
+      "previous username upsert updates owner on conflict",
+      reassignedAlias?.username === "oldHandle" && reassignedAlias?.user_id === secondUser.id
+    );
+
+    await sql`SAVEPOINT invalid_previous_username_lower`;
+    let rejectedMixedLower = false;
+    try {
+      await sql`
+        INSERT INTO "user_previous_usernames" ("username_lower", "username", "user_id")
+        VALUES ('MixedCase', 'MixedCase', ${user.id})
+      `;
+    } catch (err) {
+      const failure = err as { code?: string; constraint_name?: string };
+      rejectedMixedLower =
+        failure.code === "23514" &&
+        failure.constraint_name === "user_previous_usernames_lower_check";
+    } finally {
+      await sql`ROLLBACK TO SAVEPOINT invalid_previous_username_lower`;
+    }
+    expect("database rejects non-lowercased username_lower", rejectedMixedLower);
+
+    await sql`DELETE FROM "users" WHERE "id" = ${secondUser.id}`;
+    const [{ count: remainingAliases }] = await sql<{ count: number }[]>`
+      SELECT count(*)::int AS count
+      FROM "user_previous_usernames"
+      WHERE "username_lower" = 'oldhandle'
+    `;
+    expect("previous usernames cascade on user delete", remainingAliases === 0);
   } finally {
     await sql`ROLLBACK`;
   }

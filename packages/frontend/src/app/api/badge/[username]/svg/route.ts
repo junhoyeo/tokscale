@@ -7,6 +7,7 @@ import {
   type BadgeStyle,
 } from "@/lib/embed/renderProfileBadgeSvg";
 import { isValidGitHubUsername } from "@/lib/validation/username";
+import { usernameRedirectStatus } from "@/lib/db/previousUsernames";
 
 export const revalidate = 60;
 
@@ -69,6 +70,15 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
     if (!data) {
       const svg = renderBadgeErrorSvg("not found", { style, label });
       return createSvgResponse(svg, { status: 200 });
+    }
+
+    if (data.user.username !== username) {
+      const redirectUrl = new URL(request.url);
+      redirectUrl.pathname = `/api/badge/${encodeURIComponent(data.user.username)}/svg`;
+      return NextResponse.redirect(
+        redirectUrl,
+        usernameRedirectStatus(username, data.user.username),
+      );
     }
 
     const svg = renderProfileBadgeSvg(data, { metric, style, label, color, sort: sortBy, compact });
