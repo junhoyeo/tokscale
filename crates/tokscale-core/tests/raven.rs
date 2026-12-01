@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 
 use tempfile::tempdir;
@@ -47,6 +49,26 @@ fn scans_raven_telemetry_and_splits_reasoning_from_output() {
     assert_eq!(call.session_id.as_ref(), "child");
     assert_eq!(call.parent_session_id.as_deref(), Some("parent"));
     assert_eq!(messages[1].tokens, call.tokens);
+}
+
+#[test]
+#[serial_test::serial]
+fn raven_home_replaces_the_home_default_when_env_roots_are_on() {
+    let home = tempdir().unwrap();
+    let raven_home = tempdir().unwrap();
+    let row = r#"{"ts":"2026-11-24T12:00:00Z","schema_version":2,"model":"gpt-5","input_tokens":60,"output_tokens":40,"cost_usd":0,"session_key":"parent"}"#;
+    let default_telemetry = home.path().join(".raven").join("telemetry");
+    fs::create_dir_all(&default_telemetry).unwrap();
+    fs::write(default_telemetry.join("usage-2026-11-24.jsonl"), row).unwrap();
+    let telemetry = raven_home.path().join("telemetry");
+    fs::create_dir_all(&telemetry).unwrap();
+    let log = telemetry.join("usage-2026-11-24.jsonl");
+    fs::write(&log, row).unwrap();
+
+    let _env = common::EnvGuard::set(&[("RAVEN_HOME", raven_home.path().as_os_str())]);
+    let scan =
+        scan_all_clients_with_env_strategy(home.path().to_str().unwrap(), &["raven".into()], true);
+    assert_eq!(scan.get(ClientId::Raven), std::slice::from_ref(&log));
 }
 
 #[test]
