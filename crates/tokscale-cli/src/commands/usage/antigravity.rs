@@ -191,10 +191,30 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
 }
 
 fn agy_executable() -> Option<PathBuf> {
+    agy_executable_in(&std::env::var_os("PATH")?)
+}
+
+fn agy_executable_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
     let name = if cfg!(windows) { "agy.exe" } else { "agy" };
-    std::env::split_paths(&std::env::var_os("PATH")?)
+    std::env::split_paths(path)
         .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
+        .find(|path| {
+            let Ok(metadata) = path.metadata() else {
+                return false;
+            };
+            if !metadata.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
 }
 
 async fn quota_with_cli_fallback(
@@ -1361,6 +1381,24 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_executable_skips_non_executable_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        let non_executable = stub_agy(&first, "exit 0");
+        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let executable = stub_agy(&second, "exit 0");
+
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(agy_executable_in(&path), Some(executable));
+        let path = std::env::join_paths([first.path()]).unwrap();
+        assert_eq!(agy_executable_in(&path), None);
     }
 
     #[cfg(unix)]
