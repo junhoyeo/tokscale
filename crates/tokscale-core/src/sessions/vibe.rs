@@ -611,9 +611,7 @@ mod tests {
             "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_failed\",\"result\":{\"error\":\"boom\"}}}}\n",
             "  {\"type\": \"action_result\"\n",
         );
-        let journal_two = concat!(
-            "{\"type\":\"action_result\",\"payload\":{\"action_id\":\"a2\",\"result\":{\"action_id\":\"a2\",\"type\":\"completion_succeeded\",\"result\":{\"finish_reason\":\"stop\",\"usage\":{\"input_tokens\":10000,\"output_tokens\":800,\"cached_input_tokens\":8000,\"cache_write_tokens\":0,\"reasoning_tokens\":200,\"total_tokens\":10800}}}}}\n",
-        );
+        let journal_two = "{\"type\":\"action_result\",\"payload\":{\"action_id\":\"a2\",\"result\":{\"action_id\":\"a2\",\"type\":\"completion_succeeded\",\"result\":{\"finish_reason\":\"stop\",\"usage\":{\"input_tokens\":10000,\"output_tokens\":800,\"cached_input_tokens\":8000,\"cache_write_tokens\":0,\"reasoning_tokens\":200,\"total_tokens\":10800}}}}}\n";
 
         let meta_file = write_unified_session(
             dir.path(),
