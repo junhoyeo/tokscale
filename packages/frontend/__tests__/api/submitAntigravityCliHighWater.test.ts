@@ -1997,6 +1997,65 @@ describe("POST /api/submit droid snapshot layout", () => {
   });
 });
 
+describe("POST /api/submit goose ledger re-dating", () => {
+  // Goose v1 dated a whole session on `sessions.created_at`; v2 dates each
+  // recorded call by its usage-ledger timestamp. The first v2 submit from a
+  // device that already stored the session must move those tokens, not add
+  // them to the days the per-day merge guard keeps.
+  function gooseBody(
+    days: Array<{ date: string; tokens: number; messages: number }>,
+    version: number,
+  ) {
+    const body = submissionBody("goose", days);
+    return { ...body, scanScope: { ...body.scanScope, parserVersions: { goose: version } } };
+  }
+
+  async function submit(store: Store, body: ReturnType<typeof gooseBody>) {
+    installTx(store);
+    mockSubmit(body);
+    const response = await post(body);
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+
+  function gooseTokens(store: Store) {
+    return Object.fromEntries(
+      store.days
+        .filter((day) => day.sourceBreakdown.goose)
+        .map((day) => [day.date, day.sourceBreakdown.goose.tokens]),
+    );
+  }
+
+  it("keeps the lifetime total when v2 splits a stored whole-session day", async () => {
+    const store = newStore();
+    await submit(store, gooseBody(SESSION_START_DATING, 1));
+    expect(storedTokens(store)).toBe(240_000);
+
+    const json = await submit(store, gooseBody(PER_GENERATION_DATING, 2));
+
+    expect(json.metrics.totalTokens).toBe(240_000);
+    expect(storedTokens(store)).toBe(240_000);
+    expect(gooseTokens(store)).toEqual({
+      "2026-08-07": 40_000,
+      "2026-08-08": 120_000,
+      "2026-08-09": 80_000,
+    });
+    expect(store.device.parserVersions.goose).toBe(2);
+  });
+
+  it("freezes a v1 resubmit after the device moved to v2", async () => {
+    const store = newStore();
+    await submit(store, gooseBody(SESSION_START_DATING, 1));
+    await submit(store, gooseBody(PER_GENERATION_DATING, 2));
+    const afterTransition = structuredClone(store.days);
+
+    await submit(store, gooseBody(SESSION_START_DATING, 1));
+
+    expect(store.days).toEqual(afterTransition);
+    expect(storedTokens(store)).toBe(240_000);
+  });
+});
+
 /**
  * A Droid day that also carries a client with no versioned parser. The
  * snapshot layout only ever moves the Droid cell, so the sibling's fate on a

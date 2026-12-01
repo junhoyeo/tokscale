@@ -52,6 +52,10 @@ export const SUPPORTED_VERSIONED_PARSERS: Readonly<Record<string, number>> = {
   // the receiver must replace the daily layout instead of applying its normal
   // non-decreasing per-day merge guard.
   amp: 2,
+  // v2 moves Goose calls from the session's creation day to their own
+  // usage-ledger timestamp. Like Amp, this only re-attributes tokens, so a full
+  // snapshot replaces the daily layout.
+  goose: 2,
   // Membership and accepted generations for the atomic Antigravity family
   // transition; the submit route deliberately skips independent client plans.
   "antigravity-cli": 2,
@@ -70,7 +74,11 @@ export const SUPPORTED_VERSIONED_PARSERS: Readonly<Record<string, number>> = {
  * snapshot cannot replace anything and the bounded-growth plan applies, which
  * keeps every stored row.
  */
-const SNAPSHOT_LAYOUT_CLIENTS: ReadonlySet<string> = new Set(["droid", "amp"]);
+const SNAPSHOT_LAYOUT_CLIENTS: ReadonlySet<string> = new Set([
+  "droid",
+  "amp",
+  "goose",
+]);
 
 /**
  * Clients whose REGISTERED generation counts the same history differently in
@@ -1567,13 +1575,14 @@ export function planParserHighWaterSubmission(args: {
   if (args.incomingVersion == null) {
     return args.state ? { mode: "freeze", increments: {} } : { mode: "status-quo", increments: {} };
   }
-  // Amp, Devin CLI, and Cursor v1 are already released when their receivers
+  // Amp, Goose, Devin CLI, and Cursor v1 are already released when their receivers
   // deploy. Keep accepting them for devices that have not transitioned yet,
   // but never let an older CLI rewrite a device after the receiver has started
   // the new generation. This preserves the server-before-CLI rollout without
   // reopening a completed (or pending) transition to the old parser.
   if (
     (args.client === "amp" ||
+      args.client === "goose" ||
       args.client === "cursor" ||
       args.client === "devin-cli") &&
     args.incomingVersion === 1
