@@ -161,6 +161,9 @@ pub struct ScanResult {
     /// Devin CLI per-session metadata files (`sessions/<id>/meta.json`) used
     /// both alongside `log.jsonl` and for Devin Desktop title/session lookup.
     pub devin_session_metas: Vec<PathBuf>,
+    /// Devin CLI session directories or entries that exist but could not be
+    /// listed or inspected, so their logs may be missing from this scan.
+    pub devin_session_unreadable: usize,
     /// VS Code Copilot chat session JSONL files discovered under
     /// `workspaceStorage/*/chatSessions/*.jsonl`, plus the empty-window
     /// store at `globalStorage/emptyWindowChatSessions/*.jsonl`.
@@ -193,6 +196,7 @@ impl Default for ScanResult {
             devin_dbs: Vec::new(),
             devin_session_logs: Vec::new(),
             devin_session_metas: Vec::new(),
+            devin_session_unreadable: 0,
             copilot_vscode_sessions: Vec::new(),
             bb_dbs: Vec::new(),
         }
@@ -1551,14 +1555,24 @@ fn is_under_devin_sessions_dir(path: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("sessions"))
 }
 
+/// Devin CLI session files found under the configured roots.
+struct DevinCliSessionFiles {
+    logs: Vec<PathBuf>,
+    metas: Vec<PathBuf>,
+    /// Entries that exist but could not be listed or inspected. A root that
+    /// does not exist is not counted: it simply holds no history.
+    unreadable: usize,
+}
+
 /// Discover Devin CLI per-session `log.jsonl` and `meta.json` files under
 /// `<cli_root>/sessions/<session-id>/` (or explicit extra scan paths pointing
 /// at a session directory or file).
 fn discover_devin_cli_session_files(
     roots: impl IntoIterator<Item = PathBuf>,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+) -> DevinCliSessionFiles {
     let mut logs = Vec::new();
     let mut metas = Vec::new();
+    let mut unreadable = 0;
 
     for root in roots {
         if !root.exists() {
@@ -1581,7 +1595,19 @@ fn discover_devin_cli_session_files(
             continue;
         }
 
-        for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
+        for entry in WalkDir::new(&root) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    if error
+                        .io_error()
+                        .is_none_or(|io| io.kind() != std::io::ErrorKind::NotFound)
+                    {
+                        unreadable += 1;
+                    }
+                    continue;
+                }
+            };
             let path = entry.path();
             let file_type = entry.file_type();
             let is_file = file_type.is_file() || (file_type.is_symlink() && path.is_file());
@@ -1606,10 +1632,11 @@ fn discover_devin_cli_session_files(
         }
     }
 
-    (
-        dedup_dbs_by_canonical_path(logs),
-        dedup_dbs_by_canonical_path(metas),
-    )
+    DevinCliSessionFiles {
+        logs: dedup_dbs_by_canonical_path(logs),
+        metas: dedup_dbs_by_canonical_path(metas),
+        unreadable,
+    }
 }
 
 /// Discover BB (`get-bb/bb`) `bb.db` SQLite databases.
@@ -2400,11 +2427,12 @@ fn scan_all_clients_with_env_strategy_inner(
     };
 
     // Desktop ACP filenames need Devin CLI database titles to recover their
-    // session/model/workspace metadata. Treat configured CLI roots as lookup
-    // inputs for a Desktop-only scan without enabling CLI usage output.
+    // session/model/workspace metadata, and which CLI session-log rows are new
+    // usage depends on what Desktop already reported. Each Devin client reads
+    // the other's stores as lookup inputs without enabling its usage output.
     let mut enabled_with_lookups = enabled.clone();
-    if enabled.contains(&ClientId::DevinDesktop) {
-        enabled_with_lookups.insert(ClientId::DevinCli);
+    if enabled.contains(&ClientId::DevinDesktop) || enabled.contains(&ClientId::DevinCli) {
+        enabled_with_lookups.extend([ClientId::DevinCli, ClientId::DevinDesktop]);
     }
     // Either MiMo surface can own rows in a store configured for its sibling.
     // Discover both sets of roots; the parse tail still applies the requested
@@ -2950,7 +2978,7 @@ fn scan_all_clients_with_env_strategy_inner(
         }
     }
 
-    if enabled.contains(&ClientId::DevinDesktop) {
+    if enabled_with_lookups.contains(&ClientId::DevinDesktop) {
         let local_path = ClientId::DevinDesktop
             .data()
             .resolve_path_with_env_strategy(home_dir, use_env_roots);
@@ -2993,10 +3021,10 @@ fn scan_all_clients_with_env_strategy_inner(
         }
         devin_cli_roots.push(devin_db_path);
         result.devin_dbs = discover_devin_cli_dbs(devin_cli_roots);
-        let (session_logs, session_metas) =
-            discover_devin_cli_session_files(devin_cli_session_roots);
-        result.devin_session_logs = session_logs;
-        result.devin_session_metas = session_metas;
+        let session_files = discover_devin_cli_session_files(devin_cli_session_roots);
+        result.devin_session_logs = session_files.logs;
+        result.devin_session_metas = session_files.metas;
+        result.devin_session_unreadable = session_files.unreadable;
     }
 
     if enabled.contains(&ClientId::Bb) {

@@ -1473,6 +1473,30 @@ describe("POST /api/submit devin-cli recount proof", () => {
   });
 });
 
+describe("POST /api/submit Devin Desktop attribution across the session-log upgrade", () => {
+  function desktopBody(tokens: number) {
+    const body = submissionBody([{ date: "2026-10-07", tokens, cost: tokens / 1000 }]);
+    body.summary = { clients: ["devin-cli", "devin-desktop"] };
+    body.contributions[0].clients[0].client = "devin-desktop";
+    return body;
+  }
+
+  it("keeps a device at its Desktop total when the upgraded CLI still reports the session as Desktop", async () => {
+    const store = newStore();
+    // Before the upgrade the CLI could not read log.jsonl: 10 tokens of
+    // Desktop usage were stored as devin-desktop.
+    await submit(store, desktopBody(10));
+    expect(storedTokens(store)).toBe(10);
+
+    // After the upgrade the same request is also in log.jsonl. The client
+    // keeps the Desktop attribution, so the device still holds 10 tokens.
+    await submit(store, desktopBody(10));
+    expect(storedClientTokens(store, "2026-10-07", "devin-desktop")).toBe(10);
+    expect(storedClientTokens(store, "2026-10-07", "devin-cli")).toBeUndefined();
+    expect(storedTokens(store)).toBe(10);
+  });
+});
+
 describe("POST /api/submit cursor recount proof", () => {
   it("corrects stored Cursor snapshots through the generic route protocol", async () => {
     const store = newStore();

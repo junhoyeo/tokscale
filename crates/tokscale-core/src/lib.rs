@@ -5238,11 +5238,92 @@ fn parse_all_messages_streaming<S: MessageSink>(
         all_messages.extend(goose_messages);
     }
 
+    // Devin Desktop ACP file names are unrelated to the CLI session ids.
+    // Resolve their session metadata through CLI SQLite databases and
+    // `sessions/*/meta.json` files so both clients can tell when they really
+    // describe one session. A CLI-only scan reads Desktop too, because which
+    // session-log rows count as CLI usage depends on what Desktop reported.
+    let mut devin_desktop_outcomes: Vec<CachedParseOutcome> = Vec::new();
+    if (include_devin_cli || include_devin_desktop)
+        && !scan_result.get(ClientId::DevinDesktop).is_empty()
+    {
+        // Lookups are constructed only for cache misses. Key them by the
+        // post-validation CLI metadata snapshot so parallel misses that observe
+        // different CLI states never share stale metadata; identical snapshots
+        // still share one lookup build on a cold scan.
+        let devin_lookup_paths = scan_result.devin_lookup_paths();
+        let devin_meta_digest = message_cache::SourceFingerprint::devin_cli_metas_fingerprint(
+            &scan_result.devin_session_metas,
+        );
+        let devin_desktop_lookups = DevinDesktopLookupCache::default();
+        devin_desktop_outcomes = scan_result
+            .get(ClientId::DevinDesktop)
+            .par_iter()
+            .map(|path| {
+                let mut outcome = load_or_parse_source_with_fingerprint_context(
+                    message_cache::CacheIdentity::for_client(ClientId::DevinDesktop),
+                    path,
+                    &source_cache,
+                    pricing,
+                    |path, cached| {
+                        let meta_digest = devin_meta_digest.as_ref()?;
+                        message_cache::SourceFingerprint::check_devin_desktop_path_with_meta_digest(
+                            path,
+                            &scan_result.devin_dbs,
+                            meta_digest.as_ref(),
+                            cached,
+                        )
+                    },
+                    |path, fingerprint| {
+                        if let Some(fingerprint) = fingerprint {
+                            let lookup_cell = devin_desktop_lookup_cell_for_snapshot(
+                                &devin_desktop_lookups,
+                                &devin_lookup_paths,
+                                fingerprint,
+                            );
+                            let lookup = lookup_cell.get_or_init(|| {
+                                sessions::devin::load_devin_desktop_session_lookup(
+                                    &devin_lookup_paths,
+                                )
+                            });
+                            sessions::devin::parse_devin_desktop_source_with_lookup(path, lookup)
+                        } else {
+                            // Unreadable sources cannot produce a cache entry,
+                            // so they do not need a snapshot-keyed lookup.
+                            sessions::devin::parse_devin_desktop_source_with_lookup(
+                                path,
+                                &sessions::devin::load_devin_desktop_session_lookup(
+                                    &devin_lookup_paths,
+                                ),
+                            )
+                        }
+                    },
+                );
+                machine_labeler.label_messages(path, &mut outcome.messages);
+                outcome
+            })
+            .collect();
+    }
+
+    {
+        let mut sources: Vec<(&Path, &mut Vec<UnifiedMessage>)> = scan_result
+            .get(ClientId::DevinDesktop)
+            .iter()
+            .map(PathBuf::as_path)
+            .zip(
+                devin_desktop_outcomes
+                    .iter_mut()
+                    .map(|outcome| &mut outcome.messages),
+            )
+            .collect();
+        sessions::devin::drop_legacy_desktop_copies(&mut sources);
+    }
+
     // Devin CLI stores authoritative model usage in SQLite (legacy
     // `sessions.db`) and per-session JSONL logs (`sessions/<id>/log.jsonl`).
     // Multiple paths can be configured through scanner extra roots, so parse
     // and dedupe all of them instead of silently ignoring non-default stores.
-    let mut devin_cli_session_ids: HashSet<String> = HashSet::new();
+    let mut devin_sqlite_session_ids: HashSet<String> = HashSet::new();
     if include_devin_cli {
         // Process legacy SQLite databases ahead of JSONL session logs so any
         // cross-store request_id overlap resolves deterministically in favor
@@ -5270,14 +5351,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
         // Preserve the verdict of the exact read that supplied these rows;
         // a separate COUNT(*) probe cannot detect row conversion failures or
         // prove that it saw the same source snapshot.
+        // Session directories the scanner could not list may hold logs this
+        // scan never saw, so they withhold completeness like a failed read.
         let unreadable = devin_cli_outcomes
             .iter()
             .filter(|(_, complete, _)| !complete)
-            .count();
+            .count()
+            + scan_result.devin_session_unreadable;
         source_reads.insert(
             ClientId::DevinCli.as_str().to_string(),
             SourceReadSummary {
-                discovered: devin_cli_sources.len(),
+                discovered: devin_cli_sources.len() + scan_result.devin_session_unreadable,
                 unreadable,
             },
         );
@@ -5287,10 +5371,33 @@ fn parse_all_messages_streaming<S: MessageSink>(
         // subtract exactly the over-count instead of trusting a lower total.
         // Generation 1 never read JSONL session logs: their rows count only on
         // the corrected side, and their duplicates prove nothing.
+        // `sessions.db` sessions suppress their Desktop rows, as they always
+        // have. Session-log rows give way instead to the Desktop usage that
+        // released versions already submitted as `devin-desktop`.
+        devin_sqlite_session_ids = devin_cli_outcomes
+            .iter()
+            .filter(|(_, _, is_sqlite)| *is_sqlite)
+            .flat_map(|(outcome, _, _)| &outcome.messages)
+            .map(|message| message.session_id.to_string())
+            .collect();
+        let desktop_last_usage = sessions::devin::desktop_last_usage_by_session(
+            devin_desktop_outcomes
+                .iter()
+                .flat_map(|outcome| &outcome.messages)
+                .filter(|message| !devin_sqlite_session_ids.contains(message.session_id.as_str())),
+        );
         let mut devin_cli_seen = HashSet::new();
         let mut devin_cli_proof = RecountProofBuilder::default();
         for (outcome, _, is_sqlite) in devin_cli_outcomes {
             for message in outcome.messages {
+                if !is_sqlite
+                    && sessions::devin::session_log_row_is_reported_by_desktop(
+                        &desktop_last_usage,
+                        &message,
+                    )
+                {
+                    continue;
+                }
                 let kept = should_keep_deduped_message(&mut devin_cli_seen, &message);
                 if let Some((date, model_id)) = flushed_message_identity(&message, &flush_context) {
                     if kept && is_sqlite {
@@ -5309,11 +5416,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
                         devin_cli_proof.record_duplicate(&date, &model_id, &message);
                     }
                 }
-                if !kept {
-                    continue;
+                if kept {
+                    all_messages.push(message);
                 }
-                devin_cli_session_ids.insert(message.session_id.to_string());
-                all_messages.push(message);
             }
             if let Some(entry) = outcome.cache_entry {
                 source_cache.insert(entry);
@@ -5325,6 +5430,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
+    for outcome in devin_desktop_outcomes {
+        if include_devin_desktop {
+            all_messages.extend(
+                outcome.messages.into_iter().filter(|message| {
+                    !devin_sqlite_session_ids.contains(message.session_id.as_str())
+                }),
+            );
+        }
+        if let Some(entry) = outcome.cache_entry {
+            source_cache.insert(entry);
+        }
+    }
     for db_path in scan_result.zed_db_paths() {
         let mut outcome = load_or_parse_sqlite_source(
             message_cache::CacheIdentity::for_client(ClientId::Zed),
@@ -5453,80 +5570,6 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }));
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
-        }
-    }
-
-    // Devin Desktop ACP file names are unrelated to the CLI session ids.
-    // Resolve their session metadata through CLI SQLite databases and
-    // `sessions/*/meta.json` files so the CLI can take precedence only when
-    // both sources really describe one session.
-    if include_devin_desktop && !scan_result.get(ClientId::DevinDesktop).is_empty() {
-        // Lookups are constructed only for cache misses. Key them by the
-        // post-validation CLI metadata snapshot so parallel misses that observe
-        // different CLI states never share stale metadata; identical snapshots
-        // still share one lookup build on a cold scan.
-        let devin_lookup_paths = scan_result.devin_lookup_paths();
-        let devin_meta_digest = message_cache::SourceFingerprint::devin_cli_metas_fingerprint(
-            &scan_result.devin_session_metas,
-        );
-        let devin_desktop_lookups = DevinDesktopLookupCache::default();
-        let devin_desktop_outcomes: Vec<CachedParseOutcome> = scan_result
-            .get(ClientId::DevinDesktop)
-            .par_iter()
-            .map(|path| {
-                let mut outcome = load_or_parse_source_with_fingerprint_context(
-                    message_cache::CacheIdentity::for_client(ClientId::DevinDesktop),
-                    path,
-                    &source_cache,
-                    pricing,
-                    |path, cached| {
-                        let meta_digest = devin_meta_digest.as_ref()?;
-                        message_cache::SourceFingerprint::check_devin_desktop_path_with_meta_digest(
-                            path,
-                            &scan_result.devin_dbs,
-                            meta_digest.as_ref(),
-                            cached,
-                        )
-                    },
-                    |path, fingerprint| {
-                        if let Some(fingerprint) = fingerprint {
-                            let lookup_cell = devin_desktop_lookup_cell_for_snapshot(
-                                &devin_desktop_lookups,
-                                &devin_lookup_paths,
-                                fingerprint,
-                            );
-                            let lookup = lookup_cell.get_or_init(|| {
-                                sessions::devin::load_devin_desktop_session_lookup(
-                                    &devin_lookup_paths,
-                                )
-                            });
-                            sessions::devin::parse_devin_desktop_source_with_lookup(path, lookup)
-                        } else {
-                            // Unreadable sources cannot produce a cache entry,
-                            // so they do not need a snapshot-keyed lookup.
-                            sessions::devin::parse_devin_desktop_source_with_lookup(
-                                path,
-                                &sessions::devin::load_devin_desktop_session_lookup(
-                                    &devin_lookup_paths,
-                                ),
-                            )
-                        }
-                    },
-                );
-                machine_labeler.label_messages(path, &mut outcome.messages);
-                outcome
-            })
-            .collect();
-        for outcome in devin_desktop_outcomes {
-            all_messages.extend(
-                outcome
-                    .messages
-                    .into_iter()
-                    .filter(|message| !devin_cli_session_ids.contains(message.session_id.as_str())),
-            );
-            if let Some(entry) = outcome.cache_entry {
-                source_cache.insert(entry);
-            }
         }
     }
 
@@ -9143,38 +9186,81 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     // SQLite message stores. CLI stores are authoritative only when the CLI
     // client itself is selected; Desktop-only reports still use CLI metadata
     // for session/model resolution but must not leak CLI usage into their result.
-    let mut devin_cli_seen = HashSet::new();
-    let devin_cli_messages: Vec<UnifiedMessage> = if include_devin_cli {
+    // The precedence rules match the submission graph: `sessions.db` sessions
+    // suppress their Desktop rows, and Desktop's reported usage suppresses the
+    // session-log rows it already covers, so a CLI-only report reads Desktop too.
+    let mut devin_desktop_sources: Vec<(&Path, Vec<UnifiedMessage>)> =
+        if include_devin_cli || include_devin_desktop {
+            let devin_lookup_paths = scan_result.devin_lookup_paths();
+            let devin_desktop_lookup =
+                sessions::devin::load_devin_desktop_session_lookup(&devin_lookup_paths);
+            scan_result
+                .get(ClientId::DevinDesktop)
+                .par_iter()
+                .map(|path| {
+                    (
+                        path.as_path(),
+                        sessions::devin::parse_devin_desktop_source_with_lookup(
+                            path,
+                            &devin_desktop_lookup,
+                        ),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    sessions::devin::drop_legacy_desktop_copies(
+        &mut devin_desktop_sources
+            .iter_mut()
+            .map(|(path, messages)| (*path, messages))
+            .collect::<Vec<_>>(),
+    );
+    let devin_desktop_messages_raw: Vec<UnifiedMessage> = devin_desktop_sources
+        .into_iter()
+        .flat_map(|(_, messages)| messages)
+        .collect();
+    let devin_sqlite_messages: Vec<UnifiedMessage> = if include_devin_cli {
         scan_result
             .devin_dbs
             .iter()
             .flat_map(|db_path| sessions::devin::parse_devin_cli_sqlite(db_path))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let sqlite_session_ids: HashSet<SharedStr> = devin_sqlite_messages
+        .iter()
+        .map(|message| message.session_id.clone())
+        .collect();
+    let desktop_last_usage = sessions::devin::desktop_last_usage_by_session(
+        devin_desktop_messages_raw
+            .iter()
+            .filter(|message| !sqlite_session_ids.contains(&message.session_id)),
+    );
+    let mut devin_cli_seen = HashSet::new();
+    let devin_cli_messages: Vec<UnifiedMessage> = if include_devin_cli {
+        devin_sqlite_messages
+            .into_iter()
             .chain(
                 scan_result
                     .devin_session_logs
                     .iter()
-                    .flat_map(|log_path| sessions::devin::parse_devin_cli_session_log(log_path)),
+                    .flat_map(|log_path| sessions::devin::parse_devin_cli_session_log(log_path))
+                    .filter(|message| {
+                        !sessions::devin::session_log_row_is_reported_by_desktop(
+                            &desktop_last_usage,
+                            message,
+                        )
+                    }),
             )
             .filter(|message| should_keep_deduped_message(&mut devin_cli_seen, message))
             .collect()
     } else {
         Vec::new()
     };
-    let cli_session_ids: HashSet<SharedStr> = devin_cli_messages
-        .iter()
-        .map(|message| message.session_id.clone())
-        .collect();
     let devin_desktop_messages_raw: Vec<UnifiedMessage> = if include_devin_desktop {
-        let devin_lookup_paths = scan_result.devin_lookup_paths();
-        let devin_desktop_lookup =
-            sessions::devin::load_devin_desktop_session_lookup(&devin_lookup_paths);
-        scan_result
-            .get(ClientId::DevinDesktop)
-            .par_iter()
-            .flat_map(|path| {
-                sessions::devin::parse_devin_desktop_source_with_lookup(path, &devin_desktop_lookup)
-            })
-            .collect()
+        devin_desktop_messages_raw
     } else {
         Vec::new()
     };
@@ -9186,7 +9272,7 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .sum();
     let devin_desktop_messages: Vec<UnifiedMessage> = devin_desktop_messages_raw
         .into_iter()
-        .filter(|message| !cli_session_ids.contains(&message.session_id))
+        .filter(|message| !sqlite_session_ids.contains(&message.session_id))
         .collect();
 
     let devin_cli_parsed: Vec<ParsedMessage> = devin_cli_messages
@@ -26673,6 +26759,287 @@ mod tests {
             );
         }
 
+        fn write_session_log(home: &Path, id: &str, lines: &[&str]) {
+            let dir = home.join(".local/share/devin/cli/sessions").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("meta.json"),
+                format!(r#"{{"id":"{id}","title":"Same task","model":"gpt-5"}}"#),
+            )
+            .unwrap();
+            std::fs::write(dir.join("log.jsonl"), lines.join("\n")).unwrap();
+        }
+
+        fn write_desktop_events(home: &Path, name: &str, lines: &[&str]) {
+            let dir = home.join("Library/Application Support/Devin/User/acp-events");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), lines.join("\n")).unwrap();
+        }
+
+        fn write_desktop_store(home: &Path, name: &str, info: &str, payload: &str) {
+            let dir = home.join("Library/Application Support/Devin/User/acp-messages");
+            std::fs::create_dir_all(&dir).unwrap();
+            let conn = rusqlite::Connection::open(dir.join(name)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE messages (position INTEGER PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO meta VALUES ('info', ?1)", [info])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO messages VALUES (0, 'usage_update', ?1)",
+                [payload],
+            )
+            .unwrap();
+        }
+
+        const DESKTOP_TITLE_EVENT: &str =
+            r#"{"notification":{"sessionUpdate":"session_info_update","title":"Same task"}}"#;
+        // 7 input + 3 output tokens, last reported at 2025-01-10T00:00:00Z.
+        const DESKTOP_USAGE_EVENT: &str = r#"{"notification":{"sessionUpdate":"usage_update","timestamp":"2025-01-10T00:00:00Z","_meta":{"cognition.ai/inputTokens":7,"cognition.ai/outputTokens":3,"cognition.ai/model":"gpt-5"}}}"#;
+        // The same request in the CLI session log, at the same instant.
+        const CLI_LOG_SAME_REQUEST: &str = r#"{"kind":"node","at":1736467200,"node":{"id":1,"message":{"role":"assistant","metadata":{"request_id":"req","generation_model":"gpt-5","metrics":{"input_tokens":7,"output_tokens":3}}}}}"#;
+        // A request written one hour after Desktop stopped recording.
+        const CLI_LOG_LATER_REQUEST: &str = r#"{"kind":"node","at":1736470800,"node":{"id":2,"message":{"role":"assistant","metadata":{"request_id":"req-later","generation_model":"gpt-5","metrics":{"input_tokens":5,"output_tokens":2}}}}}"#;
+
+        fn scan_both(home: &Path) -> (Vec<UnifiedMessage>, crate::StreamingParseOutcome) {
+            let mut messages = Vec::new();
+            let outcome = crate::parse_all_messages_streaming(
+                home.to_str().unwrap(),
+                &["devin-cli".to_string(), "devin-desktop".to_string()],
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+                SourceCachePolicy::Persistent,
+                &mut messages,
+            );
+            (messages, outcome)
+        }
+
+        fn local_report(home: &Path, clients: &[&str]) -> crate::ParsedMessages {
+            parse_local_clients(LocalParseOptions {
+                home_dir: Some(home.to_str().unwrap().to_string()),
+                use_env_roots: false,
+                clients: Some(clients.iter().map(|c| c.to_string()).collect()),
+                ..Default::default()
+            })
+            .unwrap()
+        }
+
+        fn client_tokens(messages: &[UnifiedMessage], client: &str) -> (i64, i64) {
+            messages
+                .iter()
+                .filter(|m| m.client == client)
+                .fold((0, 0), |(input, output), m| {
+                    (input + m.tokens.input, output + m.tokens.output)
+                })
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn devin_desktop_session_keeps_its_attribution_when_a_session_log_appears() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            write_desktop_events(
+                home.path(),
+                "old.ndjson",
+                &[DESKTOP_TITLE_EVENT, DESKTOP_USAGE_EVENT],
+            );
+
+            let (before, _) = scan_both(home.path());
+            assert_eq!(client_tokens(&before, "devin-desktop"), (7, 3));
+
+            // Upgrading Devin adds the same request to the CLI session log.
+            write_session_log(home.path(), "same", &[CLI_LOG_SAME_REQUEST]);
+            let (after, _) = scan_both(home.path());
+            assert_eq!(after.len(), 1, "{after:?}");
+            assert_eq!(client_tokens(&after, "devin-desktop"), (7, 3));
+            assert_eq!(client_tokens(&after, "devin-cli"), (0, 0));
+
+            let report = local_report(home.path(), &["devin-cli", "devin-desktop"]);
+            assert_eq!(report.messages.len(), 1);
+            assert_eq!(report.messages[0].client, "devin-desktop");
+            assert_eq!(report.counts.get(ClientId::DevinCli), 0);
+
+            // Selecting the CLI alone must not re-attribute the request either.
+            let cli_only = local_report(home.path(), &["devin-cli"]);
+            assert!(cli_only.messages.is_empty(), "{:?}", cli_only.messages);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn devin_session_log_rows_after_the_last_desktop_usage_count_as_cli() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            write_desktop_events(
+                home.path(),
+                "old.ndjson",
+                &[DESKTOP_TITLE_EVENT, DESKTOP_USAGE_EVENT],
+            );
+            write_session_log(
+                home.path(),
+                "same",
+                &[CLI_LOG_SAME_REQUEST, CLI_LOG_LATER_REQUEST],
+            );
+
+            let (messages, _) = scan_both(home.path());
+            assert_eq!(client_tokens(&messages, "devin-desktop"), (7, 3));
+            assert_eq!(client_tokens(&messages, "devin-cli"), (5, 2));
+
+            let report = local_report(home.path(), &["devin-cli", "devin-desktop"]);
+            let cli: Vec<_> = report
+                .messages
+                .iter()
+                .filter(|m| m.client == "devin-cli")
+                .collect();
+            assert_eq!(cli.len(), 1);
+            assert_eq!((cli[0].input, cli[0].output), (5, 2));
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn devin_session_log_rows_covered_by_desktop_stay_out_of_the_recount_proof() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            // sessions.db: req-1 persisted twice for another session, on the
+            // same day and model as the Desktop-covered log row below.
+            let (_db_path, conn) = database(home.path());
+            append(&conn, "req-1", 67, 103);
+            append(&conn, "req-1", 67, 103);
+            let desktop_usage = r#"{"notification":{"sessionUpdate":"usage_update","timestamp":"2023-11-14T23:00:00Z","_meta":{"cognition.ai/inputTokens":4,"cognition.ai/outputTokens":1,"cognition.ai/model":"gpt-5"}}}"#;
+            write_desktop_events(
+                home.path(),
+                "old.ndjson",
+                &[DESKTOP_TITLE_EVENT, desktop_usage],
+            );
+            write_session_log(
+                home.path(),
+                "same",
+                &[
+                    r#"{"kind":"node","at":1700000001,"node":{"id":1,"message":{"role":"assistant","metadata":{"request_id":"req-a","generation_model":"gpt-5","metrics":{"input_tokens":4,"output_tokens":1}}}}}"#,
+                ],
+            );
+
+            let (messages, outcome) = scan_both(home.path());
+            assert_eq!(client_tokens(&messages, "devin-cli"), (67, 103));
+            assert_eq!(client_tokens(&messages, "devin-desktop"), (4, 1));
+            let sqlite_row = messages.iter().find(|m| m.client == "devin-cli").unwrap();
+            let proof = &outcome.recount_proofs["devin-cli"][sqlite_row.date.as_str()]["gpt-5"];
+            assert_eq!(proof.corrected.messages, 1);
+            assert_eq!(proof.corrected.tokens.input, 67);
+            assert_eq!(proof.corrected.tokens.output, 103);
+            assert_eq!(proof.previous.messages, 2);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn devin_desktop_legacy_export_and_sqlite_store_of_one_session_count_once() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            let cli = home.path().join(".local/share/devin/cli/sessions/same");
+            std::fs::create_dir_all(&cli).unwrap();
+            std::fs::write(
+                cli.join("meta.json"),
+                r#"{"id":"same","title":"Same task","model":"gpt-5"}"#,
+            )
+            .unwrap();
+            write_desktop_events(
+                home.path(),
+                "old.ndjson",
+                &[DESKTOP_TITLE_EVENT, DESKTOP_USAGE_EVENT],
+            );
+            write_desktop_store(
+                home.path(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.db",
+                r#"{"sessionId":"same","title":"Same task"}"#,
+                r#"{"sessionUpdate":"usage_update","timestamp":"2025-01-10T00:00:00Z","_meta":{"cognition.ai/inputTokens":7,"cognition.ai/outputTokens":3}}"#,
+            );
+
+            let mut streamed = Vec::new();
+            crate::parse_all_messages_streaming(
+                home.path().to_str().unwrap(),
+                &["devin-desktop".to_string()],
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+                SourceCachePolicy::Persistent,
+                &mut streamed,
+            );
+            assert_eq!(streamed.len(), 1, "{streamed:?}");
+            assert!(streamed[0]
+                .dedup_key
+                .as_deref()
+                .unwrap()
+                .contains("acp-messages"));
+
+            let report = local_report(home.path(), &["devin-desktop"]);
+            assert_eq!(report.messages.len(), 1);
+            assert_eq!(report.counts.get(ClientId::DevinDesktop), 1);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn devin_desktop_stores_sharing_only_a_title_stay_separate() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            // No CLI metadata and no session id: each store is identified only
+            // by its file name, and a shared title is not proof of one session.
+            write_desktop_events(
+                home.path(),
+                "old.ndjson",
+                &[DESKTOP_TITLE_EVENT, DESKTOP_USAGE_EVENT],
+            );
+            write_desktop_store(
+                home.path(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.db",
+                r#"{"title":"Same task"}"#,
+                r#"{"sessionUpdate":"usage_update","timestamp":"2025-01-10T00:00:00Z","_meta":{"cognition.ai/inputTokens":7,"cognition.ai/outputTokens":3}}"#,
+            );
+
+            let report = local_report(home.path(), &["devin-desktop"]);
+            assert_eq!(report.messages.len(), 2);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::serial]
+        fn devin_cli_unreadable_session_directory_withholds_complete_history() {
+            use std::os::unix::fs::PermissionsExt;
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            write_session_log(home.path(), "visible", &[CLI_LOG_LATER_REQUEST]);
+            write_session_log(home.path(), "private", &[CLI_LOG_SAME_REQUEST]);
+            let private = home.path().join(".local/share/devin/cli/sessions/private");
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let denied = std::fs::read_dir(&private).is_err();
+
+            let (messages, outcome) = scan(home.path(), SourceCachePolicy::InMemory);
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(denied, "the test needs a directory this user cannot list");
+            assert_eq!(client_tokens(&messages, "devin-cli"), (5, 2));
+            assert!(!outcome.source_reads["devin-cli"].complete());
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn devin_cli_missing_optional_roots_keep_complete_history() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            write_session_log(home.path(), "visible", &[CLI_LOG_LATER_REQUEST]);
+
+            let (_, outcome) = scan(home.path(), SourceCachePolicy::InMemory);
+            assert!(outcome.source_reads["devin-cli"].complete());
+        }
+
         #[test]
         #[serial_test::serial]
         fn devin_desktop_sqlite_streaming_cache_invalidation_on_cli_meta_change_and_cli_suppression(
@@ -26752,8 +27119,9 @@ mod tests {
                 Some("/tmp/stream-b")
             );
 
-            // 3. Adding CLI log.jsonl usage for the same session suppresses the Desktop duplicate
-            //    when both clients are scanned together.
+            // 3. CLI log.jsonl usage for the same session, recorded before Desktop's
+            //    last report, is the usage Desktop already counted: the session
+            //    keeps its Desktop attribution when both clients are scanned.
             std::fs::write(
                 cli_session_dir.join("log.jsonl"),
                 concat!(
@@ -26774,7 +27142,7 @@ mod tests {
             );
             assert!(combined_outcome.source_reads["devin-cli"].complete());
             assert_eq!(combined_messages.len(), 1);
-            assert_eq!(combined_messages[0].client, "devin-cli");
+            assert_eq!(combined_messages[0].client, "devin-desktop");
             assert_eq!(combined_messages[0].session_id, "sess-stream-1");
         }
     }
@@ -27206,7 +27574,8 @@ mod tests {
         .unwrap();
 
         // 3. New Devin Desktop `User/acp-messages/*.db` stores:
-        //    - overlapping DB matching `cli-new-1` via title (must be suppressed when CLI is included)
+        //    - overlapping DB matching `cli-new-1` via title (keeps its Desktop attribution:
+        //      its last usage is written after the CLI log row, so it already covers it)
         //    - standalone DB matching `cli-meta-only` via title (must survive and resolve model/id)
         //    - ACU-only DB (must produce 0 messages)
         let desktop_dir = temp_dir
@@ -27263,8 +27632,8 @@ mod tests {
             )],
         );
 
-        // Combined CLI + Desktop parse: CLI wins on overlapping session, Desktop-only
-        // survives with resolved CLI metadata, ACU-only yields 0, raw Desktop count == 2.
+        // Combined CLI + Desktop parse: the overlapping session stays Desktop usage,
+        // Desktop-only survives with resolved CLI metadata, ACU-only yields 0.
         let combined = parse_local_clients(LocalParseOptions {
             home_dir: Some(temp_dir.path().to_str().unwrap().to_string()),
             use_env_roots: false,
@@ -27276,20 +27645,31 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(combined.counts.get(ClientId::DevinCli), 1);
+        assert_eq!(combined.counts.get(ClientId::DevinCli), 0);
         assert_eq!(combined.counts.get(ClientId::DevinDesktop), 2);
         assert_eq!(combined.messages.len(), 2);
-        let cli_msg = combined
+        assert!(combined
             .messages
             .iter()
-            .find(|m| m.client == "devin-cli")
+            .all(|m| m.client == "devin-desktop"));
+        let overlapping = combined
+            .messages
+            .iter()
+            .find(|m| m.session_id == "cli-new-1")
             .unwrap();
-        assert_eq!(cli_msg.session_id, "cli-new-1");
-        assert_eq!(cli_msg.model_id, "claude-opus-4-6");
+        // 700 prompt tokens include the 200 cached reads.
+        assert_eq!(
+            (
+                overlapping.input,
+                overlapping.cache_read,
+                overlapping.output
+            ),
+            (500, 200, 120)
+        );
         let desktop_msg = combined
             .messages
             .iter()
-            .find(|m| m.client == "devin-desktop")
+            .find(|m| m.session_id == "cli-meta-only")
             .unwrap();
         assert_eq!(desktop_msg.session_id, "cli-meta-only");
         assert_eq!(desktop_msg.model_id, "gpt-5");

@@ -1511,6 +1511,72 @@ fn session_id_from_desktop_path(path: &Path) -> String {
         .to_string()
 }
 
+/// Drop the rows a legacy `acp-events` export holds for a session that an
+/// `acp-messages` store also records.
+///
+/// Devin Desktop moved from NDJSON exports to per-session SQLite stores, and a
+/// migrated install can keep both copies of one session. The SQLite store is
+/// the newer record, so it wins. Sessions are matched only by an identity the
+/// source carries or resolves through CLI metadata; a session id that is just
+/// the file name proves nothing, and titles or token counts are never
+/// compared.
+pub(crate) fn drop_legacy_desktop_copies(sources: &mut [(&Path, &mut Vec<UnifiedMessage>)]) {
+    let sqlite_sessions: HashSet<String> = sources
+        .iter()
+        .filter(|(path, _)| is_devin_desktop_sqlite_path(path))
+        .flat_map(|(path, messages)| {
+            let file_session = session_id_from_desktop_path(path);
+            messages
+                .iter()
+                .filter(move |message| *message.session_id != *file_session)
+                .map(|message| message.session_id.to_string())
+        })
+        .collect();
+    if sqlite_sessions.is_empty() {
+        return;
+    }
+    for (path, messages) in sources.iter_mut() {
+        if is_devin_desktop_sqlite_path(path) {
+            continue;
+        }
+        let file_session = session_id_from_desktop_path(path);
+        messages.retain(|message| {
+            *message.session_id == *file_session
+                || !sqlite_sessions.contains(message.session_id.as_ref())
+        });
+    }
+}
+
+/// When Devin Desktop last recorded usage for each session it reports.
+pub(crate) fn desktop_last_usage_by_session<'a>(
+    desktop_messages: impl IntoIterator<Item = &'a UnifiedMessage>,
+) -> HashMap<String, i64> {
+    let mut last_usage: HashMap<String, i64> = HashMap::new();
+    for message in desktop_messages {
+        last_usage
+            .entry(message.session_id.to_string())
+            .and_modify(|last| *last = (*last).max(message.timestamp))
+            .or_insert(message.timestamp);
+    }
+    last_usage
+}
+
+/// Whether a CLI `log.jsonl` row records usage that Devin Desktop already
+/// reported for the same session.
+///
+/// Released versions read only Desktop for such a session, and their
+/// submissions stored it as `devin-desktop`. Counting the log row as well, or
+/// moving the usage to `devin-cli`, would make the receiver hold both cells.
+/// Usage the log records after Desktop's last report is new and counts.
+pub(crate) fn session_log_row_is_reported_by_desktop(
+    desktop_last_usage: &HashMap<String, i64>,
+    message: &UnifiedMessage,
+) -> bool {
+    desktop_last_usage
+        .get(message.session_id.as_ref())
+        .is_some_and(|last| message.timestamp <= *last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
