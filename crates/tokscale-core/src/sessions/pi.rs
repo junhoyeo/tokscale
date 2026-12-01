@@ -1068,9 +1068,14 @@ fn parse_pi_format_file_inner(
 
         // Subscription replies keep the base model ID across service tiers.
         // The logged cost is the only value that includes the selected rate.
+        // Pi records this provider as `openai-codex`; Senpi renamed it to
+        // `chatgpt-subscription` and older Senpi sessions keep the old id.
         let subscription_reply = updates_current_model
             && matches!(client, "pi" | "senpi")
-            && clean_recorded_provider == Some("chatgpt-subscription");
+            && matches!(
+                clean_recorded_provider,
+                Some("chatgpt-subscription" | "openai-codex")
+            );
         // A subscription reply that reports zero for billed tokens had no rate
         // in the client's catalog, so price its tokens instead.
         let reported_cost = if uses_reported_cost {
@@ -1724,6 +1729,8 @@ mod tests {
             ("chatgpt-subscription", "0", 0.0, CostSource::Unknown),
             ("chatgpt-subscription", "null", 0.0, CostSource::Unknown),
             ("chatgpt-subscription", "-1", 0.0, CostSource::Unknown),
+            ("openai-codex", "0.125", 0.125, CostSource::ProviderReported),
+            ("openai-codex", "null", 0.0, CostSource::Unknown),
             ("openai", "0.125", 0.0, CostSource::Unknown),
         ] {
             let content = format!(

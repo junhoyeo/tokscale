@@ -1754,8 +1754,9 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // `toolResult`), which version-6 caches omit entirely.
             // +1 more: use ordinary Pi session_info names as display titles.
             // +1 more: capture provider-reported ChatGPT subscription reply costs.
+            // +1 more: also capture them under Pi's `openai-codex` provider id.
             // +1 more: treat a zero subscription reply cost with billed tokens as missing.
-            (ClientId::Pi, 6),
+            (ClientId::Pi, 7),
             // +1: Kimchi's Pi-compatible messages now carry stable
             // namespaced deduplication keys.
             // +1 more: billed operations, as for Pi. The shared base did not
@@ -1769,8 +1770,9 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // emitting response dedup keys eligible for Magpie attribution (#1585).
             (ClientId::Omp, 3),
             // +1: capture provider-reported ChatGPT subscription reply costs.
+            // +1 more: also capture them under Pi's `openai-codex` provider id.
             // +1 more: treat a zero subscription reply cost with billed tokens as missing.
-            (ClientId::Senpi, 4),
+            (ClientId::Senpi, 5),
             (ClientId::Proma, 0),
             // +3 for Prime Agent's independent history. v1->v2 strips a
             // leading BOM and recovers records containing undecodable

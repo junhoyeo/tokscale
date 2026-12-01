@@ -32,20 +32,37 @@ describe("submissionDailyCounts helpers", () => {
     );
   });
 
-  it("returns the tracked count when positive", () => {
-    expect(resolvePeriodSubmissionStats(14, "2026-11-10", "2026-11-01")).toEqual({
+  it("returns the exact count when tracking started before the window", () => {
+    expect(resolvePeriodSubmissionStats(14, "2026-10-15", "2026-11-01")).toEqual({
       count: 14,
-      trackingStartDate: "2026-11-10",
+      trackingStartDate: "2026-10-15",
     });
-  });
-
-  it("returns 0 when tracking already covered the window start", () => {
     expect(resolvePeriodSubmissionStats(0, "2026-10-15", "2026-11-01")).toEqual({
       count: 0,
       trackingStartDate: "2026-10-15",
     });
+    expect(resolvePeriodSubmissionStats(3, "2026-10-31", "2026-11-01")).toEqual({
+      count: 3,
+      trackingStartDate: "2026-10-31",
+    });
+  });
+
+  it("returns null for a positive sum when tracking started inside the window", () => {
+    // Ten untracked submits on Nov 1-26, then one tracked submit on Nov 27.
+    expect(resolvePeriodSubmissionStats(1, "2026-11-27", "2026-11-01")).toEqual({
+      count: null,
+      trackingStartDate: "2026-11-27",
+    });
+  });
+
+  it("returns null when tracking started on the window start day", () => {
+    // Submits earlier that day predate the cutover and were never recorded.
+    expect(resolvePeriodSubmissionStats(2, "2026-11-01", "2026-11-01")).toEqual({
+      count: null,
+      trackingStartDate: "2026-11-01",
+    });
     expect(resolvePeriodSubmissionStats(0, "2026-11-01", "2026-11-01")).toEqual({
-      count: 0,
+      count: null,
       trackingStartDate: "2026-11-01",
     });
   });
@@ -83,7 +100,7 @@ describe("submissionDailyCounts helpers", () => {
   it("queries and normalizes period submission counts from submission_daily_counts", async () => {
     const execute = vi.fn(async (query: unknown) => {
       void query;
-      return [{ period_count: "9", earliest_tracked_date: "2026-11-05" }];
+      return [{ period_count: "9", earliest_tracked_date: "2026-10-05" }];
     });
 
     const result = await getPeriodSubmissionStats(
@@ -95,7 +112,7 @@ describe("submissionDailyCounts helpers", () => {
 
     expect(result).toEqual({
       count: 9,
-      trackingStartDate: "2026-11-05",
+      trackingStartDate: "2026-10-05",
     });
     const fragments = flattenSqlStrings(execute.mock.calls[0]?.[0]).join(" ");
     expect(fragments).toContain("FROM submission_daily_counts");
