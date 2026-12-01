@@ -1271,6 +1271,9 @@ fn usage_status_summary_lines(
 fn diagnostic_line_reserve(app: &App, max_lines: usize) -> usize {
     if app.usage_fetch_diagnostics.is_empty() {
         0
+    } else if app.usage_issue_count() == 0 {
+        // Notes render as a single line without the Diagnostics heading.
+        1.min(max_lines.saturating_sub(1))
     } else if max_lines >= 7 {
         3
     } else {
@@ -1285,6 +1288,13 @@ fn append_usage_diagnostic_lines(
     max_lines: usize,
 ) {
     if app.usage_fetch_diagnostics.is_empty() || lines.len() >= max_lines {
+        return;
+    }
+    if app.usage_issue_count() == 0 {
+        let available = max_lines - lines.len();
+        for diagnostic in visible_usage_diagnostics(&app.usage_fetch_diagnostics, available) {
+            lines.push(usage_diagnostic_line(diagnostic, width, app.glyphs));
+        }
         return;
     }
 
@@ -3767,6 +3777,37 @@ mod tests {
         assert_eq!(diagnostic_line_reserve(&app, 1), 0);
         assert_eq!(diagnostic_line_reserve(&app, 2), 1);
         assert_eq!(diagnostic_line_reserve(&app, 6), 2);
+    }
+
+    #[test]
+    fn usage_summary_reserves_one_line_for_notes_only() {
+        let mut app = make_app();
+        app.usage_fetch_diagnostics = vec![UsageFetchDiagnostic::with_kind(
+            "Copilot",
+            None,
+            UsageFetchDiagnosticKind::PartialUsage,
+            UsageFetchDiagnosticSeverity::Info,
+            "AI Credits balance unavailable",
+        )];
+
+        assert_eq!(diagnostic_line_reserve(&app, 1), 0);
+        assert_eq!(diagnostic_line_reserve(&app, 2), 1);
+        assert_eq!(diagnostic_line_reserve(&app, 6), 1);
+        assert_eq!(diagnostic_line_reserve(&app, 12), 1);
+
+        let outputs = vec![output("Copilot", None)];
+        let max_lines = 6;
+        let reserve = diagnostic_line_reserve(&app, max_lines);
+        let mut lines = usage_status_summary_lines(&app, &outputs, 80, max_lines - reserve);
+        append_usage_diagnostic_lines(&mut lines, &app, 80, max_lines);
+
+        assert_eq!(lines.len(), max_lines);
+        assert!(lines[max_lines - 1]
+            .to_string()
+            .contains("AI Credits balance unavailable"));
+        assert!(lines
+            .iter()
+            .all(|line| !line.to_string().contains("Diagnostics")));
     }
 
     #[test]
