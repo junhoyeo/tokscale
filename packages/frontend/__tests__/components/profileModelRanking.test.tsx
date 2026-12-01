@@ -16,6 +16,16 @@ import ProfilePageClient, {
   type ProfileData,
 } from "../../src/app/u/[username]/ProfilePageClient";
 
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({
+    push: vi.fn(),
+    replace: vi.fn(),
+    prefetch: vi.fn(),
+    back: vi.fn(),
+    refresh: vi.fn(),
+  }),
+}));
+
 vi.mock("next/link", () => ({
   default: ({
     href,
