@@ -8,9 +8,10 @@
 //!
 //! When `usage_ledger` exists, dated rows are dated by `created_timestamp`.
 //! Carried-forward and other uncovered totals stay on `sessions.created_at`.
+//! Both tables are read from one SQLite snapshot.
 
 use super::utils::{
-    open_readonly_sqlite_opt, resolved_provider, sqlite_for_each_row_on, timestamp_secs_to_ms,
+    open_readonly_sqlite_snapshot, resolved_provider, sqlite_for_each_row_on, timestamp_secs_to_ms,
 };
 use super::UnifiedMessage;
 use crate::TokenBreakdown;
@@ -52,7 +53,7 @@ fn parse_created_at(s: &str) -> f64 {
 }
 
 pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
-    let Some(conn) = open_readonly_sqlite_opt(db_path) else {
+    let Some(conn) = open_readonly_sqlite_snapshot(db_path) else {
         return Vec::new();
     };
 
