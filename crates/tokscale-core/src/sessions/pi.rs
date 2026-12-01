@@ -1066,7 +1066,14 @@ fn parse_pi_format_file_inner(
         // back to the entry id below.
         let response_id = message.and_then(|message| message.response_id.as_deref());
 
-        let reported_cost = uses_reported_cost.then(|| usage.reported_cost()).flatten();
+        // Subscription replies keep the base model ID across service tiers.
+        // The logged cost is the only value that includes the selected rate.
+        let subscription_reply = updates_current_model
+            && matches!(client, "pi" | "senpi")
+            && clean_recorded_provider == Some("chatgpt-subscription");
+        let reported_cost = (uses_reported_cost || subscription_reply)
+            .then(|| usage.reported_cost())
+            .flatten();
         let mut unified = UnifiedMessage::new_with_agent(
             client,
             model.as_str(),
@@ -1693,6 +1700,44 @@ mod tests {
             messages[0].workspace_label,
             Some(crate::sessions::SharedStr::from("tmp"))
         );
+    }
+
+    #[test]
+    fn test_chatgpt_subscription_assistant_cost_for_pi_and_senpi() {
+        use crate::sessions::{senpi::parse_senpi_file, CostSource};
+
+        for (provider, total, expected_cost, expected_source) in [
+            (
+                "chatgpt-subscription",
+                "0.125",
+                0.125,
+                CostSource::ProviderReported,
+            ),
+            (
+                "chatgpt-subscription",
+                "0",
+                0.0,
+                CostSource::ProviderReported,
+            ),
+            ("chatgpt-subscription", "null", 0.0, CostSource::Unknown),
+            ("chatgpt-subscription", "-1", 0.0, CostSource::Unknown),
+            ("openai", "0.125", 0.0, CostSource::Unknown),
+        ] {
+            let content = format!(
+                r#"{{"type":"session","id":"tier-test"}}
+{{"type":"message","id":"reply","timestamp":"2026-11-28T10:00:00Z","message":{{"role":"assistant","model":"gpt-6.1-sol","provider":"{provider}","usage":{{"input":10,"output":5,"cacheWrite":3,"cacheWrite1h":2,"cost":{{"total":{total}}}}}}}}}"#
+            );
+            let file = create_test_file(&content);
+            for messages in [parse_pi_file(file.path()), parse_senpi_file(file.path())] {
+                assert_eq!(messages.len(), 1);
+                let message = &messages[0];
+                assert_eq!(message.cost, expected_cost, "{provider} {total}");
+                assert_eq!(message.cost_source, expected_source, "{provider} {total}");
+                assert_eq!(message.tokens.output, 5);
+                assert_eq!(message.tokens.cache_write, 3);
+                assert_eq!(message.tokens.cache_write_1h, 0);
+            }
+        }
     }
 
     #[test]

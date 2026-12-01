@@ -1750,7 +1750,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // assistant replies (`compaction`, `branch_summary`, `usage`,
             // `toolResult`), which version-6 caches omit entirely.
             // +1 more: use ordinary Pi session_info names as display titles.
-            (ClientId::Pi, 4),
+            // +1 more: capture provider-reported ChatGPT subscription reply costs.
+            (ClientId::Pi, 5),
             // +1: Kimchi's Pi-compatible messages now carry stable
             // namespaced deduplication keys.
             // +1 more: billed operations, as for Pi. The shared base did not
@@ -1763,7 +1764,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // +1 more: Omp requires verified stopReason completion before
             // emitting response dedup keys eligible for Magpie attribution (#1585).
             (ClientId::Omp, 3),
-            (ClientId::Senpi, 2),
+            // +1: capture provider-reported ChatGPT subscription reply costs.
+            (ClientId::Senpi, 3),
             (ClientId::Proma, 0),
             // +3 for Prime Agent's independent history. v1->v2 strips a
             // leading BOM and recovers records containing undecodable
@@ -6910,10 +6912,10 @@ mod tests {
             (ClientId::PrimeAgent, 6),
         ] {
             let current = CacheIdentity::for_client(client);
-            let expected_diff = if matches!(client, ClientId::Omp | ClientId::Pi) {
-                4
-            } else {
-                3
+            let expected_diff = match client {
+                ClientId::Pi => 5,
+                ClientId::Omp | ClientId::Senpi => 4,
+                _ => 3,
             };
             assert_eq!(
                 current.parser_version,
@@ -6960,10 +6962,10 @@ mod tests {
             (ClientId::PrimeAgent, 8),
         ] {
             let current = CacheIdentity::for_client(client);
-            let expected_diff = if matches!(client, ClientId::Omp | ClientId::Pi) {
-                2
-            } else {
-                1
+            let expected_diff = match client {
+                ClientId::Pi => 3,
+                ClientId::Omp | ClientId::Senpi => 2,
+                _ => 1,
             };
             assert_eq!(
                 current.parser_version,
@@ -7010,10 +7012,10 @@ mod tests {
             (ClientId::PrimeAgent, 7),
         ] {
             let current = CacheIdentity::for_client(client);
-            let expected_diff = if matches!(client, ClientId::Omp | ClientId::Pi) {
-                3
-            } else {
-                2
+            let expected_diff = match client {
+                ClientId::Pi => 4,
+                ClientId::Omp | ClientId::Senpi => 3,
+                _ => 2,
             };
             assert_eq!(
                 current.parser_version,
@@ -9643,10 +9645,10 @@ mod tests {
             (
                 "pi-format",
                 &[
-                    (ClientId::Pi, 4),
+                    (ClientId::Pi, 5),
                     (ClientId::Kimchi, 2),
                     (ClientId::Omp, 3),
-                    (ClientId::Senpi, 2),
+                    (ClientId::Senpi, 3),
                     (ClientId::Proma, 0),
                     (ClientId::PrimeAgent, 4),
                 ],
