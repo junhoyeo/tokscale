@@ -1543,6 +1543,38 @@ describe("GET /api/users/[username]", () => {
     );
   });
 
+  it("accepts a custom range of exactly 370 days", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T12:00:00.000Z"));
+    mockState.pushSelectResult([
+      {
+        id: "user-1",
+        username: "alice",
+        displayName: "Alice",
+        avatarUrl: null,
+        createdAt: "2025-01-01T00:00:00.000Z",
+      },
+    ]);
+    mockState.pushSelectResult([{ totalTokens: 1000, totalCost: 10 }]);
+    mockState.pushSelectResult([]);
+    mockState.pushSelectResult([]);
+    mockState.pushExecuteResult([{ rank: 2 }]);
+
+    const response = await GET(
+      new Request(
+        "http://localhost:3000/api/users/alice?period=custom&from=2025-11-27&to=2026-12-01",
+      ),
+      { params: Promise.resolve({ username: "alice" }) },
+    );
+    const body = await response.json();
+    const range = { start: "2025-11-27", end: "2026-12-01" };
+
+    expect(response.status).toBe(200);
+    expect(body.period).toBe("custom");
+    expect(body.dateRange).toEqual(range);
+    expect(body.user.rankDateRange).toEqual(range);
+  });
+
   it("scopes rows, totals and rank to a custom range's own dates", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-28T12:00:00.000Z"));
@@ -1618,6 +1650,7 @@ describe("GET /api/users/[username]", () => {
     ["a reversed range", "from=2026-06-12&to=2026-06-10"],
     ["a missing end date", "from=2026-06-10"],
     ["an impossible date", "from=2026-02-30&to=2026-03-01"],
+    ["a range of 371 days", "from=2025-11-26&to=2026-12-01"],
   ])("falls back to the lifetime profile for %s", async (_label, query) => {
     mockState.pushSelectResult([
       {
