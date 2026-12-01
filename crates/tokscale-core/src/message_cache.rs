@@ -7002,8 +7002,8 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 6,
-                ClientId::Senpi => 5,
+                ClientId::Pi => 7,
+                ClientId::Senpi => 6,
                 ClientId::Omp => 4,
                 _ => 3,
             };
@@ -7053,8 +7053,8 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 4,
-                ClientId::Senpi => 3,
+                ClientId::Pi => 5,
+                ClientId::Senpi => 4,
                 ClientId::Omp => 2,
                 _ => 1,
             };
@@ -7104,8 +7104,8 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 5,
-                ClientId::Senpi => 4,
+                ClientId::Pi => 6,
+                ClientId::Senpi => 5,
                 ClientId::Omp => 3,
                 _ => 2,
             };
@@ -9737,10 +9737,10 @@ mod tests {
             (
                 "pi-format",
                 &[
-                    (ClientId::Pi, 6),
+                    (ClientId::Pi, 7),
                     (ClientId::Kimchi, 2),
                     (ClientId::Omp, 3),
-                    (ClientId::Senpi, 4),
+                    (ClientId::Senpi, 5),
                     (ClientId::Proma, 0),
                     (ClientId::PrimeAgent, 4),
                 ],
