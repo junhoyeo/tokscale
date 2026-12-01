@@ -1391,8 +1391,7 @@ mod tests {
         let first = TempDir::new().unwrap();
         let second = TempDir::new().unwrap();
         let non_executable = stub_agy(&first, "exit 0");
-        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o600))
-            .unwrap();
+        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o600)).unwrap();
         let executable = stub_agy(&second, "exit 0");
 
         let path = std::env::join_paths([first.path(), second.path()]).unwrap();
