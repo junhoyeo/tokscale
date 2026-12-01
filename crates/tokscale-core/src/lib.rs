@@ -10412,6 +10412,7 @@ mod tests {
                 model: sessions::copilot::ContextOrigin::Record,
                 session: sessions::copilot::ContextOrigin::Record,
                 agent: sessions::copilot::ContextOrigin::Missing,
+                workspace: None,
             });
             message
         };

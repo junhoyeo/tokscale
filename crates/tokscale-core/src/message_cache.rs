@@ -2061,7 +2061,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v10->v11: also scope span-id-only OTEL records to their source file;
         // unchanged v10 sources must not replay the old globally shared keys.
         // v11->v12: retain missing-vs-populated attribution across rotations.
-        ClientId::Copilot => 12,
+        // v12->v13: attribute OTEL usage to workspaces.
+        ClientId::Copilot => 13,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -6513,7 +6514,7 @@ mod tests {
         let cache = SourceMessageCache::load();
         for path in &paths {
             let entry = cache.get(identity, path).unwrap();
-            assert_eq!(entry.parser_version, 12);
+            assert_eq!(entry.parser_version, identity.parser_version);
             assert!(entry.messages[0]
                 .dedup_key
                 .as_ref()
@@ -6592,7 +6593,7 @@ mod tests {
             let cache = SourceMessageCache::load();
             for path in &paths {
                 let entry = cache.get(identity, path).unwrap();
-                assert_eq!(entry.parser_version, 12);
+                assert_eq!(entry.parser_version, identity.parser_version);
                 assert!(entry.messages[0]
                     .dedup_key
                     .as_ref()
@@ -6625,6 +6626,7 @@ mod tests {
             model: ContextOrigin::Missing,
             session: ContextOrigin::Trace,
             agent: ContextOrigin::Record,
+            workspace: None,
         });
         assert_eq!(bincode::options().serialize(&message).unwrap(), before);
         let restored: UnifiedMessage = bincode::options().deserialize(&before).unwrap();
@@ -6644,6 +6646,7 @@ mod tests {
             model: ContextOrigin::Missing,
             session: ContextOrigin::Trace,
             agent: ContextOrigin::Record,
+            workspace: None,
         });
         entry.messages[0].billing_identity = crate::sessions::BillingIdentity::from_explicit(
             Some("private-gateway"),
@@ -6722,8 +6725,68 @@ mod tests {
     }
 
     #[test]
-    fn test_copilot_context_parser_version_invalidates_pre_v12_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 12);
+    fn test_copilot_workspace_parser_version_invalidates_pre_v13_entries() {
+        assert_eq!(parser_version(ClientId::Copilot), 13);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_v12_shards_are_reparsed_with_workspace_attribution() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let otel = home.path().join(".copilot/otel");
+        fs::create_dir_all(&otel).unwrap();
+        let source = otel.join("copilot.jsonl");
+        fs::write(
+            &source,
+            r#"{"type":"span","traceId":"trace-workspace","spanId":"span-workspace","name":"chat gpt-4o","startTime":[1775934260,0],"resource":{"_rawAttributes":[["cwd","/workspaces/repo"]]},"attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"gpt-4o","gen_ai.conversation.id":"session","gen_ai.usage.input_tokens":10}}"#,
+        )
+        .unwrap();
+        let identity = CacheIdentity::for_client(ClientId::Copilot);
+        let predecessor = CacheIdentity {
+            namespace: identity.namespace,
+            parser_version: 12,
+        };
+        let fingerprint = SourceFingerprint::from_path(&source).unwrap();
+        let mut legacy = crate::sessions::copilot::parse_copilot_file(&source);
+        assert_eq!(legacy.len(), 1);
+        legacy[0].set_workspace(None::<String>, None::<String>);
+        let entry = CachedSourceEntry::new(
+            predecessor,
+            &source,
+            fingerprint.clone(),
+            legacy,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(identity, &source);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, predecessor, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+        let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
+            home.path().to_str().unwrap(),
+            &["copilot".to_string()],
+            None,
+            false,
+            &crate::scanner::ScannerSettings::default(),
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].workspace_key.as_deref(),
+            Some("/workspaces/repo")
+        );
+        assert_eq!(
+            SourceFingerprint::from_path(&source).unwrap(),
+            fingerprint,
+            "parser-version invalidation must not require a source rewrite"
+        );
+        let rebuilt = SourceMessageCache::load();
+        let rebuilt = rebuilt.get(identity, &source).unwrap();
+        assert_eq!(rebuilt.parser_version, identity.parser_version);
+        assert_eq!(
+            rebuilt.messages[0].workspace_key.as_deref(),
+            Some("/workspaces/repo")
+        );
     }
 
     #[test]
@@ -11670,6 +11733,7 @@ mod tests {
             model: ContextOrigin::Missing,
             session: ContextOrigin::Trace,
             agent: ContextOrigin::Record,
+            workspace: None,
         });
         // Claude's v13 decoder still shares Copilot's current number.
         assert_eq!(
