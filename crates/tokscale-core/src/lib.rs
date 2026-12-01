@@ -879,6 +879,33 @@ impl RecountProofBuilder {
     fn finish(self) -> ClientRecountProof {
         self.proof
     }
+
+    /// The proof without the days on which some model's corrected side exceeds
+    /// its previous side in any token field, the cost or the message count.
+    ///
+    /// Such a day holds rows the previous generation could not read, so its
+    /// `previous` side is not what the receiver stored. The receiver refuses
+    /// the whole day and treats every proof model as cost-unsafe; omitting it
+    /// keeps the remaining days usable.
+    fn finish_ordered_days(self) -> ClientRecountProof {
+        let mut proof = self.proof;
+        proof.retain(|_, models| models.values().all(RecountProofEntry::is_ordered));
+        proof
+    }
+}
+
+impl RecountProofEntry {
+    fn is_ordered(&self) -> bool {
+        let (previous, corrected) = (&self.previous.tokens, &self.corrected.tokens);
+        previous.input >= corrected.input
+            && previous.output >= corrected.output
+            && previous.cache_read >= corrected.cache_read
+            && previous.cache_write >= corrected.cache_write
+            && previous.cache_write_1h >= corrected.cache_write_1h
+            && previous.reasoning >= corrected.reasoning
+            && self.previous.cost >= self.corrected.cost
+            && self.previous.messages >= self.corrected.messages
+    }
 }
 
 /// Token-bearing usage submitted at zero cost because it cannot be priced
@@ -5258,16 +5285,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
         // every persisted copy of an API request; the request_id key collapses
         // them. Record both views from the same rows so the receiver can
         // subtract exactly the over-count instead of trusting a lower total.
-        // JSONL session logs were never read by generation 1, so duplicates
-        // dropped from JSONL sources must not claim generation-1 over-counts.
+        // Generation 1 never read JSONL session logs: their rows count only on
+        // the corrected side, and their duplicates prove nothing.
         let mut devin_cli_seen = HashSet::new();
         let mut devin_cli_proof = RecountProofBuilder::default();
         for (outcome, _, is_sqlite) in devin_cli_outcomes {
             for message in outcome.messages {
                 let kept = should_keep_deduped_message(&mut devin_cli_seen, &message);
                 if let Some((date, model_id)) = flushed_message_identity(&message, &flush_context) {
-                    if kept {
+                    if kept && is_sqlite {
                         devin_cli_proof.record_kept(&date, &model_id, &message);
+                    } else if kept {
+                        devin_cli_proof.record_corrected(&date, &model_id, &message);
                     } else if is_sqlite
                         && sessions::devin::is_devin_cli_request_dedup_key(
                             message.dedup_key.as_deref(),
@@ -5290,7 +5319,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 source_cache.insert(entry);
             }
         }
-        let proof = devin_cli_proof.finish();
+        let proof = devin_cli_proof.finish_ordered_days();
         if !proof.is_empty() {
             recount_proofs.insert(ClientId::DevinCli.as_str().to_string(), proof);
         }
@@ -26592,11 +26621,56 @@ mod tests {
             assert_eq!(proof.corrected.messages, 3);
             assert_eq!(proof.corrected.tokens.input, 67 + 10 + 40);
             assert_eq!(proof.corrected.tokens.output, 103 + 5 + 12);
-            // Previous == corrected + ONLY the single SQLite duplicate of req-1 (4 messages).
-            // Cross-store duplicates dropped from log.jsonl must NOT inflate previous.
-            assert_eq!(proof.previous.messages, 4);
-            assert_eq!(proof.previous.tokens.input, 67 * 2 + 10 + 40);
-            assert_eq!(proof.previous.tokens.output, 103 * 2 + 5 + 12);
+            // Previous is what generation 1 counted: the SQLite rows only, both
+            // copies of req-1 plus req-2. Generation 1 never read log.jsonl, so
+            // neither its duplicates nor its new req-3 belong on this side.
+            assert_eq!(proof.previous.messages, 3);
+            assert_eq!(proof.previous.tokens.input, 67 * 2 + 10);
+            assert_eq!(proof.previous.tokens.output, 103 * 2 + 5);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn devin_cli_log_only_growth_omits_a_day_generation_one_could_not_have_counted() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+
+            // One SQLite request without duplicates, then a log.jsonl request
+            // generation 1 never saw, on the same day and model.
+            let (_db_path, conn) = database(home.path());
+            append(&conn, "req-1", 67, 103);
+            let session_dir = home.path().join(".local/share/devin/cli/sessions/sess");
+            std::fs::create_dir_all(&session_dir).unwrap();
+            std::fs::write(
+                session_dir.join("meta.json"),
+                r#"{"id":"sess","model":"gpt-5","working_directory":"/tmp/project"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                session_dir.join("log.jsonl"),
+                concat!(
+                    r#"{"kind":"node","at":1700000002.0,"node":{"id":3,"message":{"role":"assistant","metadata":{"request_id":"req-3","metrics":{"input_tokens":40,"output_tokens":12}}}}}"#,
+                    "\n"
+                ),
+            )
+            .unwrap();
+
+            let (messages, outcome) = scan(home.path(), SourceCachePolicy::Persistent);
+            assert_eq!(messages.len(), 2);
+            assert!(outcome.source_reads["devin-cli"].complete());
+            // The corrected side (107/115/2) would exceed the previous side
+            // (67/103/1). The receiver rejects such a day outright, so the scan
+            // must not send it at all.
+            let date = messages[0].date.as_str();
+            assert!(
+                outcome
+                    .recount_proofs
+                    .get("devin-cli")
+                    .is_none_or(|days| !days.contains_key(date)),
+                "unordered proof day was sent: {:?}",
+                outcome.recount_proofs.get("devin-cli")
+            );
         }
 
         #[test]

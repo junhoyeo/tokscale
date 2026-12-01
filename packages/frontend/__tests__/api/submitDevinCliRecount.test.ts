@@ -1418,6 +1418,31 @@ describe("POST /api/submit devin-cli recount proof", () => {
     ).toBe(true);
   });
 
+  it("lands a day with session-log growth on the corrected SQLite count plus the new rows", async () => {
+    // Generation 1 read only sessions.db: req-1 twice (67 + 103 tokens each)
+    // and req-2 (10 + 5), so the device stored 355 tokens in 3 messages. The
+    // corrected scan keeps one req-1, req-2, and req-3 (40 + 12) that only the
+    // new log.jsonl holds: 237 tokens in 3 messages.
+    const legacy = { tokens: 355, cost: 0.355, messages: 3 };
+    const corrected = { date: "2026-10-07", tokens: 237, cost: 0.237, messages: 3 };
+
+    const store = newStore();
+    seedDay(store, "2026-10-07", { "devin-cli": recountCell(legacy.tokens, legacy.cost, legacy.messages) });
+    await submit(store, submissionBody([{ ...corrected, previous: legacy }]));
+    expect(storedClientTokens(store, "2026-10-07", "devin-cli")).toBe(237);
+    expect(storedCost(store)).toBeCloseTo(0.237, 4);
+
+    // A previous side that also claims the log.jsonl rows (4 messages, 407
+    // tokens) matches nothing generation 1 stored, so the inflated day stays.
+    const misproven = newStore();
+    seedDay(misproven, "2026-10-07", { "devin-cli": recountCell(legacy.tokens, legacy.cost, legacy.messages) });
+    await submit(
+      misproven,
+      submissionBody([{ ...corrected, previous: { tokens: 407, cost: 0.407, messages: 4 } }]),
+    );
+    expect(storedClientTokens(misproven, "2026-10-07", "devin-cli")).toBe(355);
+  });
+
   it("refuses a proof whose corrected cost sits below the submitted snapshot", async () => {
     const store = newStore();
     seedDay(store, "2026-10-07", { "devin-cli": recountCell(2_000, 20) });
