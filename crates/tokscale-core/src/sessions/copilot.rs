@@ -264,7 +264,12 @@ impl PendingUsageCandidate {
             .or_else(|| trace_context.and_then(|context| context.agent_id.clone()));
 
         let (workspace_key, workspace_label) = trace_context
-            .map(|context| (context.workspace_key.clone(), context.workspace_label.clone()))
+            .map(|context| {
+                (
+                    context.workspace_key.clone(),
+                    context.workspace_label.clone(),
+                )
+            })
             .unwrap_or((None, None));
         CopilotUsageCandidate {
             source: self.source,
@@ -915,7 +920,17 @@ fn workspace_from_record(
     let explicit_cwd = resource_attributes_object
         .and_then(|attrs| attrs.get("cwd").and_then(Value::as_str))
         .or_else(|| resource_raw_attribute(record, "cwd").and_then(Value::as_str))
-        .or_else(|| first_non_empty_attr(attributes, &["cwd", "process.cwd", "process.working_directory", "working_directory"]))
+        .or_else(|| {
+            first_non_empty_attr(
+                attributes,
+                &[
+                    "cwd",
+                    "process.cwd",
+                    "process.working_directory",
+                    "working_directory",
+                ],
+            )
+        })
         .map(str::trim)
         .filter(|value| !value.is_empty());
 
@@ -941,7 +956,12 @@ fn workspace_from_record(
         .or_else(|| {
             first_non_empty_attr(
                 attributes,
-                &["project.name", "workspace.name", "github.copilot.project.name", "github.copilot.workspace.name"],
+                &[
+                    "project.name",
+                    "workspace.name",
+                    "github.copilot.project.name",
+                    "github.copilot.workspace.name",
+                ],
             )
         });
 
@@ -954,7 +974,11 @@ fn workspace_from_record(
 
     let file_path = first_non_empty_attr(
         attributes,
-        &["github.copilot.tool.parameters.file_path", "file_path", "code.file.path"],
+        &[
+            "github.copilot.tool.parameters.file_path",
+            "file_path",
+            "code.file.path",
+        ],
     );
     if let Some(file_path) = file_path {
         if let Some(workspace_key) = infer_workspace_from_file_path(file_path) {
@@ -965,7 +989,11 @@ fn workspace_from_record(
 
     let repository = first_non_empty_attr(
         attributes,
-        &["github.copilot.git.repository", "vcs.repository.url", "git.repository"],
+        &[
+            "github.copilot.git.repository",
+            "vcs.repository.url",
+            "git.repository",
+        ],
     );
     if let Some(repository) = repository {
         let name = repository
@@ -988,9 +1016,7 @@ fn resource_raw_attribute<'a>(record: &'a Value, key: &str) -> Option<&'a Value>
         .and_then(Value::as_array)?
         .iter()
         .filter_map(Value::as_array)
-        .find_map(|pair| {
-            (pair.len() >= 2 && pair[0].as_str() == Some(key)).then(|| &pair[1])
-        })
+        .find_map(|pair| (pair.len() >= 2 && pair[0].as_str() == Some(key)).then(|| &pair[1]))
 }
 
 fn infer_workspace_from_file_path(file_path: &str) -> Option<String> {
@@ -1543,7 +1569,10 @@ mod tests {
         );
 
         let message = parse_copilot_file(file.path()).pop().unwrap();
-        assert_eq!(message.workspace_key.as_deref(), Some("/workspaces/tokscale"));
+        assert_eq!(
+            message.workspace_key.as_deref(),
+            Some("/workspaces/tokscale")
+        );
         assert_eq!(message.workspace_label.as_deref(), Some("tokscale"));
     }
 
@@ -2712,6 +2741,8 @@ mod tests {
     #[test]
     fn test_merge_copilot_duplicate_recovers_agent_and_keeps_primary_identity() {
         let primary = CopilotUsageCandidate {
+            workspace_key: None,
+            workspace_label: None,
             source: CopilotUsageSource::ChatSpan,
             trace_id: Some("trace-merge-helper".to_string()),
             response_id: None,
@@ -2741,6 +2772,8 @@ mod tests {
             },
         };
         let duplicate = CopilotUsageCandidate {
+            workspace_key: None,
+            workspace_label: None,
             source: CopilotUsageSource::AgentSummarySpan,
             trace_id: Some("trace-duplicate".to_string()),
             response_id: Some("response-duplicate".to_string()),
