@@ -105,6 +105,9 @@ const RPC_PATH: &str = "/exa.language_server_pb.LanguageServerService/RetrieveUs
 /// stalled candidate already costs.
 const DISCOVERY_ROUND_TIMEOUT: Duration = Duration::from_secs(5);
 const AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a failed `agy` quota run is reused instead of spawning `agy` again.
+/// Matches the TUI's remote-stats retry interval.
+const AGY_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 // ── Wire format ──
 
@@ -257,15 +260,13 @@ async fn quota_with_discovery_fallback(
 ) -> Result<QuotaSummary> {
     match (outcome, agy) {
         (DiscoveryOutcome::Found(summary), _) if !summary.groups.is_empty() => Ok(summary),
-        (outcome, Some(agy)) => fetch_cli_quota(agy, AGY_QUOTA_TIMEOUT)
-            .await
-            .map_err(|cli_err| {
-                if let DiscoveryOutcome::CsrfAuthRequired { port } = outcome {
-                    anyhow::anyhow!(csrf_auth_required_message(port))
-                } else {
-                    cli_err
-                }
-            }),
+        (outcome, Some(agy)) => fetch_cli_quota_with_backoff(agy).await.map_err(|cli_err| {
+            if let DiscoveryOutcome::CsrfAuthRequired { port } = outcome {
+                anyhow::anyhow!(csrf_auth_required_message(port))
+            } else {
+                cli_err
+            }
+        }),
         (DiscoveryOutcome::Found(summary), None) => Ok(summary),
         (DiscoveryOutcome::CsrfAuthRequired { port }, None) => {
             anyhow::bail!("{}", csrf_auth_required_message(port))
@@ -274,6 +275,41 @@ async fn quota_with_discovery_fallback(
             anyhow::bail!("Antigravity language server is not running")
         }
     }
+}
+
+type AgyFailures =
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, String)>>;
+
+/// The last failed `agy` quota run per executable. With `agy` on PATH but no
+/// signed-in session, every refresh would otherwise spawn it again.
+fn agy_failures() -> &'static AgyFailures {
+    static FAILURES: std::sync::OnceLock<AgyFailures> = std::sync::OnceLock::new();
+    FAILURES.get_or_init(Default::default)
+}
+
+/// Run `agy` for quota unless it failed within [`AGY_RETRY_INTERVAL`], in
+/// which case that failure is reported again without spawning it.
+async fn fetch_cli_quota_with_backoff(agy: &Path) -> Result<QuotaSummary> {
+    let recent_failure = agy_failures()
+        .lock()
+        .ok()
+        .and_then(|failures| failures.get(agy).cloned())
+        .filter(|(at, _)| at.elapsed() < AGY_RETRY_INTERVAL);
+    if let Some((_, message)) = recent_failure {
+        anyhow::bail!(message);
+    }
+
+    let result = fetch_cli_quota(agy, AGY_QUOTA_TIMEOUT).await;
+    if let Ok(mut failures) = agy_failures().lock() {
+        match &result {
+            Ok(_) => failures.remove(agy),
+            Err(error) => failures.insert(
+                agy.to_path_buf(),
+                (std::time::Instant::now(), format!("{error:#}")),
+            ),
+        };
+    }
+    result
 }
 
 async fn fetch_cli_quota(agy: &Path, timeout: Duration) -> Result<QuotaSummary> {
@@ -1649,6 +1685,53 @@ JSON"#,
         let agy = stub_agy(&directory, "printf 'Weekly Limit Remaining 100%%'");
         let error = fetch_cli_quota(&agy, AGY_QUOTA_TIMEOUT).await.unwrap_err();
         assert_eq!(error.to_string(), "could not parse agy quota JSON");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_agy_quota_probe_is_not_retried_until_the_interval_passes() {
+        let directory = TempDir::new().unwrap();
+        let runs = directory.path().join("runs");
+        let agy = stub_agy(
+            &directory,
+            &format!("echo run >> '{}'\nexit 3", runs.display()),
+        );
+        let run_count = || {
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        for _ in 0..3 {
+            let error = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("agy quota command failed"));
+        }
+        assert_eq!(
+            run_count(),
+            1,
+            "a refresh inside the interval must not spawn agy"
+        );
+
+        let expired = std::time::Instant::now()
+            .checked_sub(AGY_RETRY_INTERVAL + Duration::from_secs(1))
+            .unwrap();
+        agy_failures()
+            .lock()
+            .unwrap()
+            .get_mut(&agy)
+            .expect("the failure is recorded for this agy")
+            .0 = expired;
+        let _ = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            run_count(),
+            2,
+            "agy is asked again once the interval has passed"
+        );
     }
 
     #[cfg(unix)]

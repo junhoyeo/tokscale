@@ -5,7 +5,7 @@
 //! aggregate agent records are only used as a fallback to avoid double counting.
 
 use super::utils::{file_modified_timestamp_ms, for_each_json_line};
-use super::UnifiedMessage;
+use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde_json::{Map, Value};
@@ -105,6 +105,7 @@ struct TraceContext {
     session_id: Option<String>,
     session_id_priority: SessionIdPriority,
     agent_id: Option<String>,
+    workspace: Option<WorkspaceEvidence>,
 }
 
 /// Whether an attribution was observed or merely a display fallback. Provider
@@ -126,6 +127,43 @@ pub struct CopilotContextProvenance {
     pub model: ContextOrigin,
     pub session: ContextOrigin,
     pub agent: ContextOrigin,
+    /// Rank of the evidence behind the row's workspace, so merges across
+    /// files keep the strongest workspace with its own label.
+    pub workspace: Option<WorkspaceRank>,
+}
+
+/// How a workspace was identified, weakest first.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum WorkspaceRank {
+    Repository,
+    ProjectName,
+    Cwd,
+}
+
+/// A workspace key and its label, which always travel together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceEvidence {
+    key: String,
+    label: Option<String>,
+    rank: WorkspaceRank,
+}
+
+/// The higher-ranked workspace; on equal rank the smaller key, so the result
+/// does not depend on the order records or files are read.
+fn preferred_workspace(
+    current: Option<WorkspaceEvidence>,
+    candidate: Option<WorkspaceEvidence>,
+) -> Option<WorkspaceEvidence> {
+    match (current, candidate) {
+        (Some(current), Some(candidate)) => {
+            let replace = candidate.rank > current.rank
+                || (candidate.rank == current.rank && candidate.key < current.key);
+            Some(if replace { candidate } else { current })
+        }
+        (current, candidate) => current.or(candidate),
+    }
 }
 
 struct CopilotUsageCandidate {
@@ -135,6 +173,7 @@ struct CopilotUsageCandidate {
     model: String,
     provider_id: String,
     session_id: String,
+    workspace: Option<WorkspaceEvidence>,
     timestamp_ms: i64,
     duration_ms: Option<i64>,
     start_timestamp_ms: Option<i64>,
@@ -176,6 +215,8 @@ struct PendingUsageCandidate {
     index: usize,
     /// The record's own `gen_ai.agent.id`.
     agent: Option<String>,
+    /// The workspace named by the record itself, including its resource.
+    workspace: Option<WorkspaceEvidence>,
 }
 
 impl PendingUsageCandidate {
@@ -211,6 +252,7 @@ impl PendingUsageCandidate {
                 self.agent.is_some(),
                 trace_context.is_some_and(|c| c.agent_id.is_some()),
             ),
+            workspace: None,
         };
         let model = self
             .model
@@ -259,6 +301,15 @@ impl PendingUsageCandidate {
             .agent
             .or_else(|| trace_context.and_then(|context| context.agent_id.clone()));
 
+        // A record's own workspace wins unless its trace names a stronger one.
+        let trace_workspace = trace_context
+            .and_then(|context| context.workspace.clone())
+            .filter(|trace| {
+                self.workspace
+                    .as_ref()
+                    .is_none_or(|direct| trace.rank > direct.rank)
+            });
+        let workspace = trace_workspace.or(self.workspace);
         CopilotUsageCandidate {
             source: self.source,
             trace_id: self.trace_id,
@@ -266,6 +317,7 @@ impl PendingUsageCandidate {
             model,
             provider_id,
             session_id,
+            workspace,
             timestamp_ms: self.timestamp_ms,
             duration_ms: self.duration_ms,
             start_timestamp_ms: self.start_timestamp_ms,
@@ -302,7 +354,12 @@ impl CopilotUsageCandidate {
         );
         message.duration_ms = self.duration_ms;
         message.agent = self.agent.map(crate::sessions::SharedStr::from);
-        message.copilot_context = Some(self.context);
+        let mut context = self.context;
+        if let Some(workspace) = self.workspace {
+            context.workspace = Some(workspace.rank);
+            message.set_workspace(Some(workspace.key), workspace.label);
+        }
+        message.copilot_context = Some(context);
         message
     }
 
@@ -354,6 +411,8 @@ impl CopilotUsageCandidate {
             self.agent_is_direct = duplicate.agent_is_direct;
             self.context.agent = duplicate.context.agent;
         }
+
+        self.workspace = preferred_workspace(self.workspace.take(), duplicate.workspace);
     }
 }
 
@@ -401,6 +460,7 @@ fn accumulate_trace_context(contexts: &mut HashMap<String, TraceContext>, record
             session_id: None,
             session_id_priority: SessionIdPriority::Missing,
             agent_id: None,
+            workspace: None,
         });
 
     if context.model.is_none() {
@@ -412,6 +472,10 @@ fn accumulate_trace_context(contexts: &mut HashMap<String, TraceContext>, record
             context.session_id = Some(session_id.to_string());
             context.session_id_priority = priority;
         }
+    }
+
+    if let Some(workspace) = workspace_from_record(record, attributes) {
+        context.workspace = preferred_workspace(context.workspace.take(), Some(workspace));
     }
 }
 
@@ -680,6 +744,7 @@ fn candidate_from_attributes(
         .iter()
         .find_map(|key| attributes.get(*key).and_then(value_as_i64));
     let agent = first_non_empty_attr(attributes, &["gen_ai.agent.id"]).map(str::to_string);
+    let workspace = workspace_from_record(record, attributes);
 
     Some(PendingUsageCandidate {
         source,
@@ -697,6 +762,7 @@ fn candidate_from_attributes(
         tokens,
         index,
         agent,
+        workspace,
     })
 }
 
@@ -878,6 +944,120 @@ fn is_valid_span_identity_id(id: &str) -> bool {
     !id.is_empty() && !id.chars().all(|c| c == '0')
 }
 
+const CWD_ATTRS: &[&str] = &[
+    "cwd",
+    "process.cwd",
+    "process.working_directory",
+    "working_directory",
+];
+const PROJECT_NAME_ATTRS: &[&str] = &[
+    "project.name",
+    "workspace.name",
+    "github.copilot.project.name",
+    "github.copilot.workspace.name",
+];
+const REPOSITORY_ATTRS: &[&str] = &[
+    "copilot_chat.repo.remote_url",
+    "github.copilot.git.repository",
+    "vcs.repository.url",
+    "git.repository",
+];
+
+/// The strongest workspace a record names in its resource attributes, raw
+/// resource attributes, or own attributes. Values are taken only from the
+/// record; log paths are never resolved against this machine's filesystem.
+fn workspace_from_record(
+    record: &Value,
+    attributes: &Map<String, Value>,
+) -> Option<WorkspaceEvidence> {
+    let resource = record
+        .pointer("/resource/attributes")
+        .and_then(Value::as_object);
+    let raw_resource = record
+        .pointer("/resource/_rawAttributes")
+        .and_then(Value::as_array);
+    let first = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|key| {
+                resource
+                    .and_then(|attrs| attrs.get(*key))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+            .or_else(|| {
+                keys.iter()
+                    .find_map(|key| raw_resource.and_then(|pairs| raw_attribute(pairs, key)))
+            })
+            .or_else(|| first_non_empty_attr(attributes, keys))
+            .map(str::to_string)
+    };
+
+    if let Some(key) = first(CWD_ATTRS).and_then(|cwd| normalize_workspace_key(&cwd)) {
+        return Some(WorkspaceEvidence {
+            label: workspace_label_from_key(&key),
+            key,
+            rank: WorkspaceRank::Cwd,
+        });
+    }
+
+    if let Some(name) = first(PROJECT_NAME_ATTRS) {
+        let name = name.trim_matches(['/', '\\']).trim();
+        if !name.is_empty() {
+            return Some(WorkspaceEvidence {
+                key: name.to_string(),
+                label: Some(name.to_string()),
+                rank: WorkspaceRank::ProjectName,
+            });
+        }
+    }
+
+    let (key, label) = first(REPOSITORY_ATTRS).and_then(|url| repository_identity(&url))?;
+    Some(WorkspaceEvidence {
+        key,
+        label: Some(label),
+        rank: WorkspaceRank::Repository,
+    })
+}
+
+/// A non-empty value from an SDK resource's `[[key, value], ...]` pairs.
+fn raw_attribute<'a>(pairs: &'a [Value], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .filter_map(Value::as_array)
+        .filter(|pair| pair.first().and_then(Value::as_str) == Some(key))
+        .filter_map(|pair| pair.get(1).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+}
+
+/// `host/owner/repo` and `repo` from a git remote URL or scp-style address.
+/// User info, port, query and fragment are dropped so credentials embedded in
+/// a remote never become part of the key or label.
+fn repository_identity(url: &str) -> Option<(String, String)> {
+    let url = url.trim();
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').unwrap_or((rest, "")),
+        // scp form: [user@]host:owner/repo
+        None => match url.split_once(':') {
+            Some((host, path)) if !host.contains('/') => (host, path),
+            _ => ("", url),
+        },
+    };
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default().trim();
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
+    let repo = path.rsplit('/').next().filter(|repo| !repo.is_empty())?;
+    let key = if host.is_empty() {
+        path.to_string()
+    } else {
+        format!("{}/{path}", host.to_ascii_lowercase())
+    };
+    Some((key, repo.to_string()))
+}
+
 fn trace_id_from_record(value: &Value) -> Option<&str> {
     // Filter each candidate individually: a zero/empty top-level sentinel must
     // fall through to a valid nested `spanContext` id instead of masking it.
@@ -1025,11 +1205,36 @@ fn enrich_context(existing: &mut UnifiedMessage, other: &UnifiedMessage) {
             model: ContextOrigin::Record,
             session: ContextOrigin::Record,
             agent: ContextOrigin::Record,
+            workspace: None,
         });
         context.model = context.model.max(other.model);
         context.session = context.session.max(other.session);
         context.agent = context.agent.max(other.agent);
     }
+}
+
+fn message_workspace(message: &UnifiedMessage) -> Option<WorkspaceEvidence> {
+    let key = message.workspace_key.as_deref()?;
+    Some(WorkspaceEvidence {
+        key: key.to_string(),
+        label: message.workspace_label.as_deref().map(str::to_string),
+        rank: message
+            .copilot_context
+            .and_then(|context| context.workspace)
+            .unwrap_or(WorkspaceRank::Repository),
+    })
+}
+
+fn merge_message_workspace(existing: &mut UnifiedMessage, other: &UnifiedMessage) {
+    let Some(workspace) =
+        preferred_workspace(message_workspace(existing), message_workspace(other))
+    else {
+        return;
+    };
+    if let Some(context) = &mut existing.copilot_context {
+        context.workspace = Some(workspace.rank);
+    }
+    existing.set_workspace(Some(workspace.key), workspace.label);
 }
 
 fn compare_messages(a: &UnifiedMessage, b: &UnifiedMessage) -> std::cmp::Ordering {
@@ -1115,6 +1320,7 @@ pub(crate) fn merge_copilot_messages(mut messages: Vec<UnifiedMessage>) -> Vec<U
                 existing.tokens.reasoning.max(message.tokens.reasoning),
             );
             existing.duration_ms = existing.duration_ms.max(message.duration_ms);
+            merge_message_workspace(existing, &message);
             // These OTEL rows have no provider-reported cost. The cached
             // lane must price the merged usage, not either earlier snapshot.
             existing.cost = 0.0;
@@ -1397,6 +1603,200 @@ mod tests {
     }
 
     #[test]
+    fn parser_extracts_cwd_and_project_resource_attributes() {
+        let file = create_test_file(
+            &serde_json::json!({
+                "type":"span",
+                "traceId":"trace-workspace",
+                "spanId":"span-workspace",
+                "name":"chat test-model",
+                "resource":{"_rawAttributes":[["cwd","/workspaces/tokscale"],["project.name","tokscale"]]},
+                "attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"test-model","gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":5}
+            }).to_string(),
+        );
+
+        let message = parse_copilot_file(file.path()).pop().unwrap();
+        assert_eq!(
+            message.workspace_key.as_deref(),
+            Some("/workspaces/tokscale")
+        );
+        assert_eq!(message.workspace_label.as_deref(), Some("tokscale"));
+    }
+
+    #[test]
+    fn parser_extracts_git_repository_as_project_fallback() {
+        let file = create_test_file(
+            &serde_json::json!({
+                "type":"span",
+                "traceId":"trace-git",
+                "spanId":"span-git",
+                "name":"invoke_agent GitHub Copilot Chat",
+                "attributes":{"gen_ai.operation.name":"invoke_agent","github.copilot.git.repository":"https://github.com/twsl/tokscale.git","gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":5}
+            }).to_string(),
+        );
+
+        let message = parse_copilot_file(file.path()).pop().unwrap();
+        assert_eq!(
+            message.workspace_key.as_deref(),
+            Some("github.com/twsl/tokscale")
+        );
+        assert_eq!(message.workspace_label.as_deref(), Some("tokscale"));
+    }
+
+    fn parse_workspace_records(records: &[serde_json::Value]) -> UnifiedMessage {
+        let content = records
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let file = create_test_file(&content);
+        let mut messages = parse_copilot_file(file.path());
+        assert_eq!(messages.len(), 1);
+        messages.pop().unwrap()
+    }
+
+    fn workspace_chat_span() -> serde_json::Value {
+        serde_json::json!({
+            "type":"span",
+            "traceId":"11111111111111111111111111111111",
+            "spanId":"2222222222222222",
+            "name":"chat gpt-4o",
+            "startTime":[1775934260i64,0],
+            "attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"gpt-4o","gen_ai.usage.input_tokens":10}
+        })
+    }
+
+    fn workspace_of(message: &UnifiedMessage) -> (Option<&str>, Option<&str>) {
+        (
+            message.workspace_key.as_deref(),
+            message.workspace_label.as_deref(),
+        )
+    }
+
+    #[test]
+    fn untraced_sdk_log_uses_its_own_resource_cwd() {
+        // Emitted by @opentelemetry/sdk-logs 0.212.0 outside an active span:
+        // the resource is attached, spanContext is not.
+        let record: serde_json::Value = serde_json::from_str(
+            r#"{"hrTime":[1795277048,930000000],"hrTimeObserved":[1795277048,930000000],"resource":{"_rawAttributes":[["service.name","copilot-chat"],["cwd","/workspaces/repo"],["project.name","repo"]],"_asyncAttributesPending":false},"instrumentationScope":{"name":"copilot-chat"},"attributes":{"event.name":"gen_ai.client.inference.operation.details","gen_ai.response.model":"gpt-4o","gen_ai.usage.input_tokens":10},"_body":"GenAI inference: gpt-4o","totalAttributesCount":3,"_isReadonly":true,"_logRecordLimits":{"attributeCountLimit":128,"attributeValueLengthLimit":null}}"#,
+        )
+        .unwrap();
+
+        let message = parse_workspace_records(&[record]);
+        assert_eq!(message.tokens.input, 10);
+        assert_eq!(
+            workspace_of(&message),
+            (Some("/workspaces/repo"), Some("repo"))
+        );
+    }
+
+    #[test]
+    fn empty_resource_project_name_falls_back_to_workspace_name() {
+        let mut record = workspace_chat_span();
+        record["resource"] =
+            serde_json::json!({"_rawAttributes":[["project.name",""],["workspace.name","repo"]]});
+
+        let message = parse_workspace_records(&[record]);
+        assert_eq!(workspace_of(&message), (Some("repo"), Some("repo")));
+    }
+
+    #[test]
+    fn resource_repository_url_names_the_workspace() {
+        let mut record = workspace_chat_span();
+        record["resource"] = serde_json::json!({"_rawAttributes":[["vcs.repository.url","https://example.org/org/project.git"]]});
+
+        let message = parse_workspace_records(&[record]);
+        assert_eq!(
+            workspace_of(&message),
+            (Some("example.org/org/project"), Some("project"))
+        );
+    }
+
+    #[test]
+    fn invoke_agent_remote_url_attributes_the_same_trace_chat() {
+        let mut invoke = workspace_chat_span();
+        invoke["name"] = serde_json::json!("invoke_agent GitHub Copilot Chat");
+        invoke["spanId"] = serde_json::json!("3333333333333333");
+        invoke["attributes"] = serde_json::json!({
+            "gen_ai.operation.name":"invoke_agent",
+            "copilot_chat.repo.remote_url":"https://github.com/org/tokscale"
+        });
+
+        let message = parse_workspace_records(&[workspace_chat_span(), invoke]);
+        assert_eq!(
+            workspace_of(&message),
+            (Some("github.com/org/tokscale"), Some("tokscale"))
+        );
+    }
+
+    #[test]
+    fn explicit_cwd_outranks_an_earlier_repository_in_the_trace() {
+        let mut chat = workspace_chat_span();
+        chat["attributes"]["vcs.repository.url"] =
+            serde_json::json!("https://example.org/org/project.git");
+        let mut tool = workspace_chat_span();
+        tool["name"] = serde_json::json!("execute_tool");
+        tool["spanId"] = serde_json::json!("4444444444444444");
+        tool["attributes"] = serde_json::json!({"cwd":"/workspaces/project"});
+
+        let message = parse_workspace_records(&[chat, tool]);
+        assert_eq!(
+            workspace_of(&message),
+            (Some("/workspaces/project"), Some("project"))
+        );
+    }
+
+    #[test]
+    fn repository_url_drops_credentials_query_and_fragment() {
+        for url in [
+            "https://alice:s3cret@github.com/org/repo.git?token=abc#frag",
+            "ssh://git@github.com:22/org/repo.git",
+            "git@github.com:org/repo.git",
+        ] {
+            let mut record = workspace_chat_span();
+            record["attributes"]["copilot_chat.repo.remote_url"] = serde_json::json!(url);
+
+            let message = parse_workspace_records(&[record]);
+            assert_eq!(
+                workspace_of(&message),
+                (Some("github.com/org/repo"), Some("repo")),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_file_merge_keeps_each_label_with_its_key() {
+        let mut root = workspace_chat_span();
+        root["attributes"]["cwd"] = serde_json::json!("/");
+        let mut project = workspace_chat_span();
+        project["attributes"]["cwd"] = serde_json::json!("/project");
+        let root = parse_workspace_records(&[root]);
+        let project = parse_workspace_records(&[project]);
+
+        for rows in [
+            vec![root.clone(), project.clone()],
+            vec![project.clone(), root.clone()],
+        ] {
+            let merged = merge_copilot_messages(rows);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(workspace_of(&merged[0]), (Some("/"), None));
+        }
+    }
+
+    #[test]
+    fn file_path_attributes_do_not_probe_the_local_filesystem() {
+        let repo = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        let file_path = repo.path().join("src").join("main.rs");
+        let mut record = workspace_chat_span();
+        record["attributes"]["file_path"] = serde_json::json!(file_path.to_string_lossy());
+
+        let message = parse_workspace_records(&[record]);
+        assert_eq!(workspace_of(&message), (None, None));
+    }
+
+    #[test]
     fn rotation_context_fills_only_missing_values_in_either_order() {
         let rich = context_snapshot(Some("gpt-4o"), Some("session"), Some("agent"));
         for sparse in [
@@ -1513,6 +1913,7 @@ mod tests {
                         model: origin(model),
                         session: origin(session),
                         agent: origin(agent),
+                        workspace: None,
                     });
                     profiles.push(row);
                 }
@@ -2544,6 +2945,7 @@ mod tests {
     #[test]
     fn test_merge_copilot_duplicate_recovers_agent_and_keeps_primary_identity() {
         let primary = CopilotUsageCandidate {
+            workspace: None,
             source: CopilotUsageSource::ChatSpan,
             trace_id: Some("trace-merge-helper".to_string()),
             response_id: None,
@@ -2570,9 +2972,11 @@ mod tests {
                 model: ContextOrigin::Record,
                 session: ContextOrigin::Record,
                 agent: ContextOrigin::Missing,
+                workspace: None,
             },
         };
         let duplicate = CopilotUsageCandidate {
+            workspace: None,
             source: CopilotUsageSource::AgentSummarySpan,
             trace_id: Some("trace-duplicate".to_string()),
             response_id: Some("response-duplicate".to_string()),
@@ -2599,6 +3003,7 @@ mod tests {
                 model: ContextOrigin::Record,
                 session: ContextOrigin::Record,
                 agent: ContextOrigin::Record,
+                workspace: None,
             },
         };
 
