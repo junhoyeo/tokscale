@@ -5,14 +5,22 @@ const loadPublicProfileDevicesForPage = vi.fn();
 const getSession = vi.fn();
 const getModerationNotice = vi.fn();
 
+const notFound = vi.fn();
+const permanentRedirect = vi.fn();
+const redirect = vi.fn();
+
 vi.mock("next/navigation", () => ({
-  notFound: vi.fn(),
-  permanentRedirect: vi.fn(),
+  notFound,
+  permanentRedirect,
+  redirect,
 }));
 
 vi.mock("@/lib/publicProfileData", () => ({
   loadPublicProfileForPage,
-  parseProfileWindow: () => ({ period: "all", customRange: null }),
+  parseProfileWindow: (period?: string) => ({
+    period: period ?? "all",
+    customRange: null,
+  }),
 }));
 vi.mock("@/lib/publicProfileDevices", () => ({ loadPublicProfileDevicesForPage }));
 vi.mock("@/lib/auth/session", () => ({ getSession }));
@@ -69,6 +77,9 @@ beforeEach(() => {
   loadPublicProfileDevicesForPage.mockReset();
   getSession.mockReset();
   getModerationNotice.mockReset();
+  notFound.mockReset();
+  permanentRedirect.mockReset();
+  redirect.mockReset();
 
   loadPublicProfileForPage.mockResolvedValue({ kind: "data", data: profileData });
   loadPublicProfileDevicesForPage.mockResolvedValue([]);
@@ -157,5 +168,50 @@ describe("profile moderation notice delivery", () => {
     const page = await renderProfile();
 
     expect(page.props.moderationNotice).toBeNull();
+  });
+
+  it("uses a permanent redirect when only the username casing differs", async () => {
+    permanentRedirect.mockImplementationOnce(() => {
+      throw new Error("NEXT_PERMANENT_REDIRECT");
+    });
+    loadPublicProfileForPage.mockResolvedValue({
+      kind: "data",
+      data: profileData,
+    });
+
+    await expect(
+      ProfilePage({
+        params: Promise.resolve({ username: "Owner" }),
+        searchParams: Promise.resolve({ period: "month" }),
+      }),
+    ).rejects.toThrow("NEXT_PERMANENT_REDIRECT");
+
+    expect(permanentRedirect).toHaveBeenCalledWith("/u/owner?period=month");
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it("uses a temporary redirect when a renamed GitHub handle resolves to its new owner username", async () => {
+    redirect.mockImplementationOnce(() => {
+      throw new Error("NEXT_TEMP_REDIRECT");
+    });
+    loadPublicProfileForPage
+      .mockResolvedValueOnce({
+        kind: "redirect",
+        location: "http://tokscale.internal/api/users/owner?period=month",
+      })
+      .mockResolvedValueOnce({
+        kind: "data",
+        data: profileData,
+      });
+
+    await expect(
+      ProfilePage({
+        params: Promise.resolve({ username: "old-handle" }),
+        searchParams: Promise.resolve({ period: "month" }),
+      }),
+    ).rejects.toThrow("NEXT_TEMP_REDIRECT");
+
+    expect(redirect).toHaveBeenCalledWith("/u/owner?period=month");
+    expect(permanentRedirect).not.toHaveBeenCalled();
   });
 });

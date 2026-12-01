@@ -8,6 +8,10 @@ import {
   normalizeUsernameCacheKey,
   usernameEqualsIgnoreCase,
 } from "@/lib/db/usernameLookup";
+import {
+  findCanonicalUsernameByPreviousUsername,
+  usernameRedirectStatus,
+} from "@/lib/db/previousUsernames";
 import { deviceDisplayLabel, toIsoString } from "@/lib/devices/shared";
 
 export interface PublicProfileDevicesRouteParams {
@@ -25,7 +29,7 @@ export interface PublicProfileDevicesRouteParams {
  * the user just submitted from is always first.
  */
 export async function getPublicProfileDevicesResponse(
-  _request: Request,
+  request: Request,
   { params }: PublicProfileDevicesRouteParams,
 ) {
   try {
@@ -44,6 +48,18 @@ export async function getPublicProfileDevicesResponse(
 
     const user = getSingleUsernameMatch(matchingUsers, username);
     if (!user) {
+      const redirectedUsername = await findCanonicalUsernameByPreviousUsername(
+        db,
+        username,
+      );
+      if (redirectedUsername) {
+        const redirectUrl = new URL(request.url);
+        redirectUrl.pathname = `/api/users/${encodeURIComponent(redirectedUsername)}/devices`;
+        return NextResponse.redirect(
+          redirectUrl,
+          usernameRedirectStatus(username, redirectedUsername),
+        );
+      }
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 

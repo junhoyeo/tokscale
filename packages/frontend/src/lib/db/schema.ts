@@ -73,12 +73,47 @@ export const usersRelations = relations(users, ({ many }) => ({
   apiTokens: many(apiTokens),
   submissions: many(submissions),
   submittedDevices: many(submittedDevices),
+  previousUsernames: many(userPreviousUsernames),
   groupMemberships: many(groupMembers, { relationName: "memberUser" }),
   createdGroups: many(groups, { relationName: "groupCreator" }),
   createdGroupInvites: many(groupInvites, { relationName: "groupInviteCreator" }),
   moderationActionsReceived: many(moderationActions, { relationName: "moderationTarget" }),
   moderationActionsTaken: many(moderationActions, { relationName: "moderationActor" }),
 }));
+
+// ============================================================================
+// USER PREVIOUS USERNAMES
+// ============================================================================
+export const userPreviousUsernames = pgTable(
+  "user_previous_usernames",
+  {
+    usernameLower: varchar("username_lower", { length: 39 }).primaryKey(),
+    username: varchar("username", { length: 39 }).notNull(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    changedAt: timestamp("changed_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_user_previous_usernames_user_id").on(table.userId),
+    check(
+      "user_previous_usernames_lower_check",
+      sql`${table.usernameLower} = lower(${table.username})`
+    ),
+  ]
+);
+
+export const userPreviousUsernamesRelations = relations(
+  userPreviousUsernames,
+  ({ one }) => ({
+    user: one(users, {
+      fields: [userPreviousUsernames.userId],
+      references: [users.id],
+    }),
+  })
+);
 
 // ============================================================================
 // SESSIONS

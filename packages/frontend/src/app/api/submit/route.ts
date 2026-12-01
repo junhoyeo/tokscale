@@ -61,6 +61,7 @@ import {
 } from "@/lib/db/antigravityTransition";
 import { SOURCE_DISPLAY_NAMES } from "@/lib/constants";
 import { normalizeUsernameCacheKey, revalidateUsernamePaths } from "@/lib/db/usernameLookup";
+import { maybeRefreshStaleGitHubUserById } from "@/lib/auth/syncGitHubUser";
 import { getLeaderboardData } from "@/lib/leaderboard/getLeaderboard";
 import { revalidateUserGroupLeaderboards } from "@/lib/groups/cache";
 import { expireExploreCache } from "@/lib/explore/cache";
@@ -1957,9 +1958,14 @@ export async function POST(request: Request) {
     // multi-second cold aggregation query.
     try {
       after(() =>
-        getLeaderboardData().catch((e) => {
-          console.error("Leaderboard cache warmup failed:", e);
-        }),
+        Promise.all([
+          getLeaderboardData().catch((e) => {
+            console.error("Leaderboard cache warmup failed:", e);
+          }),
+          maybeRefreshStaleGitHubUserById(tokenRecord.userId).catch((e) => {
+            console.error("GitHub profile refresh failed:", e);
+          }),
+        ]),
       );
     } catch {
       // `after` throws outside a request scope (e.g. direct handler calls in
