@@ -43,6 +43,16 @@ pub fn diagnostics_for_clients_row(
     match client {
         ClientId::Claude => {
             let mut diagnostics = claude_diagnostics(home_dir, use_env_roots, true);
+            let claude_root = resolved_claude_root(home_dir, use_env_roots);
+            if uses_default_claude_retention(&claude_root) {
+                diagnostics.push(ClientDiagnostic {
+                    code: "claude_default_session_retention",
+                    severity: "info",
+                    message: "Claude Code's default 30-day cleanup can remove local session history that Tokscale reads.",
+                    help: "See Session Data Retention in the Tokscale README to set a longer cleanupPeriodDays in Claude Code.",
+                    paths: Vec::new(),
+                });
+            }
             diagnostics.push(ClientDiagnostic {
                 code: "claude_cloud_history_not_synced",
                 severity: "info",
@@ -143,6 +153,21 @@ fn resolved_claude_root(home_dir: &Path, use_env_roots: bool) -> PathBuf {
     )
 }
 
+fn uses_default_claude_retention(root: &Path) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    match std::fs::read(root.join("settings.json")) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
+            .is_ok_and(|settings| {
+                settings
+                    .get("cleanupPeriodDays")
+                    .is_none_or(|days| days.as_f64() == Some(30.0))
+            }),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 fn diagnostic_paths(claude_root: &Path, desktop_paths: Vec<PathBuf>) -> Vec<DiagnosticPath> {
     let mut paths: Vec<DiagnosticPath> = desktop_paths
         .into_iter()
@@ -170,8 +195,36 @@ fn diagnostic_paths(claude_root: &Path, desktop_paths: Vec<PathBuf>) -> Vec<Diag
 
 #[cfg(test)]
 mod tests {
-    use super::severity_color;
+    use super::{diagnostics_for_clients_row, severity_color};
     use colored::Color;
+    use tokscale_core::ClientId;
+
+    #[test]
+    fn claude_retention_hint_only_for_detected_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join(".claude");
+        let has_hint = || {
+            diagnostics_for_clients_row(ClientId::Claude, dir.path(), false)
+                .iter()
+                .any(|row| row.code == "claude_default_session_retention")
+        };
+        assert!(!has_hint());
+        std::fs::create_dir(&claude).unwrap();
+        assert!(has_hint());
+        let settings = claude.join("settings.json");
+        for (contents, expected) in [
+            (r#"{"unrelated":"setting"}"#, true),
+            (r#"{"cleanupPeriodDays":30}"#, true),
+            (r#"{"cleanupPeriodDays":30.0}"#, true),
+            (r#"{"cleanupPeriodDays":90}"#, false),
+            (r#"{"cleanupPeriodDays":"30"}"#, false),
+            ("{", false),
+        ] {
+            std::fs::write(&settings, contents).unwrap();
+            assert_eq!(has_hint(), expected, "{contents}");
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), contents);
+        }
+    }
 
     #[test]
     fn severity_color_dims_info_and_keeps_warning_yellow() {
