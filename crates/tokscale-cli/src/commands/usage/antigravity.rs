@@ -1361,12 +1361,20 @@ mod tests {
         "ANTIGRAVITY_SESSION_FILE",
     ];
 
-    /// Point `PATH` at `empty` for the guard's lifetime, so a test that reaches
-    /// `has_credentials` or `fetch_all` cannot resolve and run a real `agy`,
-    /// which would query Google's quota service from a developer machine.
-    fn without_agy_on_path(empty: &TempDir) -> EnvGuard {
+    /// Restrict `PATH` to the standard system directories for the guard's
+    /// lifetime, so a test that reaches `has_credentials` or `fetch_all` cannot
+    /// resolve and run a real `agy`, which would query Google's quota service
+    /// from a developer machine. `PATH` is process-wide and other tests run
+    /// stub scripts concurrently, so the tools they use (`cat`, `sleep`) must
+    /// stay reachable.
+    fn without_agy_on_path() -> EnvGuard {
+        let system_dirs = if cfg!(windows) {
+            "C:\\Windows\\System32"
+        } else {
+            "/usr/bin:/bin"
+        };
         let mut env = EnvGuard::capture(&["PATH"]);
-        env.set("PATH", empty.path());
+        env.set("PATH", system_dirs);
         assert_eq!(
             agy_executable(),
             None,
@@ -1640,8 +1648,7 @@ JSON"#,
         });
 
         let home = TempDir::new().unwrap();
-        let no_agy = TempDir::new().unwrap();
-        let _path = without_agy_on_path(&no_agy);
+        let _path = without_agy_on_path();
         let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(&mut env, &home, &[port_of(&base)]);
 
@@ -1700,8 +1707,7 @@ JSON"#,
         let (base, seen) = spawn_server(|_path, _calls| (200, FIXTURE_QUOTA.to_string()));
 
         let home = TempDir::new().unwrap();
-        let no_agy = TempDir::new().unwrap();
-        let _path = without_agy_on_path(&no_agy);
+        let _path = without_agy_on_path();
         let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(
             &mut env,
@@ -1758,8 +1764,7 @@ JSON"#,
         let (older_base, newer_base, newer_seen) = spawn_ordered_pair(NEWER_DELAY);
 
         let home = TempDir::new().unwrap();
-        let no_agy = TempDir::new().unwrap();
-        let _path = without_agy_on_path(&no_agy);
+        let _path = without_agy_on_path();
         let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(
             &mut env,
@@ -2330,8 +2335,7 @@ JSON"#,
     #[test]
     #[serial]
     fn entry_points_tolerate_an_entered_tokio_runtime_context() {
-        let no_agy = TempDir::new().unwrap();
-        let _path = without_agy_on_path(&no_agy);
+        let _path = without_agy_on_path();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
