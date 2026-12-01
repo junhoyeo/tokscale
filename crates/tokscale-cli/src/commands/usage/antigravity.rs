@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
@@ -207,7 +207,8 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
 
         rt.block_on(async {
             let outcome = discover_quota_outcome().await;
-            let summary = quota_with_discovery_fallback(outcome, agy_executable().as_deref()).await?;
+            let summary =
+                quota_with_discovery_fallback(outcome, agy_executable().as_deref()).await?;
 
             if summary.groups.is_empty() {
                 anyhow::bail!("Antigravity is running but not signed in");
@@ -245,36 +246,26 @@ fn agy_executable_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
             }
         })
 }
-
-async fn quota_with_cli_fallback(
-    rpc: Option<QuotaSummary>,
-    agy: Option<&Path>,
-) -> Result<QuotaSummary> {
-    match (rpc, agy) {
-        (Some(summary), _) if !summary.groups.is_empty() => Ok(summary),
-        (_, Some(agy)) => fetch_cli_quota(agy, AGY_QUOTA_TIMEOUT).await,
-        (Some(summary), None) => Ok(summary),
-        (None, None) => anyhow::bail!("Antigravity language server is not running"),
-    }
-}
-
-/// Same precedence as [`quota_with_cli_fallback`], but seeded from the richer
-/// [`DiscoveryOutcome`] so a failed CLI fallback can still surface the CSRF
-/// diagnostic instead of a generic error, and a signed-out empty-group summary
-/// is preserved when there is no CLI to fall back to.
+/// Applies the quota precedence to the RPC outcome: a non-empty summary wins;
+/// otherwise the official `agy` CLI runs when present, and its failure keeps
+/// the richer discovery context, so a rejected loopback server still surfaces
+/// the CSRF diagnostic instead of a generic error. A signed-out empty-group
+/// summary is preserved when there is no CLI to fall back to.
 async fn quota_with_discovery_fallback(
     outcome: DiscoveryOutcome,
     agy: Option<&Path>,
 ) -> Result<QuotaSummary> {
     match (outcome, agy) {
         (DiscoveryOutcome::Found(summary), _) if !summary.groups.is_empty() => Ok(summary),
-        (outcome, Some(agy)) => fetch_cli_quota(agy, AGY_QUOTA_TIMEOUT).await.map_err(|cli_err| {
-            if let DiscoveryOutcome::CsrfAuthRequired { port } = outcome {
-                anyhow::anyhow!(csrf_auth_required_message(port))
-            } else {
-                cli_err
-            }
-        }),
+        (outcome, Some(agy)) => fetch_cli_quota(agy, AGY_QUOTA_TIMEOUT)
+            .await
+            .map_err(|cli_err| {
+                if let DiscoveryOutcome::CsrfAuthRequired { port } = outcome {
+                    anyhow::anyhow!(csrf_auth_required_message(port))
+                } else {
+                    cli_err
+                }
+            }),
         (DiscoveryOutcome::Found(summary), None) => Ok(summary),
         (DiscoveryOutcome::CsrfAuthRequired { port }, None) => {
             anyhow::bail!("{}", csrf_auth_required_message(port))
@@ -1419,9 +1410,10 @@ mod tests {
     async fn rpc_quota_takes_precedence_over_agy() {
         let rpc: QuotaSummaryEnvelope = serde_json::from_str(FIXTURE_QUOTA).unwrap();
         let agy = TempDir::new().unwrap().path().join("missing-agy");
-        let summary = quota_with_discovery_fallback(DiscoveryOutcome::Found(rpc.response), Some(&agy))
-            .await
-            .unwrap();
+        let summary =
+            quota_with_discovery_fallback(DiscoveryOutcome::Found(rpc.response), Some(&agy))
+                .await
+                .unwrap();
         assert_eq!(summary.groups[0].display_name, "Fixture Models");
     }
 
@@ -1443,8 +1435,7 @@ mod tests {
         let first = TempDir::new().unwrap();
         let second = TempDir::new().unwrap();
         let non_executable = stub_agy(&first, "exit 0");
-        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o600))
-            .unwrap();
+        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o600)).unwrap();
         let executable = stub_agy(&second, "exit 0");
 
         let path = std::env::join_paths([first.path(), second.path()]).unwrap();
@@ -1480,7 +1471,9 @@ cat <<'JSON'
 }
 JSON"#,
         );
-        let summary = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy)).await.unwrap();
+        let summary = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy))
+            .await
+            .unwrap();
         let outputs: Vec<_> = summary.groups.into_iter().map(output_for_group).collect();
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0].display_name(), "Antigravity (Gemini Models)");
