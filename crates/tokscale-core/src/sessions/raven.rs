@@ -9,13 +9,16 @@ use crate::{provider_identity::inferred_provider_from_model_delimited, TokenBrea
 
 #[derive(Deserialize)]
 struct UsageRow {
-    schema_version: u32,
+    /// Absent on rows written before Raven added it; those use the v2 token buckets.
+    #[serde(default)]
+    schema_version: Option<u32>,
     ts: String,
     #[serde(rename = "_type")]
     kind: Option<String>,
     model: Option<String>,
     session_key: Option<String>,
     root_session_key: Option<String>,
+    finish_reason: Option<String>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     cache_read_tokens: Option<i64>,
@@ -25,8 +28,31 @@ struct UsageRow {
 }
 
 impl UsageRow {
+    /// Raven books each delegated sub-agent turn a second time as
+    /// `<root>:subagent:<task>` with no finish reason. The call is already
+    /// recorded by Raven's own provider row or by the delegated agent's
+    /// transcript (Claude Code, Codex), so counting it would double it.
+    fn is_delegated_copy(&self) -> bool {
+        let Some(root) = self
+            .root_session_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+        else {
+            return false;
+        };
+        self.finish_reason.is_none()
+            && self
+                .session_key
+                .as_deref()
+                .and_then(|key| key.strip_prefix(root))
+                .is_some_and(|rest| rest.starts_with(":subagent:"))
+    }
+
     fn into_message(self) -> Option<UnifiedMessage> {
-        if self.kind.is_some() || !matches!(self.schema_version, 1 | 2) {
+        if self.kind.is_some()
+            || !matches!(self.schema_version, None | Some(2))
+            || self.is_delegated_copy()
+        {
             return None;
         }
 
@@ -36,30 +62,27 @@ impl UsageRow {
         if timestamp <= 0 {
             return None;
         }
+        // Raven records reasoning inside output tokens.
         let output = self.output_tokens.unwrap_or(0).max(0);
         let reasoning = self.reasoning_tokens.unwrap_or(0).max(0);
-        // The v2 writer records reasoning inside completion tokens. The
-        // reported v1 format has separate output and reasoning buckets.
-        let reasoning = if self.schema_version == 2 && self.output_tokens.is_some() {
+        let reasoning = if self.output_tokens.is_some() {
             reasoning.min(output)
         } else {
             reasoning
         };
         let tokens = TokenBreakdown {
             input: self.input_tokens.unwrap_or(0).max(0),
-            output: if self.schema_version == 2 {
-                output.saturating_sub(reasoning).max(0)
-            } else {
-                output
-            },
+            output: output.saturating_sub(reasoning).max(0),
             cache_read: self.cache_read_tokens.unwrap_or(0).max(0),
             cache_write: self.cache_write_tokens.unwrap_or(0).max(0),
             reasoning,
             ..Default::default()
         };
+        // Rows without a schema version only carry Raven's own estimate, so
+        // their cost stays unknown and is priced here.
         let cost = self
             .cost_usd
-            .filter(|cost| self.schema_version == 2 && cost.is_finite() && *cost >= 0.0);
+            .filter(|cost| self.schema_version.is_some() && cost.is_finite() && *cost >= 0.0);
         if tokens.total() == 0 && cost.is_none() {
             return None;
         }
