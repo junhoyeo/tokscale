@@ -1361,6 +1361,20 @@ mod tests {
         "ANTIGRAVITY_SESSION_FILE",
     ];
 
+    /// Point `PATH` at `empty` for the guard's lifetime, so a test that reaches
+    /// `has_credentials` or `fetch_all` cannot resolve and run a real `agy`,
+    /// which would query Google's quota service from a developer machine.
+    fn without_agy_on_path(empty: &TempDir) -> EnvGuard {
+        let mut env = EnvGuard::capture(&["PATH"]);
+        env.set("PATH", empty.path());
+        assert_eq!(
+            agy_executable(),
+            None,
+            "no agy may be resolved in this test"
+        );
+        env
+    }
+
     /// One quota group, named distinctly enough that a real language server
     /// running on the machine under test cannot be mistaken for the fixture.
     const FIXTURE_QUOTA: &str = r#"{"response":{"groups":[{"displayName":"Fixture Models","buckets":[{"displayName":"Weekly Limit Remaining","window":"weekly","remainingFraction":0.25}]}]}}"#;
@@ -1626,6 +1640,8 @@ JSON"#,
         });
 
         let home = TempDir::new().unwrap();
+        let no_agy = TempDir::new().unwrap();
+        let _path = without_agy_on_path(&no_agy);
         let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(&mut env, &home, &[port_of(&base)]);
 
@@ -1684,6 +1700,8 @@ JSON"#,
         let (base, seen) = spawn_server(|_path, _calls| (200, FIXTURE_QUOTA.to_string()));
 
         let home = TempDir::new().unwrap();
+        let no_agy = TempDir::new().unwrap();
+        let _path = without_agy_on_path(&no_agy);
         let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(
             &mut env,
@@ -1740,6 +1758,8 @@ JSON"#,
         let (older_base, newer_base, newer_seen) = spawn_ordered_pair(NEWER_DELAY);
 
         let home = TempDir::new().unwrap();
+        let no_agy = TempDir::new().unwrap();
+        let _path = without_agy_on_path(&no_agy);
         let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(
             &mut env,
@@ -2310,6 +2330,8 @@ JSON"#,
     #[test]
     #[serial]
     fn entry_points_tolerate_an_entered_tokio_runtime_context() {
+        let no_agy = TempDir::new().unwrap();
+        let _path = without_agy_on_path(&no_agy);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
