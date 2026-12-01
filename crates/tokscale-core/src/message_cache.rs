@@ -2270,7 +2270,8 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Qwen => 3,
         ClientId::Mux => 1,
         ClientId::Crush => 1,
-        ClientId::Goose => 1,
+        // v1->v2: date recorded calls by the usage ledger.
+        ClientId::Goose => 2,
         // v1->v2: fall back to session_meta / file mtime when usage timestamp is null.
         // v2->v3: resolve Antigravity Gemini 4 orchestrator, worker, and placeholder
         // aliases at parse time so v2 cached rows and derived totals invalidate.
