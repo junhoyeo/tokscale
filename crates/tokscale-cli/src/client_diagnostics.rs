@@ -44,11 +44,11 @@ pub fn diagnostics_for_clients_row(
         ClientId::Claude => {
             let mut diagnostics = claude_diagnostics(home_dir, use_env_roots, true);
             let claude_root = resolved_claude_root(home_dir, use_env_roots);
-            if uses_default_claude_retention(&claude_root) {
+            if uses_short_claude_retention(&claude_root) {
                 diagnostics.push(ClientDiagnostic {
                     code: "claude_default_session_retention",
                     severity: "info",
-                    message: "Claude Code's default 30-day cleanup can remove local session history that Tokscale reads.",
+                    message: "Claude Code's cleanup period (30 days by default) can remove local session history that Tokscale reads.",
                     help: "See Session Data Retention in the Tokscale README to set a longer cleanupPeriodDays in Claude Code.",
                     paths: Vec::new(),
                 });
@@ -153,7 +153,7 @@ fn resolved_claude_root(home_dir: &Path, use_env_roots: bool) -> PathBuf {
     )
 }
 
-fn uses_default_claude_retention(root: &Path) -> bool {
+fn uses_short_claude_retention(root: &Path) -> bool {
     if !root.is_dir() {
         return false;
     }
@@ -162,7 +162,7 @@ fn uses_default_claude_retention(root: &Path) -> bool {
             .is_ok_and(|settings| {
                 settings
                     .get("cleanupPeriodDays")
-                    .is_none_or(|days| days.as_f64() == Some(30.0))
+                    .is_none_or(|days| days.as_f64().is_some_and(|days| days <= 30.0))
             }),
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
@@ -200,7 +200,7 @@ mod tests {
     use tokscale_core::ClientId;
 
     #[test]
-    fn claude_retention_hint_only_for_detected_default() {
+    fn claude_retention_hint_only_for_short_retention() {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join(".claude");
         let has_hint = || {
@@ -216,6 +216,7 @@ mod tests {
             (r#"{"unrelated":"setting"}"#, true),
             (r#"{"cleanupPeriodDays":30}"#, true),
             (r#"{"cleanupPeriodDays":30.0}"#, true),
+            (r#"{"cleanupPeriodDays":7}"#, true),
             (r#"{"cleanupPeriodDays":90}"#, false),
             (r#"{"cleanupPeriodDays":"30"}"#, false),
             ("{", false),
