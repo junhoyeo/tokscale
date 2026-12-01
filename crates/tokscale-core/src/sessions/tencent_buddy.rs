@@ -209,6 +209,27 @@ fn first_positive(values: &[Option<i64>]) -> i64 {
         .max(0)
 }
 
+const WORKBUDDY_COPY_PREFIX: &str = "workbuddy-copy:";
+
+pub(crate) fn split_workbuddy_dedup_key(key: &str) -> (&str, &str) {
+    key.strip_prefix(WORKBUDDY_COPY_PREFIX)
+        .and_then(|key| key.split_once('\0'))
+        .map_or((key, ""), |(copies, session)| (session, copies))
+}
+
+fn merge_workbuddy_copy_keys(existing_key: String, incoming_key: String) -> String {
+    let (_, existing) = split_workbuddy_dedup_key(&existing_key);
+    let (session, incoming) = split_workbuddy_dedup_key(&incoming_key);
+    if existing.is_empty() {
+        incoming_key
+    } else if incoming.is_empty() || existing.lines().any(|key| key == incoming) {
+        existing_key
+    } else {
+        // The quoted IDs escape newlines, leaving the separator unambiguous.
+        format!("{WORKBUDDY_COPY_PREFIX}{existing}\n{incoming}\0{session}")
+    }
+}
+
 pub(crate) fn parse_jsonl_file(
     client: &'static str,
     default_model: &'static str,
@@ -312,17 +333,49 @@ pub(crate) fn parse_jsonl_file(
             message.set_workspace(Some(workspace_key), workspace_label);
         }
 
-        let dedup_key = provider_data
-            .and_then(|provider| provider.message_id.as_deref())
+        let provider_message_id = provider_data.and_then(|provider| provider.message_id.as_deref());
+        let dedup_key = provider_message_id
             .or_else(|| provider_data.and_then(|provider| provider.trace_id.as_deref()))
             .or(item.id.as_deref())
             .map(|key| format!("{client}:{session_id}:{key}"));
-        message.dedup_key = dedup_key.clone();
+        // Copies retain these three fields. Carry both keys so overlapping
+        // files for the same session still fold by provider message.
+        message.dedup_key = match (
+            client,
+            provider_message_id,
+            item.id.as_deref(),
+            item.timestamp,
+            &dedup_key,
+        ) {
+            ("workbuddy", Some(provider_id), Some(event_id), Some(at), Some(session_key))
+                if !provider_id.trim().is_empty() && !event_id.trim().is_empty() =>
+            {
+                Some(format!(
+                    "{WORKBUDDY_COPY_PREFIX}{at}:{provider_id:?}:{event_id:?}\0{session_key}"
+                ))
+            }
+            _ => dedup_key.clone(),
+        };
 
         if let Some(key) = dedup_key {
             if let Some(existing_index) = keyed_indices.get(&key).copied() {
-                if message.tokens.total() >= messages[existing_index].tokens.total() {
-                    messages[existing_index] = message;
+                let existing = &mut messages[existing_index];
+                let replace = message.tokens.total() >= existing.tokens.total();
+                if client == "workbuddy" {
+                    // Either row's event ID can match a copy in another file.
+                    let merged_key = merge_workbuddy_copy_keys(
+                        existing.dedup_key.take().unwrap(),
+                        message.dedup_key.take().unwrap(),
+                    );
+                    let winner = if replace {
+                        &mut message
+                    } else {
+                        &mut *existing
+                    };
+                    winner.dedup_key = Some(merged_key);
+                }
+                if replace {
+                    *existing = message;
                 }
                 return;
             }
