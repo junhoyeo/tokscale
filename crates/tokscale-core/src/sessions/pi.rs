@@ -1071,9 +1071,17 @@ fn parse_pi_format_file_inner(
         let subscription_reply = updates_current_model
             && matches!(client, "pi" | "senpi")
             && clean_recorded_provider == Some("chatgpt-subscription");
-        let reported_cost = (uses_reported_cost || subscription_reply)
-            .then(|| usage.reported_cost())
-            .flatten();
+        // A subscription reply that reports zero for billed tokens had no rate
+        // in the client's catalog, so price its tokens instead.
+        let reported_cost = if uses_reported_cost {
+            usage.reported_cost()
+        } else if subscription_reply {
+            usage
+                .reported_cost()
+                .filter(|cost| *cost > 0.0 || usage.to_breakdown().total() == 0)
+        } else {
+            None
+        };
         let mut unified = UnifiedMessage::new_with_agent(
             client,
             model.as_str(),
@@ -1713,12 +1721,7 @@ mod tests {
                 0.125,
                 CostSource::ProviderReported,
             ),
-            (
-                "chatgpt-subscription",
-                "0",
-                0.0,
-                CostSource::ProviderReported,
-            ),
+            ("chatgpt-subscription", "0", 0.0, CostSource::Unknown),
             ("chatgpt-subscription", "null", 0.0, CostSource::Unknown),
             ("chatgpt-subscription", "-1", 0.0, CostSource::Unknown),
             ("openai", "0.125", 0.0, CostSource::Unknown),
