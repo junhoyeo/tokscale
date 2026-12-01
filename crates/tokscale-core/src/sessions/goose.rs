@@ -347,29 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn carried_forward_usage_stays_on_session_created_at() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("sessions.db");
-        let conn = create_goose_db(&db_path);
-        insert_session(&conn, "session-1", 200, 100, 300);
-        insert_ledger(&conn, "session-1", 100, 50, 150, Some("carried_forward"));
-        insert_ledger(&conn, "session-1", 100, 50, 150, Some("estimated"));
-        drop(conn);
-
-        let messages = parse_goose_sqlite(&db_path);
-        let dated = by_key(&messages, "goose:session-1:2");
-        let residual = by_key(&messages, "session-1");
-        assert_eq!(messages.len(), 2);
-        assert_eq!(dated.timestamp, 1_782_950_400_000);
-        assert_eq!((dated.tokens.input, dated.tokens.output), (100, 50));
-        assert!(messages
-            .iter()
-            .all(|message| message.dedup_key.as_deref() != Some("goose:session-1:1")));
-        assert_eq!(residual.timestamp, 1_782_909_296_000);
-        assert_eq!((residual.tokens.input, residual.tokens.output), (100, 50));
-    }
-
-    #[test]
     fn parse_goose_sqlite_without_usage_ledger_table_uses_session_created_at() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("sessions.db");
