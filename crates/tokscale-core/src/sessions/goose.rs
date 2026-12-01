@@ -251,24 +251,18 @@ mod tests {
     use std::path::Path;
 
     const MODEL_JSON: &str = r#"{"model_name":"claude-sonnet-4-20250514","context_limit":200000}"#;
+    const SESSION_TS: &str = "2026-07-01T12:34:56Z";
+    const LEDGER_TS: i64 = 1_782_950_400;
 
     fn create_sessions_table(path: &Path) -> Connection {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(
-            r#"
-            CREATE TABLE sessions (
-                id TEXT PRIMARY KEY,
-                model_config_json TEXT,
-                provider_name TEXT,
-                created_at TEXT,
-                total_tokens INTEGER,
-                input_tokens INTEGER,
-                output_tokens INTEGER,
-                accumulated_total_tokens INTEGER,
-                accumulated_input_tokens INTEGER,
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, model_config_json TEXT, provider_name TEXT, created_at TEXT,
+                total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER,
                 accumulated_output_tokens INTEGER
-            );
-            "#,
+            );",
         )
         .unwrap();
         conn
@@ -277,41 +271,25 @@ mod tests {
     fn create_goose_db(path: &Path) -> Connection {
         let conn = create_sessions_table(path);
         conn.execute_batch(
-            r#"
-            CREATE TABLE usage_ledger (
+            "CREATE TABLE usage_ledger (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT,
-                created_timestamp INTEGER,
-                model TEXT,
-                input_tokens INTEGER,
-                output_tokens INTEGER,
-                total_tokens INTEGER,
+                session_id TEXT, created_timestamp INTEGER, model TEXT,
+                input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
                 cost_source TEXT
-            );
-            "#,
+            );",
         )
         .unwrap();
         conn
     }
 
-    fn insert_session(
-        conn: &Connection,
-        id: &str,
-        input: i64,
-        output: i64,
-        total: i64,
-        created_at: &str,
-    ) {
+    fn insert_session(conn: &Connection, id: &str, input: i64, output: i64, total: i64) {
         conn.execute(
-            r#"
-            INSERT INTO sessions (
+            "INSERT INTO sessions (
                 id, model_config_json, provider_name, created_at,
                 total_tokens, input_tokens, output_tokens,
-                accumulated_total_tokens, accumulated_input_tokens,
-                accumulated_output_tokens
-            ) VALUES (?1, ?2, 'anthropic', ?3, ?4, ?5, ?6, ?4, ?5, ?6)
-            "#,
-            params![id, MODEL_JSON, created_at, total, input, output],
+                accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens
+            ) VALUES (?1, ?2, 'anthropic', ?3, ?4, ?5, ?6, ?4, ?5, ?6)",
+            params![id, MODEL_JSON, SESSION_TS, total, input, output],
         )
         .unwrap();
     }
@@ -319,29 +297,26 @@ mod tests {
     fn insert_ledger(
         conn: &Connection,
         session_id: &str,
-        created_timestamp: i64,
         input: i64,
         output: i64,
         total: i64,
         cost_source: Option<&str>,
     ) {
         conn.execute(
-            r#"
-            INSERT INTO usage_ledger (
+            "INSERT INTO usage_ledger (
                 session_id, created_timestamp, model,
                 input_tokens, output_tokens, total_tokens, cost_source
-            ) VALUES (?1, ?2, 'claude-sonnet-4-20250514', ?3, ?4, ?5, ?6)
-            "#,
-            params![
-                session_id,
-                created_timestamp,
-                input,
-                output,
-                total,
-                cost_source
-            ],
+            ) VALUES (?1, ?2, 'claude-sonnet-4-20250514', ?3, ?4, ?5, ?6)",
+            params![session_id, LEDGER_TS, input, output, total, cost_source],
         )
         .unwrap();
+    }
+
+    fn by_key<'a>(messages: &'a [UnifiedMessage], key: &str) -> &'a UnifiedMessage {
+        messages
+            .iter()
+            .find(|message| message.dedup_key.as_deref() == Some(key))
+            .unwrap()
     }
 
     #[test]
@@ -357,48 +332,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("sessions.db");
         let conn = create_goose_db(&db_path);
-        insert_session(&conn, "session-1", 200, 100, 300, "2026-07-01T12:34:56Z");
-        insert_ledger(
-            &conn,
-            "session-1",
-            1_782_950_400,
-            100,
-            50,
-            150,
-            Some("estimated"),
-        );
+        insert_session(&conn, "session-1", 200, 100, 300);
+        insert_ledger(&conn, "session-1", 100, 50, 150, Some("estimated"));
         drop(conn);
 
         let messages = parse_goose_sqlite(&db_path);
+        let dated = by_key(&messages, "goose:session-1:1");
+        let residual = by_key(&messages, "session-1");
         assert_eq!(messages.len(), 2);
-
-        let ledger = messages
-            .iter()
-            .find(|message| message.dedup_key.as_deref() == Some("goose:session-1:1"))
-            .unwrap();
-        assert_eq!(ledger.timestamp, 1_782_950_400_000);
-        assert_eq!((ledger.tokens.input, ledger.tokens.output), (100, 50));
-
-        let residual = messages
-            .iter()
-            .find(|message| message.dedup_key.as_deref() == Some("session-1"))
-            .unwrap();
+        assert_eq!(dated.timestamp, 1_782_950_400_000);
+        assert_eq!((dated.tokens.input, dated.tokens.output), (100, 50));
         assert_eq!(residual.timestamp, 1_782_909_296_000);
         assert_eq!((residual.tokens.input, residual.tokens.output), (100, 50));
-        assert_eq!(
-            messages
-                .iter()
-                .map(|message| message.tokens.input)
-                .sum::<i64>(),
-            200
-        );
-        assert_eq!(
-            messages
-                .iter()
-                .map(|message| message.tokens.output)
-                .sum::<i64>(),
-            100
-        );
     }
 
     #[test]
@@ -406,60 +351,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("sessions.db");
         let conn = create_goose_db(&db_path);
-        insert_session(&conn, "session-1", 200, 100, 300, "2026-07-01T12:34:56Z");
-        insert_ledger(
-            &conn,
-            "session-1",
-            1_782_950_400,
-            100,
-            50,
-            150,
-            Some("carried_forward"),
-        );
-        insert_ledger(
-            &conn,
-            "session-1",
-            1_782_950_400,
-            100,
-            50,
-            150,
-            Some("estimated"),
-        );
+        insert_session(&conn, "session-1", 200, 100, 300);
+        insert_ledger(&conn, "session-1", 100, 50, 150, Some("carried_forward"));
+        insert_ledger(&conn, "session-1", 100, 50, 150, Some("estimated"));
         drop(conn);
 
         let messages = parse_goose_sqlite(&db_path);
+        let dated = by_key(&messages, "goose:session-1:2");
+        let residual = by_key(&messages, "session-1");
         assert_eq!(messages.len(), 2);
-
-        let ledger = messages
-            .iter()
-            .find(|message| message.dedup_key.as_deref() == Some("goose:session-1:2"))
-            .unwrap();
-        assert_eq!(ledger.timestamp, 1_782_950_400_000);
-        assert_eq!((ledger.tokens.input, ledger.tokens.output), (100, 50));
+        assert_eq!(dated.timestamp, 1_782_950_400_000);
+        assert_eq!((dated.tokens.input, dated.tokens.output), (100, 50));
         assert!(messages
             .iter()
             .all(|message| message.dedup_key.as_deref() != Some("goose:session-1:1")));
-
-        let residual = messages
-            .iter()
-            .find(|message| message.dedup_key.as_deref() == Some("session-1"))
-            .unwrap();
         assert_eq!(residual.timestamp, 1_782_909_296_000);
         assert_eq!((residual.tokens.input, residual.tokens.output), (100, 50));
-        assert_eq!(
-            messages
-                .iter()
-                .map(|message| message.tokens.input)
-                .sum::<i64>(),
-            200
-        );
-        assert_eq!(
-            messages
-                .iter()
-                .map(|message| message.tokens.output)
-                .sum::<i64>(),
-            100
-        );
     }
 
     #[test]
@@ -467,7 +374,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("sessions.db");
         let conn = create_sessions_table(&db_path);
-        insert_session(&conn, "session-1", 200, 100, 300, "2026-07-01T12:34:56Z");
+        insert_session(&conn, "session-1", 200, 100, 300);
         drop(conn);
 
         let messages = parse_goose_sqlite(&db_path);
