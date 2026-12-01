@@ -701,6 +701,31 @@ impl SourceFingerprint {
         Self::check_path_with_related_mode(path, related_paths, cached, mode)
     }
 
+    /// Fingerprint for a Vibe `meta.json` together with the recovery journal
+    /// segments its parse reads. Unified-layout usage lives in
+    /// `journal/*.jsonl`, so an append or a rotation that changes the retained
+    /// segment set changes the parse result without touching `meta.json`.
+    #[cfg(test)]
+    pub(crate) fn from_vibe_path(path: &Path) -> Option<Self> {
+        Self::from_path_with_related_mode(
+            path,
+            crate::sessions::vibe::vibe_journal_paths(path),
+            ContentHashMode::SamplesOnly,
+        )
+    }
+
+    pub(crate) fn check_vibe_path_samples_only(
+        path: &Path,
+        cached: Option<&Self>,
+    ) -> Option<FingerprintStatus> {
+        Self::check_path_with_related_mode(
+            path,
+            crate::sessions::vibe::vibe_journal_paths(path),
+            cached,
+            ContentHashMode::SamplesOnly,
+        )
+    }
+
     pub(crate) fn check_kiro_path_samples_only(
         path: &Path,
         cached: Option<&Self>,
@@ -1605,6 +1630,17 @@ impl CacheIdentity {
         }
     }
 
+    /// The identity a client's entries were cached under before a parser
+    /// version bump, so tests can seed a stale cache and assert the running
+    /// identity no longer serves it.
+    #[cfg(test)]
+    pub(crate) fn for_client_at_version(client: ClientId, version: u32) -> Self {
+        Self {
+            namespace: client.as_str(),
+            parser_version: version,
+        }
+    }
+
     pub(crate) const fn synthetic() -> Self {
         Self {
             namespace: "synthetic",
@@ -2305,7 +2341,13 @@ fn parser_version(client: ClientId) -> u32 {
         // v2 preserves actual provider identity; v3 clears stale provider
         // metadata when a persisted reset/sentinel snapshot removes it.
         ClientId::Muse => 3,
-        ClientId::Vibe => 1,
+        // v1->v2: usage comes from the unified session store's recovery
+        // journal when `meta.json` has no `stats` block, reconciled with the
+        // cumulative `tokenUsage` envelope so calls whose segments already
+        // rotated away still count, and every row is attributed to Mistral's
+        // hosted billing channel instead of the model name's publisher
+        // family.
+        ClientId::Vibe => 2,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
@@ -9282,7 +9324,7 @@ mod tests {
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 1);
+        assert_eq!(parser_version(ClientId::Vibe), 2);
     }
 
     #[test]
@@ -10058,6 +10100,106 @@ mod tests {
         std::fs::write(&messages_path, b"message-2\n").unwrap();
         let updated_messages = SourceFingerprint::from_kiro_path(&session_path).unwrap();
         assert_ne!(with_messages, updated_messages);
+    }
+
+    #[test]
+    fn test_vibe_fingerprint_tracks_journal_segment_changes() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("unified/sess-fingerprint");
+        std::fs::create_dir_all(session_dir.join("journal")).unwrap();
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(&meta_path, br#"{"session_id":"sess-fingerprint"}"#).unwrap();
+
+        let journal_path = session_dir.join("journal/0000000000000001.jsonl");
+        std::fs::write(&journal_path, b"event-one\n").unwrap();
+        let base = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_eq!(base.related_files.len(), 1);
+
+        // An append landing after the last meta.json write must invalidate.
+        std::fs::write(&journal_path, b"event-one\nevent-two\n").unwrap();
+        let appended = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(base, appended);
+
+        // A new segment appearing (rotation starts a fresh file) must
+        // invalidate even when the old segment is untouched.
+        std::fs::write(
+            session_dir.join("journal/0000000000000002.jsonl"),
+            b"event-three\n",
+        )
+        .unwrap();
+        let rotated_in = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(appended, rotated_in);
+
+        // The old segment falling out of the retained set must invalidate too.
+        std::fs::remove_file(&journal_path).unwrap();
+        let rotated_out = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(rotated_in, rotated_out);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_vibe_parser_version_bump_reparses_stale_cached_rows() {
+        let temp_home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(temp_home.path());
+
+        // A unified-layout session whose journal carries billable usage.
+        let session_dir = temp_home.path().join("unified/sess-v2-migration");
+        std::fs::create_dir_all(session_dir.join("journal")).unwrap();
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(
+            &meta_path,
+            br#"{"session_id":"sess-v2-migration","config":{"active_model":"zai-glm-5-3"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            session_dir.join("journal/0000000000000001.jsonl"),
+            b"{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":15000,\"output_tokens\":900,\"cached_input_tokens\":12000,\"total_tokens\":15900}}}}}\n",
+        )
+        .unwrap();
+
+        // Seed the cache the way a v1-era scan left it: an entry under the
+        // pre-bump identity holding the stale row shape (family-inferred
+        // provider, no billing identity, zero usage from a stats-less parse).
+        let stale_row = crate::sessions::UnifiedMessage::new_with_dedup(
+            "vibe",
+            "zai-glm-5-3",
+            "zai",
+            "sess-v2-migration",
+            0,
+            crate::TokenBreakdown::default(),
+            0.0,
+            Some("vibe:sess-v2-migration".to_string()),
+        );
+        let mut cache = SourceMessageCache::load();
+        cache.insert(CachedSourceEntry::new(
+            CacheIdentity::for_client_at_version(ClientId::Vibe, 1),
+            &meta_path,
+            SourceFingerprint::from_vibe_path(&meta_path).unwrap(),
+            vec![stale_row],
+            Vec::new(),
+            None,
+        ));
+        cache.save_if_dirty();
+        drop(cache);
+
+        // The running v2 identity must not serve the v1 entry: the lane
+        // re-parses instead of replaying the stale row.
+        assert!(
+            SourceMessageCache::load()
+                .get(CacheIdentity::for_client(ClientId::Vibe), &meta_path)
+                .is_none(),
+            "a v1-cached vibe entry must be invalidated by the v2 parser version"
+        );
+
+        // The re-parse produces the journal usage and the Mistral billing
+        // attribution the bump exists to deliver.
+        let messages = crate::sessions::vibe::parse_vibe_file(&meta_path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 3000); // 15000 - 12000
+        assert_eq!(messages[0].tokens.output, 900);
+        assert_eq!(messages[0].tokens.cache_read, 12000);
+        assert_eq!(messages[0].provider_id, "mistralai");
+        assert_eq!(messages[0].billing_identity.id(), Some("mistral"));
     }
 
     #[test]

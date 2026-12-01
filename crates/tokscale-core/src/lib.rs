@@ -4908,15 +4908,22 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::muse::parse_muse_file,
     );
 
-    // Mistral Vibe `meta.json` session records carry cumulative usage stats,
-    // and pricing is resolved through Tokscale's pricing engine.
-    parse_cached_lane_deduped(
+    // Mistral Vibe: `session_*/meta.json` carries cumulative `stats`, while the
+    // unified session store's `meta.json` has usage in `journal/*.jsonl`
+    // siblings (per-call records plus the cumulative `tokenUsage` envelope).
+    // Pricing is resolved through Tokscale's pricing engine.
+    //
+    // The fingerprint has to cover the retained journal segments: appends and
+    // rotation change the parse result without touching `meta.json`.
+    parse_cached_lane_deduped_with_fingerprint(
         &scan_result,
         &mut source_cache,
         pricing,
         &mut all_messages,
         &machine_labeler,
         ClientId::Vibe,
+        |_| true,
+        message_cache::SourceFingerprint::check_vibe_path_samples_only,
         sessions::vibe::parse_vibe_file,
     );
 
