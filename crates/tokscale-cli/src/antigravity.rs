@@ -87,7 +87,7 @@ static RPC_TRANSPORT: OnceLock<Mutex<HashMap<u16, (u32, RpcTransport)>>> = OnceL
 /// user's whole history. `probe_heartbeat` already learns the answer during
 /// discovery; this is where that answer is kept instead of thrown away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RpcTransport {
+pub(crate) enum RpcTransport {
     PlainHttp,
     Https,
 }
@@ -98,12 +98,12 @@ fn rpc_transport_cache() -> &'static Mutex<HashMap<u16, (u32, RpcTransport)>> {
 
 /// A poisoned lock only means some other thread panicked mid-update; the cache
 /// is an optimization, so treat that as "unknown" rather than propagating.
-fn cached_rpc_transport(pid: u32, port: u16) -> Option<RpcTransport> {
+pub(crate) fn cached_rpc_transport(pid: u32, port: u16) -> Option<RpcTransport> {
     let (cached_pid, transport) = rpc_transport_cache().lock().ok()?.get(&port).copied()?;
     (cached_pid == pid).then_some(transport)
 }
 
-fn remember_rpc_transport(pid: u32, port: u16, transport: RpcTransport) {
+pub(crate) fn remember_rpc_transport(pid: u32, port: u16, transport: RpcTransport) {
     if let Ok(mut cache) = rpc_transport_cache().lock() {
         cache.insert(port, (pid, transport));
     }
@@ -2436,7 +2436,7 @@ fn drain_curl_stderr_with_cap<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u
     kept
 }
 
-fn https_rpc_request(
+pub(crate) fn https_rpc_request(
     connection: &AntigravityConnection,
     method: &str,
     body: &Value,

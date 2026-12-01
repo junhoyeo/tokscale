@@ -8,27 +8,41 @@
 //!     ├── meta.json
 //!     └── messages.jsonl
 //!
+//! Unified session store (current Vibe):
+//!   `~/.vibe/logs/session/unified/<session-uuid>/`
+//!     ├── meta.json
+//!     └── `journal/<sequence>.jsonl`
+//!
 //! Legacy Vibe 1.x flat format:
 //!   ~/.vibe/logs/session/session_*.json
 //!
-//! Usage statistics are recorded in `meta.json` (or the top-level `metadata`
-//! key in legacy session files) under `stats`:
+//! Usage statistics live in one of two places. The older layouts record
+//! cumulative totals in `meta.json` (or the top-level `metadata` key in legacy
+//! session files) under `stats`:
 //! - `session_prompt_tokens`: overall prompt tokens (includes cached prompt tokens)
 //! - `session_completion_tokens`: completion / output tokens
 //! - `session_cached_tokens`: cached prompt tokens
 //!
+//! The unified session store keeps no `stats` block in `meta.json`; each
+//! billable LLM call appends a `completion_succeeded` action result to the
+//! recovery journal instead, and the parser aggregates those per-call `usage`
+//! records into one row per session (`read_journal_usage`).
+//!
 //! Cached tokens are a *subset* of the prompt tokens, not an addition to them —
 //! upstream types the field that way and its own cost function subtracts the
 //! cached count before charging the input rate — so the breakdown splits them
-//! out instead of summing. Usage is session-granular: a Vibe transcript carries
-//! no per-message model, timestamp, or token counts, so one message per session
-//! is the finest row the format supports.
+//! out instead of summing. Usage is session-granular: neither format carries a
+//! per-call wall-clock timestamp alongside the usage records, so one message
+//! per session is the finest row the format supports.
 
 use super::utils::{file_modified_timestamp_ms, parse_timestamp_value};
-use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
-use crate::{provider_identity, TokenBreakdown};
+use super::{
+    normalize_workspace_key, workspace_label_from_key, BillingIdentity, BillingIdentityOrigin,
+    UnifiedMessage,
+};
+use crate::TokenBreakdown;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Alias of the model Vibe resolves an unpinned session to when the session
 /// snapshot does not carry a `config.models` table to read it from. Upstream's
@@ -99,6 +113,208 @@ fn resolve_model(meta: &Value) -> String {
     DEFAULT_MODEL_ALIAS.to_string()
 }
 
+/// Aggregate usage from a unified-session-store recovery journal.
+///
+/// Every billable LLM call appends one `action_result` event to
+/// `journal/<sequence>.jsonl` whose payload is a `completion_succeeded`
+/// result carrying a `usage` object:
+///
+/// ```json
+/// {
+///   "type": "action_result",
+///   "payload": {
+///     "result": {
+///       "type": "completion_succeeded",
+///       "result": { "usage": { "input_tokens": 25491, ... } }
+///     }
+///   }
+/// }
+/// ```
+///
+/// `usage` follows the same subset convention as the legacy `stats` fields:
+/// `cached_input_tokens` and `cache_write_tokens` are counted inside
+/// `input_tokens`, and `reasoning_tokens` inside `output_tokens`, so the sums
+/// are split out into their own breakdown buckets here rather than
+/// double-counted.
+///
+/// The journal is a *recovery* log, not an archive: on every generation
+/// rollover Vibe deletes the segments older generations needed, so calls
+/// whose segments already rotated away are no longer enumerable. Their usage
+/// survives in the cumulative `tokenUsage` snapshot that `set_envelope`
+/// deltas carry (`payload.delta[].state.session.tokenUsage` — not to be
+/// confused with `contextUsage`, which is the current context composition,
+/// not billing data). The snapshot and the retained per-call records cover
+/// different windows, so each bucket takes the larger of the two: the
+/// envelope recovers rotated-away history, while fresh calls appended between
+/// envelope updates are only in the per-call sums.
+///
+/// Line-level failures are skipped rather than treated as fatal: the journal of
+/// a live session ends in a partially written line, and segments are rewritten
+/// during recovery. A session directory without a `journal/` sibling (older
+/// layouts without `stats`, or a foreign `meta.json`) reads as zero usage.
+fn read_journal_usage(session_dir: &Path) -> (TokenBreakdown, i64) {
+    let mut tokens = TokenBreakdown::default();
+    let mut llm_calls: i64 = 0;
+    // Latest cumulative snapshot: (inputTokens, outputTokens, cachedInputTokens).
+    let mut envelope: Option<(i64, i64, i64)> = None;
+
+    let Ok(entries) = std::fs::read_dir(session_dir.join("journal")) else {
+        return (tokens, llm_calls);
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+
+    for file in files {
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in content.lines() {
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            match event.get("type").and_then(Value::as_str) {
+                Some("action_result") => {}
+                Some("projection_delta") => {
+                    let Some(delta) = event.pointer("/payload/delta").and_then(Value::as_array)
+                    else {
+                        continue;
+                    };
+                    for op in delta {
+                        if op.get("op").and_then(Value::as_str) != Some("set_envelope") {
+                            continue;
+                        }
+                        if let Some(usage) = op
+                            .pointer("/state/session/tokenUsage")
+                            .filter(|value| value.is_object())
+                        {
+                            envelope = Some((
+                                usage
+                                    .get("inputTokens")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                                usage
+                                    .get("outputTokens")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                                usage
+                                    .get("cachedInputTokens")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+            if event
+                .pointer("/payload/result/type")
+                .and_then(Value::as_str)
+                != Some("completion_succeeded")
+            {
+                continue;
+            }
+            let Some(usage) = event
+                .pointer("/payload/result/result/usage")
+                .filter(|value| value.is_object())
+            else {
+                continue;
+            };
+
+            tokens.input = tokens.input.saturating_add(
+                usage
+                    .get("input_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+            tokens.output = tokens.output.saturating_add(
+                usage
+                    .get("output_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+            tokens.cache_read = tokens.cache_read.saturating_add(
+                usage
+                    .get("cached_input_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+            tokens.cache_write = tokens.cache_write.saturating_add(
+                usage
+                    .get("cache_write_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+            tokens.reasoning = tokens.reasoning.saturating_add(
+                usage
+                    .get("reasoning_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            );
+            llm_calls = llm_calls.saturating_add(1);
+        }
+    }
+
+    // Reconcile the two bases before splitting the subsets out. The envelope
+    // has no cache-write or reasoning split, so those buckets keep their
+    // per-call sums.
+    let raw_input = tokens.input;
+    let raw_output = tokens.output;
+    if let Some((env_input, env_output, env_cached)) = envelope {
+        tokens.input = raw_input.max(env_input);
+        tokens.output = raw_output.max(env_output);
+        tokens.cache_read = tokens.cache_read.max(env_cached);
+    }
+
+    // Split the subset buckets out of the summed totals so `total()` matches
+    // the sources' own `total_tokens` sums: cached and cache-written prompt
+    // tokens are part of `input_tokens`, reasoning part of `output_tokens`.
+    tokens.input = tokens
+        .input
+        .saturating_sub(tokens.cache_read)
+        .saturating_sub(tokens.cache_write)
+        .max(0);
+    // The envelope's `outputTokens` already counts reasoning, and it carries
+    // no split, so when the envelope's figure wins the journal's reasoning
+    // bucket must not be added on top of it.
+    if tokens.output == raw_output {
+        tokens.output = tokens.output.saturating_sub(tokens.reasoning).max(0);
+    } else {
+        tokens.reasoning = 0;
+    }
+
+    (tokens, llm_calls)
+}
+
+/// Journal segments a unified-layout `meta.json` parse reads, as
+/// `(segment file name, path)` pairs for the source cache's related-file
+/// fingerprints. Journal appends and rotation change usage without touching
+/// `meta.json`, so the retained segment set has to participate in cache
+/// invalidation.
+pub(crate) fn vibe_journal_paths(meta_path: &Path) -> Vec<(String, PathBuf)> {
+    let Some(session_dir) = meta_path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(session_dir.join("journal")) else {
+        return Vec::new();
+    };
+    let mut segments: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_string();
+            Some((name, path))
+        })
+        .collect();
+    segments.sort();
+    segments
+}
+
 pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -118,32 +334,49 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
         &root
     };
 
-    let Some(stats) = meta.get("stats").filter(|v| v.is_object()) else {
-        return Vec::new();
-    };
+    // Usage comes from one of two shapes: the cumulative `stats` block that
+    // `session_*/meta.json` and legacy flat files carry, or — when `meta.json`
+    // has no `stats` — the session's recovery journal in the sibling `journal/`
+    // directory (unified session store).
+    let (tokens, message_count) = match meta.get("stats").filter(|v| v.is_object()) {
+        Some(stats) => {
+            let prompt_tokens = stats
+                .get("session_prompt_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let completion_tokens = stats
+                .get("session_completion_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let cached_tokens = stats
+                .get("session_cached_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
 
-    let prompt_tokens = stats
-        .get("session_prompt_tokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let completion_tokens = stats
-        .get("session_completion_tokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let cached_tokens = stats
-        .get("session_cached_tokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+            let tokens = TokenBreakdown {
+                input: prompt_tokens.saturating_sub(cached_tokens).max(0),
+                output: completion_tokens.max(0),
+                cache_read: cached_tokens.max(0),
+                ..Default::default()
+            };
 
-    let input = prompt_tokens.saturating_sub(cached_tokens).max(0);
-    let output = completion_tokens.max(0);
-    let cache_read = cached_tokens.max(0);
+            let count = stats
+                .get("steps")
+                .and_then(Value::as_i64)
+                .filter(|&steps| steps > 0)
+                .or_else(|| {
+                    meta.get("total_messages")
+                        .and_then(Value::as_i64)
+                        .filter(|&total| total > 0)
+                });
 
-    let tokens = TokenBreakdown {
-        input,
-        output,
-        cache_read,
-        ..Default::default()
+            (tokens, count)
+        }
+        None => {
+            let session_dir = path.parent().unwrap_or(path);
+            let (tokens, llm_calls) = read_journal_usage(session_dir);
+            (tokens, Some(llm_calls))
+        }
     };
 
     if tokens.total() == 0 {
@@ -179,9 +412,13 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
 
     let model = resolve_model(meta);
     let model = model.as_str();
-    let inferred = provider_identity::inferred_provider_from_model(model).unwrap_or("mistral");
-    let canonical_prov = provider_identity::canonical_provider(inferred);
-    let provider = canonical_prov.as_deref().unwrap_or(inferred);
+    // Vibe is Mistral's own hosted channel: the session catalog is Mistral
+    // models plus "Mistral Hosted" partner models (GLM, DeepSeek, ...), so
+    // usage is served and billed through Mistral even when the model name
+    // carries another publisher's family. The journal records no provider
+    // field to read, so the channel itself is the attribution — the same
+    // `KnownHostedChannel` treatment Cursor and Zed sessions get.
+    let provider = "mistralai";
 
     let dedup_key = format!("vibe:{session_id}");
 
@@ -195,6 +432,9 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
         0.0,
         Some(dedup_key),
     );
+
+    message.billing_identity =
+        BillingIdentity::from_explicit(Some("mistral"), BillingIdentityOrigin::KnownHostedChannel);
 
     let origin_dir = meta
         .get("origin_directory")
@@ -223,18 +463,8 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
         }
     }
 
-    if let Some(steps) = stats
-        .get("steps")
-        .and_then(Value::as_i64)
-        .filter(|&s| s > 0)
-    {
-        message.message_count = steps.min(i32::MAX as i64) as i32;
-    } else if let Some(total_msgs) = meta
-        .get("total_messages")
-        .and_then(Value::as_i64)
-        .filter(|&m| m > 0)
-    {
-        message.message_count = total_msgs.min(i32::MAX as i64) as i32;
+    if let Some(count) = message_count.filter(|&count| count > 0) {
+        message.message_count = count.min(i32::MAX as i64) as i32;
     }
 
     vec![message]
@@ -337,5 +567,164 @@ mod tests {
 
         let msgs = parse_vibe_file(&meta_file);
         assert!(msgs.is_empty());
+    }
+
+    fn write_unified_session(dir: &Path, meta_json: &str, journal: &[(&str, &str)]) -> PathBuf {
+        let session_dir = dir
+            .join("unified")
+            .join("02319c03-8ba2-c2ba-9b18-713e5bde0ddd");
+        std::fs::create_dir_all(session_dir.join("journal")).unwrap();
+        let meta_file = session_dir.join("meta.json");
+        std::fs::write(&meta_file, meta_json).unwrap();
+        for (name, content) in journal {
+            std::fs::write(session_dir.join("journal").join(name), content).unwrap();
+        }
+        meta_file
+    }
+
+    #[test]
+    fn test_parse_vibe_unified_journal_aggregates_usage() {
+        let dir = tempdir().unwrap();
+
+        let meta_json = r#"{
+            "session_id": "02319c03-8ba2-c2ba-9b18-713e5bde0ddd",
+            "start_time": "2026-11-29T18:30:22.205000+00:00",
+            "end_time": "2026-11-29T18:36:34.674000+00:00",
+            "title": "Tokscale upstream sync",
+            "origin_directory": "/home/ataide/developer/OSS/tokscale",
+            "config": {
+                "active_model": "zai-glm-5-3",
+                "model_name": "zai-glm-5-3"
+            }
+        }"#;
+
+        // Noise the journal also contains: the `contextUsage` envelope is a
+        // context snapshot (not billing data), failed completions carry no
+        // usage, and the trailing line of a live journal is torn.
+        let journal_one = concat!(
+            // `contextUsage` is the current context composition, not billing
+            // data, and must stay ignored. The `tokenUsage` snapshot is a
+            // stale cumulative figure that the retained calls already exceed,
+            // so the per-call sums win every bucket.
+            "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"set_envelope\",\"state\":{\"session\":{\"contextUsage\":{\"inputTokens\":999999,\"outputTokens\":999999,\"cachedInputTokens\":0,\"totalTokens\":1999998},\"tokenUsage\":{\"inputTokens\":5000,\"outputTokens\":100,\"cachedInputTokens\":4000,\"totalTokens\":5100}}}}]}}\n",
+            "{\"type\":\"action_result\",\"payload\":{\"action_id\":\"a1\",\"result\":{\"action_id\":\"a1\",\"type\":\"completion_succeeded\",\"result\":{\"finish_reason\":\"tool_call\",\"usage\":{\"input_tokens\":30000,\"output_tokens\":1200,\"cached_input_tokens\":25000,\"cache_write_tokens\":500,\"reasoning_tokens\":300,\"total_tokens\":31200}}}}}\n",
+            "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_failed\",\"result\":{\"error\":\"boom\"}}}}\n",
+            "  {\"type\": \"action_result\"\n",
+        );
+        let journal_two = concat!(
+            "{\"type\":\"action_result\",\"payload\":{\"action_id\":\"a2\",\"result\":{\"action_id\":\"a2\",\"type\":\"completion_succeeded\",\"result\":{\"finish_reason\":\"stop\",\"usage\":{\"input_tokens\":10000,\"output_tokens\":800,\"cached_input_tokens\":8000,\"cache_write_tokens\":0,\"reasoning_tokens\":200,\"total_tokens\":10800}}}}}\n",
+        );
+
+        let meta_file = write_unified_session(
+            dir.path(),
+            meta_json,
+            &[
+                ("0000000000000005.jsonl", journal_one),
+                ("0000000000000006.jsonl", journal_two),
+            ],
+        );
+
+        let msgs = parse_vibe_file(&meta_file);
+        assert_eq!(msgs.len(), 1);
+        let msg = &msgs[0];
+        assert_eq!(msg.client, "vibe");
+        assert_eq!(msg.session_id, "02319c03-8ba2-c2ba-9b18-713e5bde0ddd");
+        assert_eq!(msg.model_id, "zai-glm-5-3");
+        // Vibe bills through Mistral even for partner models whose name
+        // carries another publisher's family.
+        assert_eq!(msg.provider_id, "mistralai");
+        assert_eq!(msg.billing_identity.id(), Some("mistral"));
+        assert!(matches!(
+            msg.billing_identity,
+            BillingIdentity::Known {
+                origin: BillingIdentityOrigin::KnownHostedChannel,
+                ..
+            }
+        ));
+        // 40000 raw input - 33000 cached - 500 cache-written
+        assert_eq!(msg.tokens.input, 6500);
+        // 2000 raw output - 500 reasoning
+        assert_eq!(msg.tokens.output, 1500);
+        assert_eq!(msg.tokens.cache_read, 33000);
+        assert_eq!(msg.tokens.cache_write, 500);
+        assert_eq!(msg.tokens.reasoning, 500);
+        // Buckets sum back to the journal's own totals: 31200 + 10800.
+        assert_eq!(msg.tokens.total(), 42000);
+        assert_eq!(msg.message_count, 2);
+        assert_eq!(msg.session_title.as_deref(), Some("Tokscale upstream sync"));
+        assert_eq!(
+            msg.workspace_key.as_deref(),
+            Some("/home/ataide/developer/OSS/tokscale")
+        );
+        assert!(msg.timestamp > 0);
+    }
+
+    #[test]
+    fn test_parse_vibe_unified_envelope_recovers_rotated_journal_usage() {
+        let dir = tempdir().unwrap();
+
+        let meta_json = r#"{
+            "session_id": "02319c03-8ba2-c2ba-9b18-713e5bde0ddd",
+            "start_time": "2026-11-29T18:30:22.205000+00:00",
+            "end_time": "2026-11-29T19:15:00.000000+00:00",
+            "config": {
+                "active_model": "zai-glm-5-3"
+            }
+        }"#;
+
+        // A post-rotation journal: only the two most recent calls are still
+        // enumerable, while the cumulative `tokenUsage` envelope carries the
+        // whole session, including the calls whose segments rotated away.
+        let journal = concat!(
+            "{\"type\":\"projection_delta\",\"payload\":{\"delta\":[{\"op\":\"set_envelope\",\"state\":{\"session\":{\"tokenUsage\":{\"inputTokens\":1000000,\"outputTokens\":50000,\"cachedInputTokens\":900000,\"totalTokens\":1050000}}}}]}}\n",
+            "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":30000,\"output_tokens\":1200,\"cached_input_tokens\":25000,\"cache_write_tokens\":500,\"reasoning_tokens\":300,\"total_tokens\":31200}}}}}\n",
+            "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":10000,\"output_tokens\":800,\"cached_input_tokens\":8000,\"cache_write_tokens\":0,\"reasoning_tokens\":200,\"total_tokens\":10800}}}}}\n",
+        );
+
+        let meta_file = write_unified_session(
+            dir.path(),
+            meta_json,
+            &[("0000000000002125.jsonl", journal)],
+        );
+
+        let msgs = parse_vibe_file(&meta_file);
+        assert_eq!(msgs.len(), 1);
+        let msg = &msgs[0];
+        // The envelope wins every bucket it covers: 1000000 raw input -
+        // 900000 cached - 500 cache-written.
+        assert_eq!(msg.tokens.input, 99500);
+        // The envelope's output figure carries no reasoning split, so the
+        // journal's reasoning bucket must not be added on top of it.
+        assert_eq!(msg.tokens.output, 50000);
+        assert_eq!(msg.tokens.cache_read, 900000);
+        assert_eq!(msg.tokens.cache_write, 500);
+        assert_eq!(msg.tokens.reasoning, 0);
+        // Buckets sum back to the envelope's own total.
+        assert_eq!(msg.tokens.total(), 1050000);
+        // Call counts stay journal-based: the envelope carries no count.
+        assert_eq!(msg.message_count, 2);
+    }
+
+    #[test]
+    fn test_parse_vibe_unified_without_journal_or_usage_is_skipped() {
+        let dir = tempdir().unwrap();
+
+        // No `stats` and no `journal/` sibling: nothing to price.
+        let meta_file = write_unified_session(
+            dir.path(),
+            r#"{"session_id": "no-journal", "config": {"active_model": "codestral-latest"}}"#,
+            &[],
+        );
+        assert!(parse_vibe_file(&meta_file).is_empty());
+
+        // A journal whose completions all report zero usage is skipped too,
+        // matching the `stats`-format behavior.
+        let zero_journal = "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cached_input_tokens\":0}}}}}\n";
+        let meta_file = write_unified_session(
+            dir.path(),
+            r#"{"session_id": "zero-journal", "config": {"active_model": "codestral-latest"}}"#,
+            &[("0000000000000001.jsonl", zero_journal)],
+        );
+        assert!(parse_vibe_file(&meta_file).is_empty());
     }
 }

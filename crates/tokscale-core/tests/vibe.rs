@@ -207,6 +207,67 @@ async fn test_vibe_end_to_end_discovers_sessions_and_reports_counts() {
     );
 }
 
+#[tokio::test]
+async fn test_vibe_unified_layout_end_to_end_discovers_journal_usage() {
+    let home_dir = common::temp_home();
+    let home = home_dir.path();
+
+    // Unified session store: `meta.json` has no `stats` block; usage lives in
+    // the sibling `journal/*.jsonl` as per-LLM-call `completion_succeeded`
+    // action results.
+    let meta_json = r#"{
+        "session_id": "sess-unified-e2e",
+        "start_time": "2026-11-29T18:30:22Z",
+        "end_time": "2026-11-29T18:36:34Z",
+        "title": "Unified layout session",
+        "config": {
+            "active_model": "mistral-small-latest"
+        }
+    }"#;
+
+    let meta_path = write_vibe_session(
+        home,
+        "unified/02319c03-8ba2-c2ba-9b18-713e5bde0ddd",
+        meta_json,
+    );
+    let journal_dir = meta_path.parent().unwrap().join("journal");
+    fs::create_dir_all(&journal_dir).unwrap();
+    fs::write(
+        journal_dir.join("0000000000000001.jsonl"),
+        concat!(
+            "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":12000,\"output_tokens\":1500,\"cached_input_tokens\":2500,\"cache_write_tokens\":0,\"reasoning_tokens\":500,\"total_tokens\":13500}}}}}\n",
+            "{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":8000,\"output_tokens\":700,\"cached_input_tokens\":6000,\"cache_write_tokens\":0,\"reasoning_tokens\":100,\"total_tokens\":8700}}}}}\n",
+        ),
+    )
+    .unwrap();
+
+    let pricing = make_pricing_service();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(vibe_options(home), Some(&pricing))
+            .await
+            .unwrap();
+
+    assert_eq!(messages.len(), 1);
+    let msg = &messages[0];
+    assert_eq!(msg.client, "vibe");
+    assert_eq!(msg.session_id, "sess-unified-e2e");
+    assert_eq!(msg.model_id, "mistral-small-latest");
+    assert_eq!(msg.provider_id, "mistralai");
+    // 20000 raw input - 8500 cached
+    assert_eq!(msg.tokens.input, 11500);
+    // 2200 raw output - 600 reasoning
+    assert_eq!(msg.tokens.output, 1600);
+    assert_eq!(msg.tokens.cache_read, 8500);
+    assert_eq!(msg.tokens.reasoning, 600);
+    // Buckets sum back to the journal's totals: 13500 + 8700.
+    assert_eq!(msg.tokens.total(), 22200);
+    assert_eq!(msg.message_count, 2);
+    assert_eq!(msg.session_title.as_deref(), Some("Unified layout session"));
+
+    let parsed = parse_local_clients(vibe_options(home)).unwrap();
+    assert_eq!(parsed.counts.get(ClientId::Vibe), 2);
+}
+
 #[test]
 fn test_vibe_empty_origin_directory_falls_back_to_environment_working_directory() {
     let dir = tempfile::tempdir().unwrap();

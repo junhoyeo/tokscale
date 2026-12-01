@@ -6,7 +6,7 @@ type DbExecutor = Pick<typeof db, "execute">;
 export interface PeriodSubmissionStats {
   /**
    * Number of accepted submissions in the requested UTC date window, or `null`
-   * when the window predates daily submission tracking for this account.
+   * when daily submission tracking does not cover the whole window.
    */
   count: number | null;
   /** Earliest UTC date (`YYYY-MM-DD`) tracked for this submission, if any. */
@@ -18,37 +18,26 @@ export function toUtcSubmissionDate(instant: Date): string {
 }
 
 /**
- * Resolve whether a period window has a reliable submission count or predates
- * tracking. A zero sum inside a window starting before the account's first
- * tracked day is treated as unavailable (`null`) so historical months do not
- * falsely report `0` submissions.
+ * Resolve whether a period window has a reliable submission count. Daily
+ * tracking only covers a window when its first tracked UTC day is strictly
+ * before the window start: submits made before the writer existed were never
+ * recorded, including earlier submits on the first tracked day itself. Any
+ * other window returns `null` instead of a partial sum.
  */
 export function resolvePeriodSubmissionStats(
   rawPeriodCount: number,
   earliestTrackedDate: string | null,
   windowStart: string,
 ): PeriodSubmissionStats {
-  const safeCount =
-    Number.isFinite(rawPeriodCount) && rawPeriodCount > 0
-      ? Math.trunc(rawPeriodCount)
-      : 0;
-
-  if (safeCount > 0) {
-    return {
-      count: safeCount,
-      trackingStartDate: earliestTrackedDate,
-    };
-  }
-
-  if (earliestTrackedDate !== null && earliestTrackedDate <= windowStart) {
-    return {
-      count: 0,
-      trackingStartDate: earliestTrackedDate,
-    };
+  if (earliestTrackedDate === null || earliestTrackedDate >= windowStart) {
+    return { count: null, trackingStartDate: earliestTrackedDate };
   }
 
   return {
-    count: null,
+    count:
+      Number.isFinite(rawPeriodCount) && rawPeriodCount > 0
+        ? Math.trunc(rawPeriodCount)
+        : 0,
     trackingStartDate: earliestTrackedDate,
   };
 }

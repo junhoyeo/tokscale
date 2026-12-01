@@ -5412,6 +5412,10 @@ const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 2;
 // to the server-provided usage timestamp. The receiver replaces the complete
 // Amp daily layout at this generation, preserving lifetime totals.
 const AMP_SUBMISSION_PARSER_VERSION: u32 = 2;
+// Goose v2 dates each recorded call by its usage-ledger timestamp instead of
+// the session's creation day. Tokens only move between days, so the receiver
+// replaces the complete Goose daily layout at this generation.
+const GOOSE_SUBMISSION_PARSER_VERSION: u32 = 2;
 // The receiver admits the MiMo CLI/desktop split atomically only when both
 // selected surfaces declare this generation and cover the credited history.
 // This is a submission contract, independent of the on-disk parser cache version.
@@ -5848,6 +5852,7 @@ fn submit_scan_scope(
                 "copilot" => COPILOT_SUBMISSION_PARSER_VERSION,
                 "cursor" => CURSOR_SUBMISSION_PARSER_VERSION,
                 "devin-cli" => DEVIN_CLI_SUBMISSION_PARSER_VERSION,
+                "goose" => GOOSE_SUBMISSION_PARSER_VERSION,
                 "micode" | "micode-desktop" => MICODE_SUBMISSION_PARSER_VERSION,
                 _ => SUBMISSION_PARSER_VERSION,
             };
@@ -10765,6 +10770,24 @@ mod tests {
         let scope = submit_scan_scope(Some(&clients), true, true).expect("droid scope");
 
         assert_eq!(scope.parser_versions.get("droid"), Some(&1));
+    }
+
+    /// Goose generation 2 moves recorded calls from the session's creation day
+    /// to their usage-ledger day. The receiver replaces the Goose daily layout
+    /// only from a full snapshot at that generation, so even a date-bounded
+    /// submit must declare it and ship Goose complete.
+    #[test]
+    fn submit_scan_scope_declares_goose_generation_and_full_history() {
+        let clients = vec!["codex".to_string(), "goose".to_string()];
+        for full_history in [true, false] {
+            let scope = submit_scan_scope(Some(&clients), full_history, true).expect("scope");
+            assert_eq!(
+                scope.parser_versions.get("goose"),
+                Some(&GOOSE_SUBMISSION_PARSER_VERSION)
+            );
+            assert!(scope.full_history_clients.contains(&"goose".to_string()));
+        }
+        assert_eq!(GOOSE_SUBMISSION_PARSER_VERSION, 2);
     }
 
     /// The receiver registers generation 2 for the whole Antigravity family
