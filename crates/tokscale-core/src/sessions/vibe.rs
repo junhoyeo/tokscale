@@ -11,6 +11,8 @@
 //! Unified session store (current Vibe):
 //!   `~/.vibe/logs/session/unified/<session-uuid>/`
 //!     ├── meta.json
+//!     ├── CURRENT
+//!     ├── `generations/<generation>/projection-state.json`
 //!     └── `journal/<sequence>.jsonl`
 //!
 //! Legacy Vibe 1.x flat format:
@@ -26,7 +28,9 @@
 //! The unified session store keeps no `stats` block in `meta.json`; each
 //! billable LLM call appends a `completion_succeeded` action result to the
 //! recovery journal instead, and the parser aggregates those per-call `usage`
-//! records into one row per session (`read_journal_usage`).
+//! records into one row per session (`read_journal_usage`). Each fold also
+//! publishes the cumulative `tokenUsage` into the generation `CURRENT` names,
+//! which covers calls whose journal segments were discarded.
 //!
 //! Cached tokens are a *subset* of the prompt tokens, not an addition to them —
 //! upstream types the field that way and its own cost function subtracts the
@@ -143,29 +147,44 @@ fn resolve_model(meta: &Value) -> String {
 /// survives in the cumulative `tokenUsage` snapshot that `set_envelope`
 /// deltas carry (`payload.delta[].state.session.tokenUsage` — not to be
 /// confused with `contextUsage`, which is the current context composition,
-/// not billing data). The snapshot and the retained per-call records cover
-/// different windows, so each bucket takes the larger of the two: the
-/// envelope recovers rotated-away history, while fresh calls appended between
-/// envelope updates are only in the per-call sums.
+/// not billing data). The same snapshot is folded into the projection state
+/// of the generation `CURRENT` names, which seeds the envelope: a fold can
+/// discard every segment that carried a `set_envelope` while the retained ones
+/// hold only records without one. The snapshot and the retained per-call
+/// records cover different windows, so each bucket takes the larger of the
+/// two: the envelope recovers rotated-away history, while fresh calls appended
+/// between envelope updates are only in the per-call sums.
 ///
 /// Line-level failures are skipped rather than treated as fatal: the journal of
 /// a live session ends in a partially written line, and segments are rewritten
-/// during recovery. A session directory without a `journal/` sibling (older
-/// layouts without `stats`, or a foreign `meta.json`) reads as zero usage.
+/// during recovery. A session directory with neither a `journal/` nor a
+/// `CURRENT` generation (older layouts without `stats`, or a foreign
+/// `meta.json`) reads as zero usage.
 fn read_journal_usage(session_dir: &Path) -> (TokenBreakdown, i64) {
     let mut tokens = TokenBreakdown::default();
     let mut llm_calls: i64 = 0;
     // Latest cumulative snapshot: (inputTokens, outputTokens, cachedInputTokens).
-    let mut envelope: Option<(i64, i64, i64)> = None;
+    // The journal only records what happened after the current generation, so
+    // the generation's folded snapshot seeds it and any envelope the retained
+    // segments carry replaces it as newer.
+    let mut envelope: Option<(i64, i64, i64)> = vibe_generation_projection_path(session_dir)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+        .and_then(|state| {
+            state
+                .pointer("/snapshot/session/tokenUsage")
+                .and_then(token_usage_snapshot)
+        });
 
-    let Ok(entries) = std::fs::read_dir(session_dir.join("journal")) else {
-        return (tokens, llm_calls);
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
-        .collect();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(session_dir.join("journal"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+                .collect()
+        })
+        .unwrap_or_default();
     files.sort();
 
     for file in files {
@@ -189,22 +208,9 @@ fn read_journal_usage(session_dir: &Path) -> (TokenBreakdown, i64) {
                         }
                         if let Some(usage) = op
                             .pointer("/state/session/tokenUsage")
-                            .filter(|value| value.is_object())
+                            .and_then(token_usage_snapshot)
                         {
-                            envelope = Some((
-                                usage
-                                    .get("inputTokens")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0),
-                                usage
-                                    .get("outputTokens")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0),
-                                usage
-                                    .get("cachedInputTokens")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0),
-                            ));
+                            envelope = Some(usage);
                         }
                     }
                     continue;
@@ -290,29 +296,70 @@ fn read_journal_usage(session_dir: &Path) -> (TokenBreakdown, i64) {
     (tokens, llm_calls)
 }
 
-/// Journal segments a unified-layout `meta.json` parse reads, as
-/// `(segment file name, path)` pairs for the source cache's related-file
-/// fingerprints. Journal appends and rotation change usage without touching
-/// `meta.json`, so the retained segment set has to participate in cache
-/// invalidation.
+/// `(inputTokens, outputTokens, cachedInputTokens)` of a camelCase
+/// `tokenUsage` snapshot.
+fn token_usage_snapshot(usage: &Value) -> Option<(i64, i64, i64)> {
+    usage.is_object().then(|| {
+        let field = |name| usage.get(name).and_then(Value::as_i64).unwrap_or(0);
+        (
+            field("inputTokens"),
+            field("outputTokens"),
+            field("cachedInputTokens"),
+        )
+    })
+}
+
+/// `generations/<generation>/projection-state.json` of the generation the
+/// session's `CURRENT` pointer names. Every fold publishes the cumulative
+/// `tokenUsage` there before it discards superseded journal segments, so it
+/// holds usage the retained segments may no longer carry.
+fn vibe_generation_projection_path(session_dir: &Path) -> Option<PathBuf> {
+    let current = std::fs::read_to_string(session_dir.join("CURRENT")).ok()?;
+    let current = serde_json::from_str::<Value>(&current).ok()?;
+    let generation = current.get("generation").and_then(Value::as_str)?;
+    if generation.is_empty() || !generation.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(
+        session_dir
+            .join("generations")
+            .join(generation)
+            .join("projection-state.json"),
+    )
+}
+
+/// Files a unified-layout `meta.json` parse reads besides `meta.json`
+/// itself, as `(name, path)` pairs for the source cache's related-file
+/// fingerprints: the retained journal segments, plus `CURRENT` and the
+/// projection state of the generation it names. Journal appends, rotation, and
+/// folds change usage without touching `meta.json`, so all of them have to
+/// participate in cache invalidation.
 pub(crate) fn vibe_journal_paths(meta_path: &Path) -> Vec<(String, PathBuf)> {
     let Some(session_dir) = meta_path.parent() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(session_dir.join("journal")) else {
-        return Vec::new();
-    };
-    let mut segments: Vec<(String, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
-        .filter_map(|path| {
-            let name = path.file_name()?.to_str()?.to_string();
-            Some((name, path))
+    let mut paths: Vec<(String, PathBuf)> = std::fs::read_dir(session_dir.join("journal"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+                .filter_map(|path| {
+                    let name = path.file_name()?.to_str()?.to_string();
+                    Some((name, path))
+                })
+                .collect()
         })
-        .collect();
-    segments.sort();
-    segments
+        .unwrap_or_default();
+    let current = session_dir.join("CURRENT");
+    if current.is_file() {
+        if let Some(projection) = vibe_generation_projection_path(session_dir) {
+            paths.push(("projection-state.json".to_string(), projection));
+        }
+        paths.push(("CURRENT".to_string(), current));
+    }
+    paths.sort();
+    paths
 }
 
 pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -701,6 +748,65 @@ mod tests {
         assert_eq!(msg.tokens.total(), 1050000);
         // Call counts stay journal-based: the envelope carries no count.
         assert_eq!(msg.message_count, 2);
+    }
+
+    #[test]
+    fn test_parse_vibe_unified_seeds_envelope_from_current_generation() {
+        let dir = tempdir().unwrap();
+
+        let meta_json = r#"{
+            "session_id": "sess-after-refold",
+            "start_time": "2026-11-29T18:30:22+00:00",
+            "end_time": "2026-11-29T19:00:00+00:00",
+            "config": {"active_model": "mistral-medium-3.5"}
+        }"#;
+
+        // A later fold rotated away every segment that carried a
+        // `set_envelope`: the retained segments hold only an empty
+        // facts-only projection delta and a fresh empty segment. The folded
+        // cumulative usage survives only in the generation `CURRENT` names.
+        let meta_file = write_unified_session(
+            dir.path(),
+            meta_json,
+            &[
+                (
+                    "0000000000000008.jsonl",
+                    "{\"type\":\"projection_delta\",\"sequence\":8,\"payload\":{\"delta\":[],\"watermark\":9,\"session_api\":{}}}\n",
+                ),
+                ("0000000000000009.jsonl", ""),
+            ],
+        );
+        let session_dir = meta_file.parent().unwrap();
+        std::fs::write(
+            session_dir.join("CURRENT"),
+            r#"{"generation":"0000000000000007","snapshot_sequence":7}"#,
+        )
+        .unwrap();
+        let generation_dir = session_dir.join("generations/0000000000000007");
+        std::fs::create_dir_all(&generation_dir).unwrap();
+        std::fs::write(
+            generation_dir.join("projection-state.json"),
+            r#"{"projection_state_version":1,"session_id":"sess-after-refold","snapshot_sequence":7,"watermark":9,"snapshot":{"session":{"id":"sess-after-refold","tokenUsage":{"inputTokens":500000,"outputTokens":20000,"cachedInputTokens":400000,"totalTokens":520000}}}}"#,
+        )
+        .unwrap();
+        // A superseded generation must not be read: `CURRENT` decides.
+        let stale_dir = session_dir.join("generations/0000000000000005");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(
+            stale_dir.join("projection-state.json"),
+            r#"{"snapshot":{"session":{"tokenUsage":{"inputTokens":9000000,"outputTokens":9000000,"cachedInputTokens":0,"totalTokens":18000000}}}}"#,
+        )
+        .unwrap();
+
+        let msgs = parse_vibe_file(&meta_file);
+        assert_eq!(msgs.len(), 1);
+        let msg = &msgs[0];
+        assert_eq!(msg.session_id, "sess-after-refold");
+        // 500000 raw input - 400000 cached
+        assert_eq!(msg.tokens.input, 100000);
+        assert_eq!(msg.tokens.output, 20000);
+        assert_eq!(msg.tokens.cache_read, 400000);
+        assert_eq!(msg.tokens.total(), 520000);
     }
 
     #[test]

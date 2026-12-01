@@ -2348,7 +2348,10 @@ fn parser_version(client: ClientId) -> u32 {
         // rotated away still count, and every row is attributed to Mistral's
         // hosted billing channel instead of the model name's publisher
         // family.
-        ClientId::Vibe => 2,
+        // v2->v3: the current generation's folded `tokenUsage` snapshot seeds
+        // the journal envelope, so sessions whose retained segments carry no
+        // `set_envelope` keep the usage folded before them.
+        ClientId::Vibe => 3,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
@@ -9389,7 +9392,7 @@ mod tests {
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 2);
+        assert_eq!(parser_version(ClientId::Vibe), 3);
     }
 
     #[test]
@@ -10199,6 +10202,34 @@ mod tests {
         std::fs::remove_file(&journal_path).unwrap();
         let rotated_out = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
         assert_ne!(rotated_in, rotated_out);
+    }
+
+    #[test]
+    fn test_vibe_fingerprint_tracks_current_generation_projection_state() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("unified/sess-generation");
+        std::fs::create_dir_all(session_dir.join("journal")).unwrap();
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(&meta_path, br#"{"session_id":"sess-generation"}"#).unwrap();
+        let current_path = session_dir.join("CURRENT");
+        std::fs::write(&current_path, br#"{"generation":"0000000000000001"}"#).unwrap();
+        let first = session_dir.join("generations/0000000000000001");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("projection-state.json"), b"usage-one\n").unwrap();
+        let base = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+
+        // A fold publishes a new generation and repoints `CURRENT` at it.
+        let second = session_dir.join("generations/0000000000000002");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("projection-state.json"), b"usage-two\n").unwrap();
+        std::fs::write(&current_path, br#"{"generation":"0000000000000002"}"#).unwrap();
+        let refolded = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(base, refolded);
+
+        // The projection state `CURRENT` names must participate as well.
+        std::fs::write(second.join("projection-state.json"), b"usage-three\n").unwrap();
+        let rewritten = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(refolded, rewritten);
     }
 
     #[test]
