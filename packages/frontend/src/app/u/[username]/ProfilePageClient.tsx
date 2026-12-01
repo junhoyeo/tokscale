@@ -48,7 +48,7 @@ import { resolveEffectiveTimeZone } from "@/lib/timezone";
 import { formatCurrency, formatNumber } from "@/lib/utils";
 import type { ModerationNotice } from "@/lib/moderation/notice";
 
-import { parseCustomDateRange } from "@/lib/leaderboard/dateRange";
+import { parseProfileCustomRange } from "@/lib/profileCustomRange";
 import {
   PROFILE_PERIODS,
   PROFILE_PERIOD_LABELS,
@@ -672,7 +672,7 @@ function buildProfilePeriodHref(
   return `/u/${encodeURIComponent(username)}${profilePeriodSearch(period, customRange)}`;
 }
 
-function ProfilePeriodSelector({
+export function ProfilePeriodSelector({
   username,
   current,
   customRange,
@@ -683,10 +683,11 @@ function ProfilePeriodSelector({
 }) {
   const router = useRouter();
   const customFormId = useId();
+  const customErrorId = useId();
   const [isCustomOpen, setIsCustomOpen] = useState(current === "custom");
   const [from, setFrom] = useState(customRange?.start ?? "");
   const [to, setTo] = useState(customRange?.end ?? "");
-  const draft = parseCustomDateRange(from, to);
+  const draft = parseProfileCustomRange(from, to);
 
   return (
     <PeriodControls>
@@ -722,12 +723,9 @@ function ProfilePeriodSelector({
           aria-label="Custom usage range"
           onSubmit={(event) => {
             event.preventDefault();
-            if (draft) {
+            if (draft.range) {
               router.push(
-                buildProfilePeriodHref(username, "custom", {
-                  start: draft.from,
-                  end: draft.to,
-                }),
+                buildProfilePeriodHref(username, "custom", draft.range),
               );
             }
           }}
@@ -738,6 +736,8 @@ function ProfilePeriodSelector({
             aria-label="Start date"
             value={from}
             max={to || undefined}
+            aria-invalid={draft.error ? true : undefined}
+            aria-describedby={draft.error ? customErrorId : undefined}
             onChange={(event) => setFrom(event.target.value)}
           />
           <DateSeparator>~</DateSeparator>
@@ -747,11 +747,18 @@ function ProfilePeriodSelector({
             aria-label="End date"
             value={to}
             min={from || undefined}
+            aria-invalid={draft.error ? true : undefined}
+            aria-describedby={draft.error ? customErrorId : undefined}
             onChange={(event) => setTo(event.target.value)}
           />
-          <DateApplyButton type="submit" disabled={!draft}>
+          <DateApplyButton type="submit" disabled={!draft.range}>
             Apply
           </DateApplyButton>
+          {draft.error && (
+            <CustomRangeError id={customErrorId} role="alert">
+              {draft.error}
+            </CustomRangeError>
+          )}
         </CustomRangeForm>
       )}
     </PeriodControls>
@@ -878,6 +885,13 @@ const CustomRangeForm = styled.form`
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+`;
+
+const CustomRangeError = styled.p`
+  flex-basis: 100%;
+  margin: 0;
+  color: #ff8c85;
+  font-size: 13px;
 `;
 
 const periodOptionStyles = css<{ $active: boolean }>`

@@ -19,7 +19,7 @@ import {
   type ProfilePeriod,
   type ReportDateRange,
 } from "@/lib/reportingPeriods";
-import { parseCustomDateRange } from "@/lib/leaderboard/dateRange";
+import { parseProfileCustomRange } from "@/lib/profileCustomRange";
 
 const LEGACY_CLIENT_ALIASES: Record<string, string> = { kilocode: "kilo" };
 function normalizeClientId(id: string): string {
@@ -45,7 +45,8 @@ function getUtcToday(now: Date): Date {
 
 /**
  * `?period=&from=&to=` to the window a profile shows. A custom period without
- * a usable `from <= to` pair falls back to lifetime, as the leaderboard does.
+ * a usable `from <= to` pair, or one longer than `MAX_PROFILE_RANGE_DAYS`,
+ * falls back to lifetime.
  */
 export function parseProfileWindow(
   period: string | null | undefined,
@@ -58,9 +59,9 @@ export function parseProfileWindow(
   if (period !== "custom") {
     return { period: period as ProfilePeriod, customRange: null };
   }
-  const custom = parseCustomDateRange(from, to);
-  return custom
-    ? { period: "custom", customRange: { start: custom.from, end: custom.to } }
+  const { range } = parseProfileCustomRange(from, to);
+  return range
+    ? { period: "custom", customRange: range }
     : { period: "all", customRange: null };
 }
 
