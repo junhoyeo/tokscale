@@ -1755,7 +1755,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // +1 more: use ordinary Pi session_info names as display titles.
             // +1 more: capture provider-reported ChatGPT subscription reply costs.
             // +1 more: also capture them under Pi's `openai-codex` provider id.
-            (ClientId::Pi, 6),
+            // +1 more: treat a zero subscription reply cost with billed tokens as missing.
+            (ClientId::Pi, 7),
             // +1: Kimchi's Pi-compatible messages now carry stable
             // namespaced deduplication keys.
             // +1 more: billed operations, as for Pi. The shared base did not
@@ -1770,7 +1771,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             (ClientId::Omp, 3),
             // +1: capture provider-reported ChatGPT subscription reply costs.
             // +1 more: also capture them under Pi's `openai-codex` provider id.
-            (ClientId::Senpi, 4),
+            // +1 more: treat a zero subscription reply cost with billed tokens as missing.
+            (ClientId::Senpi, 5),
             (ClientId::Proma, 0),
             // +3 for Prime Agent's independent history. v1->v2 strips a
             // leading BOM and recovers records containing undecodable
@@ -7000,8 +7002,8 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 6,
-                ClientId::Senpi => 5,
+                ClientId::Pi => 7,
+                ClientId::Senpi => 6,
                 ClientId::Omp => 4,
                 _ => 3,
             };
@@ -7051,8 +7053,8 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 4,
-                ClientId::Senpi => 3,
+                ClientId::Pi => 5,
+                ClientId::Senpi => 4,
                 ClientId::Omp => 2,
                 _ => 1,
             };
@@ -7102,8 +7104,8 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 5,
-                ClientId::Senpi => 4,
+                ClientId::Pi => 6,
+                ClientId::Senpi => 5,
                 ClientId::Omp => 3,
                 _ => 2,
             };
@@ -9735,10 +9737,10 @@ mod tests {
             (
                 "pi-format",
                 &[
-                    (ClientId::Pi, 6),
+                    (ClientId::Pi, 7),
                     (ClientId::Kimchi, 2),
                     (ClientId::Omp, 3),
-                    (ClientId::Senpi, 4),
+                    (ClientId::Senpi, 5),
                     (ClientId::Proma, 0),
                     (ClientId::PrimeAgent, 4),
                 ],
