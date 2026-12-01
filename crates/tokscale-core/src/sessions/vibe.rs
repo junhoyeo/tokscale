@@ -44,7 +44,7 @@ use super::{
     normalize_workspace_key, workspace_label_from_key, BillingIdentity, BillingIdentityOrigin,
     UnifiedMessage,
 };
-use crate::TokenBreakdown;
+use crate::{provider_identity, TokenBreakdown};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -115,6 +115,38 @@ fn resolve_model(meta: &Value) -> String {
     }
 
     DEFAULT_MODEL_ALIAS.to_string()
+}
+
+/// Provider the session's config snapshot assigns to `model`.
+///
+/// `meta.json` records the config the session ran with. Its `models` table
+/// names each model's `provider`; older snapshots dump it as a list of
+/// records, newer ones as a map keyed by alias.
+fn configured_provider<'a>(meta: &'a Value, model: &str) -> Option<&'a str> {
+    let models = meta.pointer("/config/models")?;
+    let alias_of = |key: Option<&'a str>, entry: &'a Value| {
+        entry
+            .get("alias")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty())
+            .or(key)
+    };
+    let entry = match models {
+        Value::Object(map) => map
+            .iter()
+            .find(|(key, entry)| alias_of(Some(key.as_str()), entry) == Some(model))
+            .map(|(_, entry)| entry),
+        Value::Array(list) => list
+            .iter()
+            .find(|entry| alias_of(None, entry) == Some(model)),
+        _ => None,
+    }?;
+    entry
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
 }
 
 /// Aggregate usage from a unified-session-store recovery journal.
@@ -459,20 +491,26 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
 
     let model = resolve_model(meta);
     let model = model.as_str();
-    // Vibe is Mistral's own hosted channel: the session catalog is Mistral
-    // models plus "Mistral Hosted" partner models (GLM, DeepSeek, ...), so
-    // usage is served and billed through Mistral even when the model name
-    // carries another publisher's family. The journal records no provider
-    // field to read, so the channel itself is the attribution — the same
-    // `KnownHostedChannel` treatment Cursor and Zed sessions get.
-    let provider = "mistralai";
+    // Vibe defaults to Mistral's own hosted channel: the built-in catalog is
+    // Mistral models plus "Mistral Hosted" partner models (GLM, DeepSeek, ...),
+    // so usage is served and billed through Mistral even when the model name
+    // carries another publisher's family — the same `KnownHostedChannel`
+    // treatment Cursor and Zed sessions get. A model the user configured on
+    // another provider (OpenAI, a local llama.cpp server, ...) is served there
+    // instead, so the session's own provider record wins over the default.
+    let other_provider = configured_provider(meta, model)
+        .filter(|provider| !provider.eq_ignore_ascii_case("mistral"));
+    let provider = match other_provider {
+        Some(raw) => provider_identity::canonical_provider(raw).unwrap_or_else(|| raw.to_string()),
+        None => "mistralai".to_string(),
+    };
 
     let dedup_key = format!("vibe:{session_id}");
 
     let mut message = UnifiedMessage::new_with_dedup(
         "vibe",
         model,
-        provider,
+        &provider,
         session_id,
         timestamp,
         tokens,
@@ -480,8 +518,12 @@ pub fn parse_vibe_file(path: &Path) -> Vec<UnifiedMessage> {
         Some(dedup_key),
     );
 
-    message.billing_identity =
-        BillingIdentity::from_explicit(Some("mistral"), BillingIdentityOrigin::KnownHostedChannel);
+    if other_provider.is_none() {
+        message.billing_identity = BillingIdentity::from_explicit(
+            Some("mistral"),
+            BillingIdentityOrigin::KnownHostedChannel,
+        );
+    }
 
     let origin_dir = meta
         .get("origin_directory")
@@ -614,6 +656,97 @@ mod tests {
 
         let msgs = parse_vibe_file(&meta_file);
         assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_vibe_uses_configured_provider_of_active_model() {
+        let dir = tempdir().unwrap();
+
+        // Older `meta.json` files dump the whole config, where `models` is a
+        // list of `{name, provider, alias}` records.
+        let legacy_file = dir.path().join("session_legacy-gpt/meta.json");
+        std::fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &legacy_file,
+            r#"{
+                "session_id": "legacy-gpt",
+                "start_time": "2026-10-01T10:00:00+00:00",
+                "config": {
+                    "active_model": "gpt-5",
+                    "providers": [
+                        {"name": "mistral", "api_base": "https://api.mistral.ai/v1"},
+                        {"name": "openai", "api_base": "https://api.openai.com/v1"}
+                    ],
+                    "models": [
+                        {"name": "mistral-vibe-cli-latest", "provider": "mistral", "alias": "devstral-2"},
+                        {"name": "gpt-5", "provider": "openai", "alias": "gpt-5"}
+                    ]
+                },
+                "stats": {
+                    "session_prompt_tokens": 100000,
+                    "session_completion_tokens": 5000,
+                    "session_cached_tokens": 40000,
+                    "steps": 4
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let msgs = parse_vibe_file(&legacy_file);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].model_id, "gpt-5");
+        assert_eq!(msgs[0].provider_id, "openai");
+        // Mistral does not serve or bill this session, and the session does
+        // not record another billing channel.
+        assert_eq!(msgs[0].billing_identity, BillingIdentity::Unknown);
+
+        // Current `meta.json` snapshots key `models` by alias. A user-defined
+        // provider is reported under its own name.
+        let meta_file = write_unified_session(
+            dir.path(),
+            r#"{
+                "session_id": "local-qwen",
+                "config": {
+                    "active_model": "qwen-local",
+                    "models": {
+                        "mistral-medium-3.5": {"name": "mistral-vibe-cli-latest", "provider": "mistral", "alias": "mistral-medium-3.5"},
+                        "qwen-local": {"name": "qwen3-coder", "provider": "llamacpp", "alias": "qwen-local"}
+                    }
+                },
+                "stats": {"session_prompt_tokens": 2000, "session_completion_tokens": 100}
+            }"#,
+            &[],
+        );
+        let msgs = parse_vibe_file(&meta_file);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].provider_id, "llamacpp");
+        assert_eq!(msgs[0].billing_identity, BillingIdentity::Unknown);
+    }
+
+    #[test]
+    fn test_parse_vibe_mistral_provider_keeps_hosted_billing_channel() {
+        let dir = tempdir().unwrap();
+
+        // A model served through the `mistral` provider stays on Mistral's
+        // hosted channel, even when its name carries another family.
+        let meta_file = write_unified_session(
+            dir.path(),
+            r#"{
+                "session_id": "hosted-glm",
+                "config": {
+                    "active_model": "zai-glm-5-3",
+                    "models": {
+                        "zai-glm-5-3": {"name": "zai-glm-5-3", "provider": "mistral", "alias": "zai-glm-5-3"}
+                    }
+                },
+                "stats": {"session_prompt_tokens": 2000, "session_completion_tokens": 100}
+            }"#,
+            &[],
+        );
+        let msgs = parse_vibe_file(&meta_file);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].provider_id, "mistralai");
+        assert_eq!(msgs[0].billing_identity.id(), Some("mistral"));
     }
 
     fn write_unified_session(dir: &Path, meta_json: &str, journal: &[(&str, &str)]) -> PathBuf {

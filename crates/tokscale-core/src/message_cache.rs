@@ -2348,10 +2348,12 @@ fn parser_version(client: ClientId) -> u32 {
         // rotated away still count, and every row is attributed to Mistral's
         // hosted billing channel instead of the model name's publisher
         // family.
-        // v2->v3: the current generation's folded `tokenUsage` snapshot seeds
+        // v2->v3: a model the session config assigns to a provider other than
+        // `mistral` keeps that provider and no Mistral billing identity.
+        // v3->v4: the current generation's folded `tokenUsage` snapshot seeds
         // the journal envelope, so sessions whose retained segments carry no
         // `set_envelope` keep the usage folded before them.
-        ClientId::Vibe => 3,
+        ClientId::Vibe => 4,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
@@ -9392,7 +9394,7 @@ mod tests {
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 3);
+        assert_eq!(parser_version(ClientId::Vibe), 4);
     }
 
     #[test]
