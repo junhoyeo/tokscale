@@ -405,7 +405,8 @@ fn metric(bucket: QuotaBucket) -> Option<UsageMetric> {
             .unwrap_or(bucket.display_name),
         used_percent: 100.0 - remaining,
         remaining_percent: remaining,
-        remaining_label: Some(format!("{remaining:.2}%")),
+        // One decimal keeps "100.0% left" inside the light-mode column.
+        remaining_label: Some(format!("{remaining:.1}% left")),
         resets_at: bucket.reset_time,
     })
 }
@@ -1480,9 +1481,16 @@ JSON"#,
         let metric = &outputs[0].metrics[0];
         assert_eq!(metric.label, "5h");
         assert!((metric.remaining_percent - 99.61).abs() < 1e-6);
-        assert_eq!(metric.remaining_label.as_deref(), Some("99.61%"));
+        assert_eq!(metric.remaining_label.as_deref(), Some("99.6% left"));
         assert_eq!(metric.resets_at.as_deref(), Some("2026-11-01T12:00:00Z"));
-        assert_eq!(outputs[1].metrics[0].remaining_percent, 100.0);
+        let full = &outputs[1].metrics[0];
+        assert_eq!(full.remaining_percent, 100.0);
+        // The widest label still fits the light-mode column untruncated.
+        assert_eq!(full.remaining_label.as_deref(), Some("100.0% left"));
+        assert!(
+            full.remaining_label.as_ref().unwrap().len()
+                <= crate::commands::usage::METRIC_REMAINING_WIDTH
+        );
     }
 
     #[cfg(unix)]
