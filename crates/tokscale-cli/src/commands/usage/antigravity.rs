@@ -1,7 +1,6 @@
 //! Antigravity subscription quota.
 //!
-//! Unlike every other provider here, this one never reaches a cloud API. The
-//! Antigravity CLI (`agy`) and IDE both run a language server that holds the
+//! The Antigravity CLI (`agy`) and IDE both run a language server that holds the
 //! OAuth token, calls Google Code Assist, caches the answer, and exposes it
 //! over a loopback Connect-RPC endpoint. `/usage` inside the CLI reads exactly
 //! that:
@@ -20,6 +19,8 @@
 //! environment file (`active_session.env`) populated by session lifecycle hooks.
 //! Older language server versions that do not require a CSRF token continue
 //! to be supported when no token is present.
+//! When RPC discovery returns no quota, the official CLI can provide the same
+//! model-group data through its structured `/usage` output.
 //!
 //! Calling Google's `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
 //! directly was tried first and rejected: authentication succeeds, but a
@@ -37,10 +38,12 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 
 use super::{UsageAccount, UsageMetric, UsageOutput};
 
@@ -96,12 +99,25 @@ const RPC_PATH: &str = "/exa.language_server_pb.LanguageServerService/RetrieveUs
 /// deadline before believing the older answer, which is the worst case one
 /// stalled candidate already costs.
 const DISCOVERY_ROUND_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ── Wire format ──
 
 #[derive(Debug, Deserialize)]
 struct QuotaSummaryEnvelope {
     response: QuotaSummary,
+}
+
+#[derive(Deserialize)]
+struct AgyUsageOutput {
+    status: String,
+    command: AgyUsageCommand,
+}
+
+#[derive(Deserialize)]
+struct AgyUsageCommand {
+    name: String,
+    data: QuotaSummary,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,7 +128,7 @@ struct QuotaSummary {
 
 #[derive(Debug, Deserialize)]
 struct QuotaGroup {
-    #[serde(rename = "displayName", default)]
+    #[serde(rename = "displayName", alias = "name", default)]
     display_name: String,
     #[serde(default)]
     buckets: Vec<QuotaBucket>,
@@ -120,35 +136,27 @@ struct QuotaGroup {
 
 #[derive(Debug, Deserialize)]
 struct QuotaBucket {
-    #[serde(rename = "displayName", default)]
+    #[serde(rename = "displayName", alias = "name", default)]
     display_name: String,
     /// `"weekly"` or `"5h"`.
     #[serde(default)]
     window: Option<String>,
     /// Fraction **remaining**, 0.0 to 1.0 — not the fraction used.
-    #[serde(rename = "remainingFraction", default)]
+    #[serde(rename = "remainingFraction", alias = "remaining_fraction", default)]
     remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime", default)]
+    #[serde(rename = "resetTime", alias = "reset_time", default)]
     reset_time: Option<String>,
 }
 
 // ── Provider interface ──
 
-/// Whether a reachable language server is serving quota right now.
-///
-/// This probes rather than checking for a credential file, because Antigravity
-/// keeps its token inside the running process: "is it installed" and "can we
-/// read quota" are different questions, and only the second one should put a
-/// card on screen. The probe is a loopback request against a port read out of
-/// the CLI log, so on a machine that has one it costs a few milliseconds. A
-/// machine with neither a logged port nor an Antigravity process sends no
-/// request at all and builds no HTTP client: what it pays is the log read and
-/// the process scan.
-///
-/// This runs the same [`discover_quota`] the fetch runs, so the two cannot
-/// disagree about whether a server is answering: a summary that clears this
-/// gate is a summary the fetch can also obtain.
+/// Whether there is a quota source to try. The CLI runs in the fetch worker,
+/// once per refresh. IDE-only installs still use the existing loopback probe.
 pub fn has_credentials() -> bool {
+    agy_executable().is_some() || has_rpc_quota()
+}
+
+fn has_rpc_quota() -> bool {
     off_caller_runtime(|| {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -168,9 +176,9 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
             .build()?;
 
         rt.block_on(async {
-            let summary = discover_quota()
-                .await
-                .context("Antigravity language server is not running")?;
+            let rpc = discover_quota().await;
+            let agy = agy_executable();
+            let summary = quota_with_cli_fallback(rpc, agy.as_deref()).await?;
 
             if summary.groups.is_empty() {
                 anyhow::bail!("Antigravity is running but not signed in");
@@ -180,6 +188,91 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
         })
     })
     .unwrap_or_else(|_| Err(anyhow::anyhow!("Antigravity usage worker thread panicked")))
+}
+
+fn agy_executable() -> Option<PathBuf> {
+    agy_executable_in(&std::env::var_os("PATH")?)
+}
+
+fn agy_executable_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            let Ok(metadata) = path.metadata() else {
+                return false;
+            };
+            if !metadata.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
+}
+
+async fn quota_with_cli_fallback(
+    rpc: Option<QuotaSummary>,
+    agy: Option<&Path>,
+) -> Result<QuotaSummary> {
+    match (rpc, agy) {
+        (Some(summary), _) if !summary.groups.is_empty() => Ok(summary),
+        (_, Some(agy)) => fetch_cli_quota(agy, AGY_QUOTA_TIMEOUT).await,
+        (Some(summary), None) => Ok(summary),
+        (None, None) => anyhow::bail!("Antigravity language server is not running"),
+    }
+}
+
+async fn fetch_cli_quota(agy: &Path, timeout: Duration) -> Result<QuotaSummary> {
+    let log_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut child = tokio::process::Command::new(agy)
+        .args([
+            "-p",
+            "/usage",
+            "--output-format",
+            "json",
+            "--log-file",
+            log_sink,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("could not start agy for Antigravity quota")?;
+
+    let output = tokio::time::timeout(timeout, async {
+        let stdout = child.stdout.take().context("agy stdout is unavailable")?;
+        let mut output = Vec::new();
+        stdout
+            .take(MAX_QUOTA_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .context("could not read agy quota output")?;
+        anyhow::ensure!(
+            output.len() <= MAX_QUOTA_BODY_BYTES,
+            "agy quota output is too large"
+        );
+        let status = child.wait().await.context("could not wait for agy")?;
+        anyhow::ensure!(status.success(), "agy quota command failed ({status})");
+        Ok::<_, anyhow::Error>(output)
+    })
+    .await
+    .context("agy quota command timed out")??;
+
+    let payload: AgyUsageOutput =
+        serde_json::from_slice(&output).context("could not parse agy quota JSON")?;
+    anyhow::ensure!(
+        payload.status == "SUCCESS" && payload.command.name == "usage",
+        "agy did not return a successful quota response"
+    );
+    Ok(payload.command.data)
 }
 
 /// Run `work` on a dedicated OS thread, off whatever runtime the caller is on.
@@ -265,7 +358,7 @@ fn metric(bucket: QuotaBucket) -> Option<UsageMetric> {
             .unwrap_or(bucket.display_name),
         used_percent: 100.0 - remaining,
         remaining_percent: remaining,
-        remaining_label: None,
+        remaining_label: Some(format!("{remaining:.2}%")),
         resets_at: bucket.reset_time,
     })
 }
@@ -1272,6 +1365,106 @@ mod tests {
     /// running on the machine under test cannot be mistaken for the fixture.
     const FIXTURE_QUOTA: &str = r#"{"response":{"groups":[{"displayName":"Fixture Models","buckets":[{"displayName":"Weekly Limit Remaining","window":"weekly","remainingFraction":0.25}]}]}}"#;
 
+    #[tokio::test]
+    async fn rpc_quota_takes_precedence_over_agy() {
+        let rpc: QuotaSummaryEnvelope = serde_json::from_str(FIXTURE_QUOTA).unwrap();
+        let agy = TempDir::new().unwrap().path().join("missing-agy");
+        let summary = quota_with_cli_fallback(Some(rpc.response), Some(&agy))
+            .await
+            .unwrap();
+        assert_eq!(summary.groups[0].display_name, "Fixture Models");
+    }
+
+    #[cfg(unix)]
+    fn stub_agy(directory: &TempDir, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.path().join("agy");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_executable_skips_non_executable_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        let non_executable = stub_agy(&first, "exit 0");
+        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let executable = stub_agy(&second, "exit 0");
+
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(agy_executable_in(&path), Some(executable));
+        let path = std::env::join_paths([first.path()]).unwrap();
+        assert_eq!(agy_executable_in(&path), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_quota_fallback_preserves_fraction_and_reset() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(
+            &directory,
+            r#"
+test "$*" = "-p /usage --output-format json --log-file /dev/null" || exit 2
+cat <<'JSON'
+{
+  "status": "SUCCESS",
+  "response": "Gemini Models\tFive Hour Limit Remaining\t100%",
+  "command": {
+    "name": "usage",
+    "data": {"groups": [
+      {"name": "Gemini Models", "buckets": [
+        {"name": "Five Hour Limit Remaining", "window": "5h",
+         "remaining_fraction": 0.9961, "reset_time": "2026-11-01T12:00:00Z"}
+      ]},
+      {"name": "Claude and GPT models", "buckets": [
+        {"name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 1}
+      ]}
+    ]}
+  }
+}
+JSON"#,
+        );
+        let summary = quota_with_cli_fallback(None, Some(&agy)).await.unwrap();
+        let outputs: Vec<_> = summary.groups.into_iter().map(output_for_group).collect();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].display_name(), "Antigravity (Gemini Models)");
+        let metric = &outputs[0].metrics[0];
+        assert_eq!(metric.label, "5h");
+        assert!((metric.remaining_percent - 99.61).abs() < 1e-6);
+        assert_eq!(metric.remaining_label.as_deref(), Some("99.61%"));
+        assert_eq!(metric.resets_at.as_deref(), Some("2026-11-01T12:00:00Z"));
+        assert_eq!(outputs[1].metrics[0].remaining_percent, 100.0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_quota_rejects_failed_or_unstructured_output() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(&directory, "exit 3");
+        let error = fetch_cli_quota(&agy, AGY_QUOTA_TIMEOUT).await.unwrap_err();
+        assert!(error.to_string().contains("agy quota command failed"));
+
+        let agy = stub_agy(&directory, "printf 'Weekly Limit Remaining 100%%'");
+        let error = fetch_cli_quota(&agy, AGY_QUOTA_TIMEOUT).await.unwrap_err();
+        assert_eq!(error.to_string(), "could not parse agy quota JSON");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_quota_times_out() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(&directory, "exec sleep 60");
+        let error = fetch_cli_quota(&agy, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "agy quota command timed out");
+    }
+
     /// Point the home-rooted `cli.log` lookup at a fixture naming `probe_order`.
     ///
     /// Written back to front: the log is appended across runs, so
@@ -1436,10 +1629,10 @@ mod tests {
         let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(&mut env, &home, &[port_of(&base)]);
 
-        let (has_credentials, fetch) = registered_antigravity_provider();
+        let (_, fetch) = registered_antigravity_provider();
         let started = std::time::Instant::now();
         assert!(
-            has_credentials(),
+            has_rpc_quota(),
             "a language server answering in {SERVER_DELAY:?} must not be filtered out of \
              the report -- {}",
             discovery_state(started, &seen)
