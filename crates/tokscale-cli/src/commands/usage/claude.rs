@@ -407,7 +407,16 @@ fn credentials_path() -> std::path::PathBuf {
 }
 
 fn read_keychain() -> KeychainLookup {
-    super::helpers::keychain_lookup("Claude Code-credentials")
+    #[cfg(target_os = "macos")]
+    {
+        super::helpers::keychain_lookup("Claude Code-credentials")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Claude Code stores OAuth credentials in Keychain on macOS only;
+        // Linux and Windows persist them to `~/.claude/.credentials.json`.
+        KeychainLookup::Missing
+    }
 }
 
 /// A Keychain item that exists but could not be read still counts as a login:
@@ -3238,5 +3247,11 @@ mod tests {
         assert_eq!(parse_retry_after(&far), Some(MAX_RETRY_AFTER_SECS));
 
         assert_eq!(parse_retry_after("not-a-date"), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_read_keychain_returns_missing_without_credential_store_lookup() {
+        assert_eq!(read_keychain(), KeychainLookup::Missing);
     }
 }

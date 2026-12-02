@@ -188,6 +188,7 @@ pub struct CodexAccountInfo {
 enum CredentialSource {
     File(PathBuf),
     OpenCodeFile(PathBuf),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Keychain,
     Store(String),
 }
@@ -546,6 +547,7 @@ fn read_current_credentials() -> Result<(Auth, CredentialSource)> {
         }
     }
 
+    #[cfg(target_os = "macos")]
     if let Ok(raw) = super::helpers::read_keychain("Codex Auth") {
         if let Ok(auth) = serde_json::from_str::<Auth>(&raw) {
             if auth
@@ -559,6 +561,11 @@ fn read_current_credentials() -> Result<(Auth, CredentialSource)> {
         }
     }
 
+    // Off macOS, Codex CLI's default credential store is `$CODEX_HOME/auth.json`
+    // (handled above). On Windows, its default keyring backend (`Secrets`) keeps
+    // only an encryption key in Credential Manager rather than `AuthDotJson`,
+    // and bare `"Codex Auth"` never matches `keyring`'s `{user}.{service}`
+    // `TargetName` layout.
     Err(CodexUsageError::MissingCredentials.into())
 }
 
@@ -3982,6 +3989,24 @@ mod tests {
             String::from_utf8_lossy(&auth_before),
             "refreshing a saved account must not touch the codex CLI's auth.json"
         );
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    #[serial_test::serial]
+    fn non_macos_read_current_credentials_requires_auth_file_without_keychain() -> Result<()> {
+        let home = TempDir::new()?;
+        let codex_home = TempDir::new()?;
+        let _home_guard = EnvVarGuard::set_path("HOME", home.path());
+        let _userprofile_guard = EnvVarGuard::set_path("USERPROFILE", home.path());
+        let _codex_guard = EnvVarGuard::set_path("CODEX_HOME", codex_home.path());
+
+        let err = read_current_credentials().unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<CodexUsageError>(),
+            Some(CodexUsageError::MissingCredentials)
+        ));
         Ok(())
     }
 }

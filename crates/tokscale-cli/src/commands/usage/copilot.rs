@@ -386,9 +386,14 @@ fn read_gh_secret(host: &str) -> Result<String> {
     {
         read_gh_wincred(host).map(|(_target, value)| value)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         super::helpers::read_keychain(&gh_keyring_service(host))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = host;
+        anyhow::bail!("Keychain lookup is only available on macOS and Windows")
     }
 }
 
