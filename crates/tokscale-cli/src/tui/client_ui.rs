@@ -91,6 +91,7 @@ pub const CLIENT_UI: [ClientUi; ClientId::COUNT] = [
     // global "sources" picker binding), so the first punctuation slot is used.
     ClientUi { hotkey: '!' },
     ClientUi { hotkey: '@' },
+    ClientUi { hotkey: '#' },
 ];
 
 pub fn display_name(client: ClientId) -> &'static str {

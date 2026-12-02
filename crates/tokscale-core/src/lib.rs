@@ -4907,6 +4907,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::lmstudio::parse_lmstudio_file,
     );
 
+    parse_cached_lane_deduped(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::Vllm,
+        sessions::vllm::parse_vllm_file,
+    );
+
     // Unsloth Studio stores both internal chat usage and authenticated API
     // receipts in a live SQLite database. Use the SQLite-aware fingerprint so
     // WAL-only writes invalidate the cache, then dedupe configured overlapping
@@ -8814,6 +8824,19 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     let lmstudio_count = summed_parsed_message_count(&lmstudio_msgs);
     counts.set(ClientId::LmStudio, lmstudio_count);
     messages.extend(lmstudio_msgs);
+
+    let mut vllm_seen = HashSet::new();
+    let vllm_msgs: Vec<ParsedMessage> = scan_result
+        .get(ClientId::Vllm)
+        .par_iter()
+        .flat_map(|path| sessions::vllm::parse_vllm_file(path))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut vllm_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    counts.set(ClientId::Vllm, summed_parsed_message_count(&vllm_msgs));
+    messages.extend(vllm_msgs);
 
     let unsloth_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Unsloth)
@@ -15377,6 +15400,56 @@ mod tests {
             1,
             "warm cache hit must not invoke the Cursor parser again"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_vllm_lane_reports_only_unique_valid_receipts() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let logs = source_home.path().join(".vllm/usage");
+        std::fs::create_dir_all(&logs).unwrap();
+        let receipt = r#"{"id":"chatcmpl-a","model":"fixture-model","created":1783591200,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":30},"completion_tokens_details":{"reasoning_tokens":5}}}"#;
+        let distinct = r#"{"id":"chatcmpl-b","model":"fixture-model","created":1783591201,"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#;
+        let invalid = r#"{"id":"chatcmpl-c","model":"fixture-model","created":1783591201,"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":2}}"#;
+        std::fs::write(
+            logs.join("a.jsonl"),
+            format!("{receipt}\n{distinct}\n{invalid}\n"),
+        )
+        .unwrap();
+        std::fs::write(logs.join("b.jsonl"), format!("{receipt}\n")).unwrap();
+
+        let mut litellm = HashMap::new();
+        litellm.insert(
+            "fixture-model".into(),
+            pricing::ModelPricing {
+                input_cost_per_token: Some(1.0),
+                output_cost_per_token: Some(1.0),
+                ..Default::default()
+            },
+        );
+        let pricing = pricing::PricingService::new(litellm, HashMap::new());
+        let clients = ["vllm".to_string()];
+        let scan = || {
+            parse_all_messages_with_pricing(
+                source_home.path().to_str().unwrap(),
+                &clients,
+                Some(&pricing),
+            )
+        };
+        let cold = scan();
+        assert_eq!(cold.len(), 2);
+        let row = cold.iter().find(|row| row.tokens.total() == 120).unwrap();
+        assert_eq!(row.tokens.input, 70);
+        assert_eq!(row.tokens.output, 15);
+        assert_eq!(row.tokens.cache_read, 30);
+        assert_eq!(row.tokens.reasoning, 5);
+        assert_eq!(row.client, "vllm");
+        assert!(cold
+            .iter()
+            .all(|row| row.cost == 0.0 && row.has_authoritative_cost()));
+        assert_eq!(scan(), cold);
     }
 
     #[test]
