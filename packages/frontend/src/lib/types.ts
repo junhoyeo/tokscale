@@ -65,6 +65,7 @@ export const SUPPORTED_CLIENT_TYPES = [
   "capy",
   "raven",
   "empryo",
+  "vllm",
 ] as const;
 
 export type CcMirrorClientType = `cc-mirror/${string}`;
