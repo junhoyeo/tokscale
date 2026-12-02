@@ -440,7 +440,10 @@ enum Commands {
         clients: ClientFlags,
         #[command(flatten)]
         date: DateRangeFlags,
-        #[arg(long, help = "Disable spinner")]
+        #[arg(
+            long,
+            help = "Accepted for compatibility; this command never shows a spinner"
+        )]
         no_spinner: bool,
     },
     #[command(about = "Warm TUI cache in background (internal)", hide = true)]
@@ -6394,8 +6397,8 @@ struct SessionReportRow<'a> {
     client: &'a str,
     session_id: &'a str,
     title: Option<&'a str>,
-    workspace: Option<String>,
-    workspace_path: Option<String>,
+    workspace: Option<&'a str>,
+    workspace_path: Option<&'a str>,
     models: Vec<&'a str>,
     input: u64,
     output: u64,
@@ -6411,17 +6414,10 @@ struct SessionReportRow<'a> {
 }
 
 impl<'a> SessionReportRow<'a> {
-    /// Builds a row, naming the workspace the way the Projects tab does: by
-    /// repository, with worktrees folded into their repo and Claude Code's
-    /// dash-mangled folder keys decoded back to a path.
-    fn new(s: &'a tui::data::SessionUsage, labeler: &mut tokscale_core::WorkspaceLabeler) -> Self {
-        let (workspace, workspace_path) = match s.workspace_key.as_deref() {
-            Some(key) => {
-                let root = labeler.repo_root(key);
-                let label = labeler.label(root.as_deref().unwrap_or(key));
-                (Some(label), Some(root.unwrap_or_else(|| key.to_string())))
-            }
-            None => (s.workspace_label.clone(), None),
+    fn new(s: &'a tui::data::SessionUsage, project: Option<&'a tui::data::ProjectUsage>) -> Self {
+        let (workspace, workspace_path) = match project {
+            Some(project) => (Some(project.label.as_str()), project.path.as_deref()),
+            None => (s.workspace_label.as_deref(), None),
         };
         Self {
             client: &s.client,
@@ -6454,23 +6450,34 @@ fn run_sessions_report(
     use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
 
     let (since, until) = build_date_filter(date, home_dir);
-    let enabled_set = resolve_light_cache_filter_set(&clients);
-    let scan_clients: Vec<tokscale_core::ClientId> = enabled_set
-        .iter()
-        .filter_map(|filter| filter.to_client_id())
-        .collect();
-    let include_synthetic = enabled_set.contains(&ClientFilter::Synthetic);
+    let sources = clients.unwrap_or_else(|| {
+        ClientFilter::default_set()
+            .into_iter()
+            .map(|filter| filter.as_filter_str().to_string())
+            .collect()
+    });
 
     let started = std::time::Instant::now();
-    let loader = DataLoader::with_filters(None, since, until, date.year.clone());
-    let data = loader.load(&scan_clients, &TUI_DEFAULT_GROUP_BY, include_synthetic)?;
+    let data = DataLoader::with_filters(None, since, until, date.year.clone())
+        .with_projects_enabled(true)
+        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY)?;
 
-    let mut sessions: Vec<&tui::data::SessionUsage> = data.sessions_rolled.iter().collect();
-    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_ms));
-    let mut labeler = tokscale_core::WorkspaceLabeler::default();
-    let rows: Vec<SessionReportRow> = sessions
+    let projects: std::collections::HashMap<_, _> = data
+        .projects
         .iter()
-        .map(|s| SessionReportRow::new(s, &mut labeler))
+        .map(|project| (project.group_key.as_str(), project))
+        .collect();
+    let mut sessions: Vec<_> = data.sessions_rolled.iter().collect();
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_ms));
+    let rows: Vec<_> = sessions
+        .into_iter()
+        .map(|s| {
+            let project = s
+                .project_group_key
+                .as_deref()
+                .and_then(|key| projects.get(key).copied());
+            SessionReportRow::new(s, project)
+        })
         .collect();
 
     if json {
@@ -6489,7 +6496,7 @@ fn run_sessions_report(
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         for r in &rows {
-            let label = r.title.or(r.workspace.as_deref()).unwrap_or(r.session_id);
+            let label = r.title.or(r.workspace).unwrap_or(r.session_id);
             let model = r.models.first().copied().unwrap_or("-");
             let span = format_duration_ms(r.last_active_ms - r.first_active_ms);
             println!(
@@ -12055,8 +12062,7 @@ mod tests {
         usage.cost = 1.5;
         usage.first_active_ms = 1_000;
         usage.last_active_ms = 61_000;
-        let mut labeler = tokscale_core::WorkspaceLabeler::default();
-        let row = SessionReportRow::new(&usage, &mut labeler);
+        let row = SessionReportRow::new(&usage, None);
         let json = serde_json::to_value(&row).unwrap();
         assert_eq!(json["sessionId"], "abc");
         assert_eq!(json["client"], "claude");
