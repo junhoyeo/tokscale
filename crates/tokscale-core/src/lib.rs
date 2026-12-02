@@ -338,6 +338,22 @@ impl TokenBreakdown {
         self.reasoning = self.reasoning.saturating_add(other.reasoning);
     }
 
+    /// Clamp each bucket at `0` (and bound `cache_write_1h` to `cache_write`)
+    /// before accumulation so a negative or inconsistent bucket from a parser
+    /// or cache entry cannot invert totals, violate subset invariants, or
+    /// cancel out valid usage on the same day or session.
+    pub fn clamped_non_negative(&self) -> Self {
+        let cache_write = self.cache_write.max(0);
+        Self {
+            input: self.input.max(0),
+            output: self.output.max(0),
+            cache_read: self.cache_read.max(0),
+            cache_write,
+            cache_write_1h: self.cache_write_1h.clamp(0, cache_write),
+            reasoning: self.reasoning.max(0),
+        }
+    }
+
     pub fn total(&self) -> i64 {
         // saturating so clamped (i64::MAX) buckets from a corrupt source can't
         // overflow the sum.
@@ -26866,6 +26882,120 @@ mod tests {
                 .fold((0, 0), |(input, output), m| {
                     (input + m.tokens.input, output + m.tokens.output)
                 })
+        }
+
+        const DESKTOP_CACHE_ONLY_EVENT: &str = r#"{"notification":{"sessionUpdate":"usage_update","timestamp":"2025-01-10T00:00:00Z","_meta":{"cognition.ai/cachedReadTokens":80,"cognition.ai/model":"gpt-5"}}}"#;
+
+        fn write_cache_read_session_log(home: &Path, input: i64, output: i64) {
+            let node = serde_json::json!({
+                "kind": "node",
+                "at": 1736467200,
+                "node": {"id": 1, "message": {"role": "assistant", "metadata": {
+                    "request_id": "req",
+                    "generation_model": "gpt-5",
+                    "metrics": {"input_tokens": input, "output_tokens": output, "cache_read_tokens": 80}
+                }}}
+            });
+            write_session_log(home, "same", &[&node.to_string()]);
+        }
+
+        fn write_cache_only_desktop_events(home: &Path) {
+            write_desktop_events(
+                home,
+                "old.ndjson",
+                &[DESKTOP_TITLE_EVENT, DESKTOP_CACHE_ONLY_EVENT],
+            );
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn devin_cache_only_desktop_snapshot_does_not_hide_richer_cli_usage() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            write_cache_read_session_log(home.path(), 20, 25);
+            write_cache_only_desktop_events(home.path());
+
+            for clients in [&["devin-cli", "devin-desktop"][..], &["devin-cli"][..]] {
+                let report = local_report(home.path(), clients);
+                assert_eq!(report.messages.len(), 1, "{clients:?}");
+                let message = &report.messages[0];
+                assert_eq!(message.session_id, "same");
+                assert_eq!(
+                    (
+                        message.client.as_ref(),
+                        message.input,
+                        message.output,
+                        message.cache_read
+                    ),
+                    ("devin-cli", 20, 25, 80),
+                    "{clients:?}",
+                );
+            }
+            assert!(local_report(home.path(), &["devin-desktop"])
+                .messages
+                .is_empty());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn devin_cache_only_desktop_snapshot_does_not_move_usage_on_resubmit() {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let home = tempfile::TempDir::new().unwrap();
+            let _env = redirect_cache_home(cache_home.path());
+            write_cache_read_session_log(home.path(), 0, 0);
+            let pricing = pricing::PricingService::new(
+                HashMap::from([(
+                    "gpt-5".to_string(),
+                    pricing::ModelPricing {
+                        input_cost_per_token: Some(0.001),
+                        cache_read_input_token_cost: Some(0.0001),
+                        ..Default::default()
+                    },
+                )]),
+                HashMap::new(),
+            );
+            let clients = BTreeSet::from(["devin-cli".to_string(), "devin-desktop".to_string()]);
+            let submit = || {
+                crate::generate_graph_with_loaded_pricing(
+                    ReportOptions {
+                        home_dir: Some(home.path().to_str().unwrap().to_string()),
+                        clients: Some(clients.iter().cloned().collect()),
+                        ..Default::default()
+                    },
+                    Some(&pricing),
+                    crate::GraphPricingRequirement::Submission,
+                    Some(&clients),
+                )
+            };
+
+            // Before the upgrade, the incomplete Desktop snapshot was not a
+            // contribution. Its absence here reproduces that first payload.
+            let baseline = submit().await.unwrap();
+            assert_eq!(baseline.contributions.len(), 1);
+            let baseline_day = &baseline.contributions[0];
+            assert_eq!(baseline_day.clients.len(), 1);
+            assert_eq!(baseline_day.clients[0].client, "devin-cli");
+            assert_eq!(baseline_day.totals.tokens, 80);
+            assert_eq!(baseline_day.token_breakdown.cache_read, 80);
+
+            write_cache_only_desktop_events(home.path());
+            // Run again on a warm cache as well. This must remain the same
+            // client/model cell; a new Desktop cell would credit another 80
+            // while the receiver retains the baseline CLI cell.
+            for _ in 0..2 {
+                let resubmit = submit().await.unwrap();
+                assert_eq!(resubmit.contributions.len(), 1);
+                let day = &resubmit.contributions[0];
+                assert_eq!(day.date, baseline_day.date);
+                assert_eq!(day.totals.tokens, 80);
+                assert_eq!(day.clients, baseline_day.clients);
+                assert!(resubmit.source_reads["devin-cli"].complete());
+                assert!(resubmit
+                    .recount_proofs
+                    .get("devin-cli")
+                    .is_none_or(|days| days.is_empty()));
+            }
         }
 
         #[test]
