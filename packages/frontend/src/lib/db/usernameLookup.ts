@@ -46,6 +46,8 @@ export function revalidateUsernamePaths(username: string): void {
     revalidatePath(`/u/${variant}`);
     revalidatePath(`/api/users/${variant}`);
     revalidatePath(`/api/users/${variant}/devices`);
+    revalidatePath(`/api/users/${variant}/groups`);
     revalidatePath(`/api/embed/${variant}/svg`);
+    revalidatePath(`/api/badge/${variant}/svg`);
   }
 }

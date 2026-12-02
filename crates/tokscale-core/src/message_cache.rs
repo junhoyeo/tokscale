@@ -72,6 +72,9 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // released v12 envelope must reparse rather than decode it as the new layout.
 // Copilot is dispatched by namespace before the other envelope versions.
 const COPILOT_CACHE_FORMAT_VERSION: u32 = 13;
+// Gemini appends the headless request scope beside each entry's messages.
+const GEMINI_CACHE_FORMAT_VERSION: u32 = 15;
+const _: () = assert!(GEMINI_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 const _: () = assert!(COPILOT_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 const _: () = assert!(MICODE_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 const _: () = assert!(CLAUDE_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
@@ -2503,7 +2506,8 @@ fn parser_version(client: ClientId) -> u32 {
         // `define_clients!` fails compilation here until the client is
         // either added to a shared family (its version then derives from
         // the family's driver base) or given an explicit independent arm.
-        ClientId::Gemini => 1,
+        // v1->v2: headless stats preserve whether they could span several requests.
+        ClientId::Gemini => 2,
         // v1->v2: split the cached prefix out of `promptTokenCount`, and the
         // reasoning out of `candidatesTokenCount` when the recorded total
         // shows it inside. Unchanged transcripts must not replay the old
@@ -2564,6 +2568,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3: delegated sub-agent rows that repeat another record are
         // skipped, and rows written before `schema_version` are counted.
         ClientId::Raven => 3,
+        // v2 preserves explicit local zero costs and keys rows by full record and occurrence.
+        ClientId::Empryo => 2,
         // Shared-family members are versioned by `SHARED_PARSER_FAMILIES`
         // through the roster lookup at the top of this function. Listing
         // them here keeps the match exhaustive at compile time; reaching
@@ -2830,6 +2836,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            gemini_stats_aggregate: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -2923,6 +2930,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            gemini_stats_aggregate: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -3014,6 +3022,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             parent_session_id: None,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            gemini_stats_aggregate: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -3180,6 +3189,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             model_attribution_conflicted: message.model_attribution_conflicted,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            gemini_stats_aggregate: false,
             machine_label: None,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
             pricing_model_id: None,
@@ -4602,6 +4612,33 @@ fn read_shard_with_limit_unchecked(
         };
     }
 
+    if identity.namespace == ClientId::Gemini.as_str() {
+        if envelope.format_version != GEMINI_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<(CachedSourceEntry, Vec<bool>)>>(&envelope.payload)
+        {
+            Ok(entries) => {
+                let mut restored = Vec::with_capacity(entries.len());
+                for (mut entry, aggregates) in entries {
+                    if entry.messages.len() != aggregates.len() {
+                        return ShardReadStatus::Invalid(
+                            "Gemini request scope length mismatch".into(),
+                        );
+                    }
+                    for (message, aggregate) in entry.messages.iter_mut().zip(aggregates) {
+                        message.gemini_stats_aggregate = aggregate;
+                    }
+                    restored.push(entry);
+                }
+                ShardReadStatus::Loaded(restored)
+            }
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
+    }
+
     if envelope.format_version == MICODE_CACHE_FORMAT_VERSION
         && identity.namespace == ClientId::MiMoCode.as_str()
     {
@@ -4956,6 +4993,7 @@ fn write_shard_with_limit(
     let is_micode = identity.namespace == ClientId::MiMoCode.as_str();
     let is_copilot = identity.namespace == ClientId::Copilot.as_str();
     let is_claude = identity.namespace == ClientId::Claude.as_str();
+    let is_gemini = identity.namespace == ClientId::Gemini.as_str();
     let payload = if is_copilot {
         let entries: Vec<_> = entries
             .iter()
@@ -4994,6 +5032,21 @@ fn write_shard_with_limit(
         bincode::options()
             .with_limit(max_shard_bytes)
             .serialize(&entries)
+    } else if is_gemini {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let aggregates: Vec<_> = entry
+                    .messages
+                    .iter()
+                    .map(|message| message.gemini_stats_aggregate)
+                    .collect();
+                (entry, aggregates)
+            })
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
     } else {
         bincode::options()
             .with_limit(max_shard_bytes)
@@ -5007,6 +5060,8 @@ fn write_shard_with_limit(
             MICODE_CACHE_FORMAT_VERSION
         } else if is_claude {
             CLAUDE_CACHE_FORMAT_VERSION
+        } else if is_gemini {
+            GEMINI_CACHE_FORMAT_VERSION
         } else {
             CACHE_FORMAT_VERSION
         },
@@ -7368,6 +7423,64 @@ mod tests {
         assert_eq!(bincode::options().serialize(&message).unwrap(), before);
         let restored: UnifiedMessage = bincode::options().deserialize(&before).unwrap();
         assert!(restored.copilot_context.is_none());
+    }
+
+    #[test]
+    fn gemini_stats_request_scope_survives_source_cache_and_report_conversion() {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("session.jsonl");
+        let transcript = r#"{"type":"gemini","model":"gemini-3.1-pro-preview","tokens":{"input":250000,"output":5000}}
+{"type":"result","stats":{"models":{"gemini-3.1-pro-preview":{"input_tokens":250000,"output_tokens":5000}}}}"#;
+        fs::write(&source, transcript).unwrap();
+        let shard = dir.path().join("shard.bin");
+        let identity = CacheIdentity::for_client(ClientId::Gemini);
+        let entry = CachedSourceEntry::new(
+            identity,
+            &source,
+            SourceFingerprint::from_path(&source).unwrap(),
+            crate::sessions::gemini::parse_gemini_file(&source),
+            Vec::new(),
+            None,
+        );
+        write_shard_with_limit(
+            &shard,
+            identity,
+            std::slice::from_ref(&entry),
+            MAX_CACHE_SHARD_BYTES,
+        )
+        .unwrap();
+        let ShardReadStatus::Loaded(restored) = read_shard(&shard, identity) else {
+            panic!("expected cached Gemini messages");
+        };
+        let messages = &restored[0].messages;
+        assert_eq!(messages.len(), 2);
+        for (message, expected_aggregate) in messages.iter().zip([false, true]) {
+            assert_eq!(
+                message.pricing_context().multi_call_aggregate,
+                expected_aggregate,
+                "cache lost request scope"
+            );
+            let report_row = crate::unified_to_parsed(message);
+            let report_message = crate::parsed_to_unified(&report_row, 0.0);
+            assert_eq!(
+                report_message.pricing_context().multi_call_aggregate,
+                expected_aggregate,
+                "report lost request scope"
+            );
+        }
+
+        // Gemini caches written before this fix contain indistinguishable chat and stats rows.
+        let old = CachedShardEnvelope {
+            format_version: CACHE_FORMAT_VERSION,
+            parser_namespace: identity.namespace.into(),
+            parser_version: 1,
+            payload: bincode::options().serialize(&vec![entry]).unwrap(),
+        };
+        fs::write(&shard, bincode::options().serialize(&old).unwrap()).unwrap();
+        assert!(matches!(
+            read_shard(&shard, identity),
+            ShardReadStatus::Stale
+        ));
     }
 
     #[test]

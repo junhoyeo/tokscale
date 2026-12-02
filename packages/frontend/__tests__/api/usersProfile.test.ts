@@ -222,20 +222,22 @@ describe("public profile page cache", () => {
     vi.useFakeTimers();
 
     vi.setSystemTime(new Date("2026-01-31T23:59:59.000Z"));
+    mockState.pushSelectResult([{ id: "user-alice", username: "alice" }]);
     await loadPublicProfileForPage("alice", "this-month");
     vi.setSystemTime(new Date("2026-02-01T00:00:01.000Z"));
+    mockState.pushSelectResult([{ id: "user-alice", username: "alice" }]);
     await loadPublicProfileForPage("alice", "this-month");
 
     expect(unstableCacheMock).toHaveBeenNthCalledWith(
       1,
       expect.any(Function),
-      ["public-profile-page", "alice", "this-month", "2026-01-31"],
+      ["public-profile-page", "user-alice", "alice", "this-month", "2026-01-31"],
       expect.any(Object),
     );
     expect(unstableCacheMock).toHaveBeenNthCalledWith(
       2,
       expect.any(Function),
-      ["public-profile-page", "alice", "this-month", "2026-02-01"],
+      ["public-profile-page", "user-alice", "alice", "this-month", "2026-02-01"],
       expect.any(Object),
     );
   });
@@ -249,6 +251,7 @@ describe("public profile page cache (custom range)", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-31T12:00:00.000Z"));
 
+    mockState.pushSelectResult([{ id: "user-alice", username: "alice" }]);
     await loadPublicProfileForPage("alice", "custom", {
       start: "2026-01-01",
       end: "2026-01-15",
@@ -256,7 +259,7 @@ describe("public profile page cache (custom range)", () => {
 
     expect(unstableCacheMock).toHaveBeenCalledWith(
       expect.any(Function),
-      ["public-profile-page", "alice", "custom", "2026-01-31", "2026-01-01", "2026-01-15"],
+      ["public-profile-page", "user-alice", "alice", "custom", "2026-01-31", "2026-01-01", "2026-01-15"],
       expect.any(Object),
     );
   });

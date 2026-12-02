@@ -4,6 +4,7 @@ import {
   getUserEmbedStats,
   getUserEmbedContributions,
   type EmbedSortBy,
+  type UserEmbedStats,
 } from "@/lib/embed/getUserEmbedStats";
 import {
   renderProfileEmbedErrorSvg,
@@ -34,6 +35,7 @@ import {
   renderIsometric3DErrorSvg,
 } from "@/lib/embed/renderIsometric3DSvg";
 import { isValidGitHubUsername } from "@/lib/validation/username";
+import { usernameRedirectStatus } from "@/lib/db/previousUsernames";
 
 export const revalidate = 60;
 
@@ -83,15 +85,15 @@ interface RouteParams {
 }
 
 async function getContributionsWithEvidence(
-  username: string,
+  owner: UserEmbedStats["user"],
   template: EmbedTemplate | "3d",
   dateRange: EmbedPeriodDateRange | null,
 ) {
   try {
-    return await getUserEmbedContributions(username, dateRange);
+    return await getUserEmbedContributions(owner, dateRange);
   } catch (error) {
     console.warn("[embed-svg] contribution fetch failed", {
-      username,
+      username: owner.username,
       template,
       error: error instanceof Error ? error.message : "unknown_error",
     });
@@ -170,13 +172,16 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     if (data.user.username !== username) {
       const redirectUrl = new URL(request.url);
-      redirectUrl.pathname = `/api/embed/${data.user.username}/svg`;
-      return NextResponse.redirect(redirectUrl, 308);
+      redirectUrl.pathname = `/api/embed/${encodeURIComponent(data.user.username)}/svg`;
+      return NextResponse.redirect(
+        redirectUrl,
+        usernameRedirectStatus(username, data.user.username),
+      );
     }
 
     if (view === "3d") {
       const contributions = await getContributionsWithEvidence(
-        username,
+        data.user,
         "3d",
         data.dateRange,
       );
@@ -221,7 +226,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       template === "receipt";
     const contributions = wantsContributions
       ? await getContributionsWithEvidence(
-          username,
+          data.user,
           template,
           data.dateRange,
         )

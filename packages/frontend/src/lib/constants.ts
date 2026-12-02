@@ -92,6 +92,7 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   qoder: "Qoder",
   capy: "Capy",
   raven: "Raven",
+  empryo: "Empryo",
 };
 
 // Client logos from GitHub CDN (public repo)
@@ -168,6 +169,7 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
   qoder: "https://github.com/alibaba.png",
   capy: `${GITHUB_CDN_BASE}/client-capy.png`,
   raven: "/assets/v2/agents/raven.png",
+  empryo: `${GITHUB_CDN_BASE}/client-empryo.png`,
 };
 
 export const SOURCE_COLORS: Record<ClientType, string> = {
@@ -236,6 +238,8 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   qoder: "#FF4D00",
   capy: "#B07C4F",
   raven: "#6366F1",
+  // Empryo's brand pigment: a green that stays legible on both paper themes.
+  empryo: "#1ACB1A",
 };
 
 // Derived values
