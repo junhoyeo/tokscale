@@ -429,6 +429,7 @@ pub struct ParsedMessage {
     pub reasoning: i64,
     pub duration_ms: Option<i64>,
     pub message_count: i32,
+    pub gemini_stats_aggregate: bool,
     pub agent: Option<SharedStr>,
     /// Cost in USD as the parser reported it. This lane applies no pricing, so
     /// the figure is only meaningful when `cost_source` is
@@ -9545,6 +9546,7 @@ fn unified_to_parsed(msg: &UnifiedMessage) -> ParsedMessage {
         reasoning: msg.tokens.reasoning,
         duration_ms: msg.duration_ms,
         message_count: msg.message_count,
+        gemini_stats_aggregate: msg.gemini_stats_aggregate,
         agent: msg.agent.clone(),
         cost: msg.cost,
         cost_source: msg.cost_source,
@@ -9906,6 +9908,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         service_tier: msg.service_tier.clone(),
         duration_ms: msg.duration_ms,
         message_count: msg.message_count,
+        gemini_stats_aggregate: msg.gemini_stats_aggregate,
         agent: msg.agent.clone(),
         dedup_key: None,
         session_title: None,

@@ -2848,13 +2848,10 @@ fn compute_xai_full_request_200k_cost(
     )
 }
 
-/// Whether this is a direct Google Gemini row with a verified 200k tariff that
-/// Google documents as request-wide (`prompts <= 200k` vs `prompts > 200k`).
-///
-/// Mirrors [`uses_xai_full_request_200k_pricing`] while keeping Google's
-/// exclusive `> 200,000` boundary separate from xAI's inclusive `>= 200,000`.
-/// Reseller endpoints (Vertex AI, OpenRouter, OrcaRouter, etc.) and rows with
-/// other context tiers or cache-write pricing stay on their existing path.
+/// Whether a Google Gemini catalog row has an active, verified request-wide
+/// 200k tariff. Google's boundary is exclusive (>200k), unlike xAI's (>=200k).
+/// Explicit Vertex/reseller routes, other context tiers and cache-write pricing
+/// stay on their existing paths.
 fn uses_google_gemini_full_request_200k_pricing(
     result: &LookupResult,
     provider_id: Option<&str>,
@@ -2871,18 +2868,21 @@ fn uses_google_gemini_full_request_200k_pricing(
     }
 
     let key = result.matched_key.trim().to_ascii_lowercase();
-    let mut parts = key.split('/');
-    let identifies_google_gemini = match (parts.next(), parts.next(), parts.next()) {
-        // `gemini/gemini-*` or `google/gemini-*` from the upstream LiteLLM catalog.
-        (Some(provider), Some(model), None) => {
-            provider_identity::canonical_provider(provider).as_deref() == Some("google")
-                && model.starts_with("gemini-")
+    let model = match key.split_once('/') {
+        Some((provider, model))
+            if provider_identity::canonical_provider(provider).as_deref() == Some("google") =>
+        {
+            model
         }
-        // Unprefixed `gemini-*` in LiteLLM.
-        (Some(model), None, None) => model.starts_with("gemini-"),
-        _ => false,
+        None => key.as_str(),
+        _ => return false,
     };
-    if !identifies_google_gemini {
+    // Do not infer this tariff from catalog fields alone: those fields may
+    // describe historical rates, such as for the retired Gemini 2.5 Pro alias.
+    if !matches!(
+        model,
+        "gemini-3.1-pro-preview" | "gemini-3.1-pro-preview-customtools"
+    ) {
         return false;
     }
 
@@ -11691,67 +11691,80 @@ mod tests {
 
     #[test]
     fn gemini_200k_full_request_pricing_boundary_and_thinking_tokens() {
-        let result = gemini_200k_result("gemini/gemini-3.1-pro", "LiteLLM");
+        for key in [
+            "gemini/gemini-3.1-pro-preview",
+            "gemini/gemini-3.1-pro-preview-customtools",
+            "gemini-3.1-pro-preview",
+            "gemini-3.1-pro-preview-customtools",
+        ] {
+            let result = gemini_200k_result(key, "LiteLLM");
+            let at_boundary = TokenBreakdown {
+                input: 150_000,
+                output: 3_000,
+                cache_read: 50_000,
+                reasoning: 2_000,
+                ..Default::default()
+            };
 
-        // Exclusive boundary: 200,000 prompt tokens (150k input + 50k cache_read) stays at base rates.
-        let at_boundary = TokenBreakdown {
-            input: 150_000,
-            output: 3_000,
-            cache_read: 50_000,
-            reasoning: 2_000,
-            ..Default::default()
-        };
-        let at_cost = compute_cost_for_lookup(&result, Some("google"), &at_boundary);
-        let at_expected = 150_000.0 * 2e-6 + 50_000.0 * 2e-7 + 5_000.0 * 1.2e-5;
-        assert!((at_cost - at_expected).abs() < 1e-12);
+            // Only cache reads vary across the exclusive prompt boundary. All input,
+            // reads and output (including reasoning) flip to their respective high rate.
+            for (cache_read, expected_cost) in [
+                (49_999, 0.369_999_8),
+                (50_000, 0.37),
+                (50_001, 0.710_000_4),
+                (100_000, 0.73),
+            ] {
+                let usage = TokenBreakdown {
+                    cache_read,
+                    ..at_boundary
+                };
+                let cost = compute_cost_for_lookup(&result, Some("google"), &usage);
+                assert!(
+                    (cost - expected_cost).abs() < 1e-12,
+                    "{key}, {cache_read} cache reads: expected ${expected_cost}, got ${cost}"
+                );
+            }
 
-        // One token over (200,001 prompt tokens) re-rates the entire request, including output/thinking.
-        let above_boundary = TokenBreakdown {
-            input: 150_000,
-            output: 3_000,
-            cache_read: 50_001,
-            reasoning: 2_000,
-            ..Default::default()
-        };
-        let above_cost = compute_cost_for_lookup(&result, Some("google"), &above_boundary);
-        let above_expected = 150_000.0 * 4e-6 + 50_001.0 * 4e-7 + 5_000.0 * 1.8e-5;
-        assert!((above_cost - above_expected).abs() < 1e-12);
+            let short_prompt_long_output = TokenBreakdown {
+                input: 1_000,
+                output: 250_000,
+                cache_write: 150_000,
+                cache_write_1h: 100_000,
+                ..Default::default()
+            };
+            let cost = compute_cost_for_lookup(&result, Some("google"), &short_prompt_long_output);
+            assert!((cost - 3.002).abs() < 1e-12, "{key}: ${cost}");
 
-        // Large prompt split across buckets (each < 200k individually, combined = 250k):
-        // pays high rates across the entire request ($0.73 vs $0.38 base).
-        let split_long_prompt = TokenBreakdown {
-            input: 150_000,
-            output: 3_000,
-            cache_read: 100_000,
-            reasoning: 2_000,
-            ..Default::default()
-        };
-        let split_cost = compute_cost_for_lookup(&result, Some("gemini"), &split_long_prompt);
-        assert!((split_cost - 0.73).abs() < 1e-12);
+            // Even if one aggregate bucket exceeds 200k, no per-request rate is knowable.
+            let summed_prompt = TokenBreakdown {
+                input: 250_000,
+                cache_read: 100_000,
+                ..at_boundary
+            };
+            let cost =
+                compute_cost_for_multi_call_aggregate(&result, Some("gemini"), &summed_prompt);
+            assert!((cost - 0.58).abs() < 1e-12, "{key}: ${cost}");
 
-        // Short prompt with >200k output must not flip output rates marginally.
-        let output_only_long = TokenBreakdown {
-            input: 1_000,
-            output: 250_000,
-            ..Default::default()
-        };
-        let output_cost = compute_cost_for_lookup(&result, Some("google"), &output_only_long);
-        let output_expected = 1_000.0 * 2e-6 + 250_000.0 * 1.2e-5;
-        assert!((output_cost - output_expected).abs() < 1e-12);
-
-        // Multi-call aggregates disable the per-request cliff and stay on base rates ($0.38).
-        let aggregate_cost =
-            compute_cost_for_multi_call_aggregate(&result, Some("google"), &split_long_prompt);
-        assert!((aggregate_cost - 0.38).abs() < 1e-12);
+            // Google does not publish a per-token cache write rate, above or below 200k.
+            let writes_only = TokenBreakdown {
+                cache_write: 150_000,
+                cache_write_1h: 100_000,
+                ..Default::default()
+            };
+            assert_eq!(
+                compute_cost_for_lookup(&result, Some("google"), &writes_only),
+                0.0
+            );
+        }
     }
 
     #[test]
     fn gemini_200k_full_request_pricing_scope_and_reseller_guards() {
         for (key, provider) in [
-            ("gemini/gemini-2.5-pro", None),
-            ("google/gemini-3.1-pro", Some("google")),
-            ("gemini/gemini-3-pro-preview", Some("gemini")),
-            ("gemini-2.5-pro", Some("unknown")),
+            ("gemini/gemini-3.1-pro-preview", None),
+            ("gemini/gemini-3.1-pro-preview-customtools", Some("gemini")),
+            ("gemini-3.1-pro-preview", Some("unknown")),
+            ("gemini-3.1-pro-preview-customtools", Some("google")),
         ] {
             assert!(
                 uses_google_gemini_full_request_200k_pricing(
@@ -11763,18 +11776,44 @@ mod tests {
         }
 
         for (key, source, provider) in [
-            ("google/gemini-2.5-pro", "OpenRouter", None),
-            ("google/gemini-2.5-pro", "Models.dev", Some("google")),
-            ("vertex_ai/gemini-2.5-pro", "LiteLLM", None),
+            ("gemini/gemini-2.5-pro", "LiteLLM", None),
+            ("gemini-2.5-pro", "LiteLLM", Some("google")),
             (
-                "openrouter/google/gemini-2.5-pro",
+                "gemini/gemini-2.5-computer-use-preview-10-2025",
+                "LiteLLM",
+                None,
+            ),
+            ("gemini/gemini-pro-latest", "LiteLLM", Some("google")),
+            ("gemini/gemini-3.1-pro", "LiteLLM", Some("google")),
+            ("gemini/gemini-3-pro-preview", "LiteLLM", Some("gemini")),
+            ("google/gemini-3.1-pro-preview", "OpenRouter", None),
+            (
+                "google/gemini-3.1-pro-preview",
+                "Models.dev",
+                Some("google"),
+            ),
+            ("vertex_ai/gemini-3.1-pro-preview", "LiteLLM", None),
+            (
+                "openrouter/google/gemini-3.1-pro-preview",
                 "LiteLLM",
                 Some("google"),
             ),
             ("google/not-gemini", "LiteLLM", Some("google")),
-            ("gemini/gemini-2.5-pro", "LiteLLM", Some("openrouter")),
-            ("gemini/gemini-2.5-pro", "LiteLLM", Some("orcarouter")),
-            ("gemini/gemini-2.5-pro", "LiteLLM", Some("vertex_ai")),
+            (
+                "gemini/gemini-3.1-pro-preview",
+                "LiteLLM",
+                Some("openrouter"),
+            ),
+            (
+                "gemini/gemini-3.1-pro-preview",
+                "LiteLLM",
+                Some("orcarouter"),
+            ),
+            (
+                "gemini/gemini-3.1-pro-preview",
+                "LiteLLM",
+                Some("vertex_ai"),
+            ),
         ] {
             assert!(
                 !uses_google_gemini_full_request_200k_pricing(
@@ -11785,7 +11824,7 @@ mod tests {
             );
         }
 
-        let mut incomplete_cache = gemini_200k_result("gemini/gemini-2.5-pro", "LiteLLM");
+        let mut incomplete_cache = gemini_200k_result("gemini/gemini-3.1-pro-preview", "LiteLLM");
         incomplete_cache
             .pricing
             .cache_read_input_token_cost_above_200k_tokens = None;
@@ -11808,7 +11847,7 @@ mod tests {
         let no_cache_cost = compute_cost_for_lookup(&no_cache_rates, Some("google"), &usage);
         assert!((no_cache_cost - (200_001.0 * 4e-6 + 1_000.0 * 1.8e-5)).abs() < 1e-12);
 
-        let mut ambiguous_tier = gemini_200k_result("gemini/gemini-2.5-pro", "LiteLLM");
+        let mut ambiguous_tier = gemini_200k_result("gemini/gemini-3.1-pro-preview", "LiteLLM");
         ambiguous_tier
             .pricing
             .input_cost_per_token_above_128k_tokens = Some(3e-6);
@@ -11817,7 +11856,7 @@ mod tests {
             Some("google")
         ));
 
-        let mut with_cache_write = gemini_200k_result("gemini/gemini-2.5-pro", "LiteLLM");
+        let mut with_cache_write = gemini_200k_result("gemini/gemini-3.1-pro-preview", "LiteLLM");
         with_cache_write.pricing.cache_creation_input_token_cost = Some(2.5e-6);
         assert!(!uses_google_gemini_full_request_200k_pricing(
             &with_cache_write,
