@@ -1053,6 +1053,7 @@ mod tests {
             title: None,
             workspace_key: None,
             workspace_label: None,
+            project_group_key: None,
             agents: Vec::new(),
             models: vec![SessionModel {
                 display_name: "test-model".to_string(),

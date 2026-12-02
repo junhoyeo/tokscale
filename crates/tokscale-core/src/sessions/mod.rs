@@ -26,6 +26,7 @@ pub mod cursor;
 pub mod devin;
 pub mod droid;
 pub mod dsh;
+pub mod empryo;
 pub mod freebuff;
 pub mod fx;
 pub mod gemini;
@@ -197,6 +198,10 @@ pub struct UnifiedMessage {
     /// cache envelope so adding this does not change other clients' wire layout.
     #[serde(skip)]
     pub copilot_context: Option<copilot::CopilotContextProvenance>,
+    /// Gemini headless stats without proof that their tokens came from one API request.
+    /// Stored separately in the Gemini source cache.
+    #[serde(skip)]
+    pub gemini_stats_aggregate: bool,
     /// Machine whose session file this message was read from: the
     /// `scanner.machineLabels` label of the folder holding the file, else
     /// `scanner.localMachineLabel` when set. `None` is the default local
@@ -557,6 +562,7 @@ impl UnifiedMessage {
             copilot_context: None,
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
+            gemini_stats_aggregate: false,
             billing_identity: BillingIdentity::Unknown,
             pricing_model_id: None,
             estimate_status: EstimateStatus::Unpriced,
@@ -600,7 +606,8 @@ impl UnifiedMessage {
             // per-request full-request tier boundaries cannot be inferred
             // from its token sums (#1410). Every Capy row sums a whole
             // hour or day bucket of a thread's requests, so the same holds.
-            multi_call_aggregate: (self.client == "grok" && self.message_count > 1)
+            multi_call_aggregate: self.gemini_stats_aggregate
+                || (self.client == "grok" && self.message_count > 1)
                 || self.client == "capy",
         }
     }

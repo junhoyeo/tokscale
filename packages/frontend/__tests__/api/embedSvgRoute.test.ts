@@ -206,7 +206,7 @@ describe("GET /api/embed/[username]/svg", () => {
       "week",
     );
     expect(getUserEmbedContributions).toHaveBeenCalledWith(
-      "octocat",
+      expect.objectContaining({ id: "user-1", username: "octocat" }),
       dateRange,
     );
     expect(renderGraphEmbedSvg).toHaveBeenCalledWith(

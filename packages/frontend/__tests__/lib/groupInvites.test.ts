@@ -232,4 +232,26 @@ describe("group invites", () => {
 
     expect(mockState.tx.insert).not.toHaveBeenCalled();
   });
+
+  it("allows accepting an account-pinned invite after the invitee renames their GitHub username", async () => {
+    const row = pendingInvite();
+    row.invite.invitedUserId = "user-1" as unknown as null;
+    row.invite.invitedUsername = "jackson57279" as unknown as null;
+    row.invite.invitedUsernameNormalized = "jackson57279" as unknown as null;
+    mockState.setPendingRow(row);
+    mockState.setClaimedRows([{ id: "invite-1" }]);
+
+    const accepted = await acceptGroupInvite("tg_token", {
+      id: "user-1",
+      username: "Freakyskittle",
+      displayName: null,
+      avatarUrl: null,
+      githubId: 181460144,
+    });
+
+    expect(accepted).toEqual({
+      group: { id: "group-1", name: "Team", slug: "team" },
+      role: "member",
+    });
+  });
 });

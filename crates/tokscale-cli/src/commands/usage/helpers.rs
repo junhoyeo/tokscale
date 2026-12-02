@@ -133,6 +133,11 @@ pub(super) fn classify_keychain_lookup(
 /// `TargetName` entry point on Windows.
 #[cfg(target_os = "macos")]
 pub fn keychain_lookup(service: &str) -> KeychainLookup {
+    keychain_lookup_macos(service, None)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn keychain_lookup_macos(service: &str, account: Option<&str>) -> KeychainLookup {
     let security = |args: &[&str]| {
         std::process::Command::new("security")
             .args(args)
@@ -143,10 +148,12 @@ pub fn keychain_lookup(service: &str) -> KeychainLookup {
                 stderr: out.stderr,
             })
     };
-    classify_keychain_lookup(
-        security(&["find-generic-password", "-s", service, "-w"]),
-        || security(&["find-generic-password", "-s", service]),
-    )
+    let mut args = vec!["find-generic-password", "-s", service];
+    if let Some(account) = account {
+        args.extend(["-a", account]);
+    }
+    args.push("-w");
+    classify_keychain_lookup(security(&args), || security(&args[..args.len() - 1]))
 }
 
 /// Reads a credential blob from the Windows Credential Manager.

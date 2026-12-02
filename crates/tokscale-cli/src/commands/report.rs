@@ -1676,9 +1676,7 @@ fn compute_msg_cost(msg: &ParsedMessage, pricing: Option<&PricingService>) -> f6
         tokscale_core::pricing::warn_incomplete_pricing();
         return 0.0;
     };
-    // `parsed_to_unified` keeps client and message_count, so a Grok
-    // multi-call turn aggregate prices at base rates via its pricing
-    // context (#1410).
+    // Preserve Gemini headless and Grok turn aggregate scope when repricing.
     pricing
         .estimate_message(&tokscale_core::parsed_to_unified(msg, msg.cost))
         .cost
@@ -1782,6 +1780,7 @@ mod tests {
             reasoning: 0,
             duration_ms: None,
             message_count: 1,
+            gemini_stats_aggregate: false,
             agent: None,
             cost: 0.0,
             cost_source: CostSource::Unknown,

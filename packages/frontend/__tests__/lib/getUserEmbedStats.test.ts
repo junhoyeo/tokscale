@@ -192,12 +192,9 @@ describe("user embed data", () => {
   // shares one position between tied users. Only the finite windows below rank
   // sequentially.
   it("keeps the lifetime embed rank on shared RANK with no tie-breakers", async () => {
+    mockState.pushAwaitedResult([{ id: "user-alice", username: "alice", displayName: "Alice", avatarUrl: null }]);
     mockState.pushAwaitedResult([
       {
-        id: "user-alice",
-        username: "alice",
-        displayName: "Alice",
-        avatarUrl: null,
         totalTokens: 3000,
         totalCost: 40,
         submissionCount: 1,
@@ -224,12 +221,9 @@ describe("user embed data", () => {
     ).toBe(false);
 
     mockState.reset();
+    mockState.pushAwaitedResult([{ id: "user-alice", username: "alice", displayName: "Alice", avatarUrl: null }]);
     mockState.pushAwaitedResult([
       {
-        id: "user-alice",
-        username: "alice",
-        displayName: "Alice",
-        avatarUrl: null,
         totalTokens: 3000,
         totalCost: 40,
         submissionCount: 1,
@@ -270,12 +264,9 @@ describe("user embed data", () => {
       vi.setSystemTime(new Date("2026-03-12T12:00:00.000Z"));
 
       try {
+        mockState.pushAwaitedResult([{ id: "user-alice", username: "alice", displayName: "Alice", avatarUrl: null }]);
         mockState.pushAwaitedResult([
           {
-            id: "user-alice",
-            username: "alice",
-            displayName: "Alice",
-            avatarUrl: null,
             totalTokens: 3000,
             totalCost: 40,
             submissionCount: 3,
@@ -324,12 +315,9 @@ describe("user embed data", () => {
   );
 
   it("casts total_cost at full column precision for cost-sorted embed stats", async () => {
+    mockState.pushAwaitedResult([{ id: "user-alice", username: "alice", displayName: "Alice", avatarUrl: null }]);
     mockState.pushAwaitedResult([
       {
-        id: "user-alice",
-        username: "alice",
-        displayName: "Alice",
-        avatarUrl: null,
         totalTokens: 3000,
         totalCost: 40,
         submissionCount: 1,
@@ -346,12 +334,9 @@ describe("user embed data", () => {
   });
 
   it("looks up embed stats usernames case-insensitively and returns the canonical username", async () => {
+    mockState.pushAwaitedResult([{ id: "user-imlunahey", username: "ImLunaHey", displayName: "Luna", avatarUrl: null }]);
     mockState.pushAwaitedResult([
       {
-        id: "user-imlunahey",
-        username: "ImLunaHey",
-        displayName: "Luna",
-        avatarUrl: null,
         totalTokens: 1200,
         totalCost: 12,
         submissionCount: 1,
@@ -373,20 +358,19 @@ describe("user embed data", () => {
     ).toBe(true);
   });
 
-  it("looks up embed contributions usernames case-insensitively", async () => {
-    mockState.pushAwaitedResult([{ id: "user-imlunahey" }]);
+  it("loads contributions by the resolved profile UUID", async () => {
     mockState.pushAwaitedResult([]);
 
-    const contributions = await getUserEmbedContributions("IMLUNAHEY");
-    const sqlTexts = serializeSqlCalls();
+    const contributions = await getUserEmbedContributions({
+      id: "user-imlunahey",
+      username: "ImLunaHey",
+    });
 
     expect(contributions).toEqual([]);
-    expect(mockState.limitCalls[0]).toBe(2);
-    expect(
-      sqlTexts.some((text) =>
-        text.toLowerCase().includes("lower(users.username) = imlunahey"),
-      ),
-    ).toBe(true);
+    expect(mockState.eq).toHaveBeenCalledWith(
+      mockState.tables.submissions.userId,
+      "user-imlunahey",
+    );
   });
 
   it("keeps personal totals ahead while ranking the common UTC week", async () => {
@@ -394,12 +378,9 @@ describe("user embed data", () => {
     vi.setSystemTime(new Date("2026-03-12T12:00:00.000Z"));
 
     try {
+      mockState.pushAwaitedResult([{ id: "user-alice", username: "alice", displayName: "Alice", avatarUrl: null }]);
       mockState.pushAwaitedResult([
         {
-          id: "user-alice",
-          username: "alice",
-          displayName: "Alice",
-          avatarUrl: null,
           totalTokens: 3000,
           totalCost: 40,
           submissionCount: 3,
@@ -442,14 +423,13 @@ describe("user embed data", () => {
 
   it("bounds contribution queries to a finite stats window", async () => {
     const dateRange = { start: "2026-03-01", end: "2026-03-07" };
-    mockState.pushAwaitedResult([{ id: "user-alice" }]);
     mockState.pushAwaitedResult([
       { date: "2026-03-01", tokens: 10, cost: 1 },
       { date: "2026-03-07", tokens: 100, cost: 10 },
     ]);
 
     const contributions = await getUserEmbedContributions(
-      "alice",
+      { id: "user-alice", username: "alice" },
       dateRange,
     );
 
@@ -465,7 +445,6 @@ describe("user embed data", () => {
   });
 
   it("derives contribution intensity from max-relative tokens even when cost is zero", async () => {
-    mockState.pushAwaitedResult([{ id: "user-alice" }]);
     const end = new Date();
     end.setUTCHours(0, 0, 0, 0);
     end.setUTCDate(end.getUTCDate() - 1);
@@ -481,7 +460,7 @@ describe("user embed data", () => {
       })),
     );
 
-    const contributions = await getUserEmbedContributions("alice");
+    const contributions = await getUserEmbedContributions({ id: "user-alice", username: "alice" });
 
     expect(contributions?.map(({ intensity }) => intensity)).toEqual([
       1, 2, 2, 3, 3, 4, 4, 4,

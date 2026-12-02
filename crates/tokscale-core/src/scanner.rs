@@ -724,6 +724,8 @@ pub fn scan_directory(root: &str, pattern: &str) -> Vec<PathBuf> {
 
                     true
                 }
+                // Unlike Raven's daily files, Empryo names ledgers by month.
+                "empryo-usage" => file_name.starts_with("usage-") && file_name.ends_with(".jsonl"),
                 "session-*.json" => {
                     file_name.starts_with("session-") && file_name.ends_with(".json")
                 }
@@ -4305,6 +4307,91 @@ mod tests {
             std::slice::from_ref(&expected)
         );
         assert_eq!(result.total_files(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn test_empryo_scan_follows_producer_override_and_keeps_explicit_home_isolated() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("scan-home");
+        let redirect = dir.path().join("producer-env-root");
+        let (var, redirected_root, fallback_root) = if cfg!(windows) {
+            (
+                "LOCALAPPDATA",
+                redirect.join("Empryo/usage"),
+                home.join("AppData/Local/Empryo/usage"),
+            )
+        } else {
+            (
+                "EMPRYO_HOME",
+                redirect.join(".empryo/usage"),
+                home.join(".empryo/usage"),
+            )
+        };
+        fs::create_dir_all(&redirected_root).unwrap();
+        fs::create_dir_all(&fallback_root).unwrap();
+        let redirected = redirected_root.join("usage-2026-11.jsonl");
+        let fallback = fallback_root.join("usage-2026-10.jsonl");
+        File::create(&redirected).unwrap();
+        File::create(&fallback).unwrap();
+
+        let mut env = EnvGuard::capture(&[var]);
+        let scan = |use_env_roots| {
+            scan_all_clients_with_env_strategy(
+                home.to_str().unwrap(),
+                &["empryo".into()],
+                use_env_roots,
+            )
+        };
+        env.set(var, redirect);
+        assert_eq!(scan(true).get(ClientId::Empryo), &[redirected]);
+        assert_eq!(
+            scan(false).get(ClientId::Empryo),
+            std::slice::from_ref(&fallback)
+        );
+
+        env.set(var, "relative/not-a-producer-root");
+        if cfg!(windows) {
+            let os_home = dirs::home_dir().unwrap_or(home.clone());
+            let resolved = ClientId::Empryo.data().resolve_path(home.to_str().unwrap());
+            assert_eq!(
+                PathBuf::from(resolved),
+                join_native_path(&os_home, "AppData/Local/Empryo/usage")
+            );
+        } else {
+            assert_eq!(scan(true).get(ClientId::Empryo), &[fallback]);
+        }
+    }
+
+    #[test]
+    fn test_scan_all_clients_discovers_empryo_usage_ledger() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let usage_root = home.join(if cfg!(windows) {
+            "AppData/Local/Empryo/usage"
+        } else {
+            ".empryo/usage"
+        });
+        fs::create_dir_all(&usage_root).unwrap();
+        let expected = usage_root.join("usage-2026-11.jsonl");
+        File::create(&expected).unwrap();
+        File::create(usage_root.join("usage-2026-10.jsonl")).unwrap();
+        // Empryo keeps non-usage files beside the ledger (`anon-id.json`,
+        // `workspace-usage.json` and so on), which must not be admitted.
+        File::create(usage_root.join("workspace-usage.json")).unwrap();
+        File::create(usage_root.join("usage-2026-11.jsonl.tmp")).unwrap();
+
+        let result = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["empryo".to_string()],
+            false,
+        );
+
+        let mut found = result.get(ClientId::Empryo).as_slice().to_vec();
+        found.sort();
+        assert_eq!(found.len(), 2);
+        assert!(found.contains(&expected));
+        assert!(found.contains(&usage_root.join("usage-2026-10.jsonl")));
     }
 
     #[test]

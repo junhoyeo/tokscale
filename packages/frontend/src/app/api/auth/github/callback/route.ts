@@ -7,8 +7,10 @@ import {
 } from "@/lib/auth/github";
 import { sanitizeAuthReturnTo } from "@/lib/auth/returnTo";
 import { createSession, setSessionCookie } from "@/lib/auth/session";
-import { db, users } from "@/lib/db";
-import { eq } from "drizzle-orm";
+import {
+  rewriteReturnToForRenamedUser,
+  upsertGitHubUserProfile,
+} from "@/lib/auth/syncGitHubUser";
 import { getPublicOrigin } from "@/lib/seo/urls";
 import { trackServerEvent } from "@/lib/analytics/server";
 
@@ -60,47 +62,22 @@ export async function GET(request: Request) {
     const githubUser = await getGitHubUser(accessToken);
     const email = githubUser.email || (await getGitHubUserEmail(accessToken));
 
-    // Upsert user in database
-    const existingUser = await db
-      .select()
-      .from(users)
-      .where(eq(users.githubId, githubUser.id))
-      .limit(1);
+    const { user, isNewUser, previousUsername } = await upsertGitHubUserProfile(
+      {
+        githubId: githubUser.id,
+        login: githubUser.login,
+        displayName: githubUser.name,
+        avatarUrl: githubUser.avatar_url,
+        email,
+      },
+    );
 
-    let userId: string;
-
-    if (existingUser.length > 0) {
-      // Update existing user
-      userId = existingUser[0].id;
-      await db
-        .update(users)
-        .set({
-          username: githubUser.login,
-          displayName: githubUser.name,
-          avatarUrl: githubUser.avatar_url,
-          email: email,
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, userId));
-    } else {
-      // Create new user
-      const [newUser] = await db
-        .insert(users)
-        .values({
-          githubId: githubUser.id,
-          username: githubUser.login,
-          displayName: githubUser.name,
-          avatarUrl: githubUser.avatar_url,
-          email: email,
-        })
-        .returning({ id: users.id });
-
-      userId = newUser.id;
+    if (isNewUser) {
       trackServerEvent("signed_up", request);
     }
 
     // Create session
-    const sessionToken = await createSession(userId, {
+    const sessionToken = await createSession(user.id, {
       source: "web",
       userAgent: request.headers.get("user-agent") || undefined,
     });
@@ -109,7 +86,11 @@ export async function GET(request: Request) {
     await setSessionCookie(sessionToken);
 
     // Redirect to return URL
-    const returnTo = sanitizeAuthReturnTo(storedState.returnTo);
+    const returnTo = rewriteReturnToForRenamedUser(
+      sanitizeAuthReturnTo(storedState.returnTo),
+      previousUsername,
+      user.username,
+    );
     return NextResponse.redirect(new URL(returnTo, baseUrl));
   } catch (err) {
     console.error("GitHub OAuth callback error:", err);
