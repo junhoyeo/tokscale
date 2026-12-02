@@ -2177,6 +2177,7 @@ mod tests {
             estimate_status: tokscale_core::sessions::EstimateStatus::Unpriced,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            gemini_stats_aggregate: false,
             machine_label: None,
         };
 
