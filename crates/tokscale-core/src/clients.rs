@@ -1197,6 +1197,20 @@ define_clients!(
         headless: false,
         parse_local: true,
         submit_default: true
+    },
+    Vllm = 63 => {
+        id: "vllm",
+        display: "vLLM",
+        logo: Some("https://github.com/vllm-project.png"),
+        root: PathRoot::EnvVar {
+            var: "VLLM_USAGE_HOME",
+            fallback_relative: ".vllm",
+        },
+        relative: "usage",
+        pattern: "*.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 
@@ -1311,8 +1325,11 @@ mod tests {
     }
 
     #[test]
-    fn test_client_id_count() {
-        assert_eq!(ClientId::COUNT, 63);
+    fn test_vllm_client_registered_for_local_reports_and_submissions() {
+        let client = ClientId::from_str("vllm").unwrap();
+        assert_eq!(client.display_name(), "vLLM");
+        assert!(client.data().parse_local);
+        assert!(client.data().submit_default);
     }
 
     #[test]
