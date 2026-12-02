@@ -26,44 +26,25 @@ pub fn capitalize(s: &str) -> String {
     }
 }
 
-/// Reads a secret from the platform credential store.
+/// Reads a secret from the macOS Keychain by service name.
 ///
-/// `service` means different things per platform, because the two stores have
-/// different lookup semantics and the same string cannot serve both:
+/// `security find-generic-password -s <service> -w` matches on the *service
+/// attribute alone* and ignores the account, so a bare service name resolves
+/// whatever account the item was stored under.
 ///
-/// * macOS: `security find-generic-password -s <service>` matches on the
-///   *service attribute alone* and ignores the account, so a bare service name
-///   resolves whatever account the item was stored under.
-/// * Windows: the Credential Manager has no service attribute. `CredReadW` is
-///   an exact match on the full `TargetName` and supports no wildcards, so the
-///   caller must pass a complete target name. For anything written by Go's
-///   `go-keyring` (which is what `gh` uses) that is `"<service>:<username>"`,
-///   never the bare `"<service>"` — see `copilot::gh_wincred_targets`.
+/// Compiled only on macOS so Windows callers cannot accidentally pass a bare
+/// macOS service name to `CredReadW`. Windows callers with a verified full
+/// `TargetName` contract must call `read_wincred` directly under
+/// `#[cfg(target_os = "windows")]` — see `copilot::read_gh_wincred`.
+#[cfg(target_os = "macos")]
 pub fn read_keychain(service: &str) -> Result<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("security")
-            .args(["find-generic-password", "-s", service, "-w"])
-            .output()?;
-        if !out.status.success() {
-            anyhow::bail!("Keychain lookup failed for service '{service}'");
-        }
-        Ok(String::from_utf8(out.stdout)?.trim_end().to_string())
+    let out = std::process::Command::new("security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!("Keychain lookup failed for service '{service}'");
     }
-
-    #[cfg(target_os = "windows")]
-    {
-        // The caller supplies a full Windows target name here; this helper
-        // does not compose one, because the composition rule belongs to
-        // whichever library wrote the credential.
-        read_wincred(service)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = service;
-        anyhow::bail!("Keychain lookup is only available on macOS and Windows");
-    }
+    Ok(String::from_utf8(out.stdout)?.trim_end().to_string())
 }
 
 /// Outcome of a credential-store lookup that keeps "absent" apart from
@@ -144,35 +125,35 @@ pub(super) fn classify_keychain_lookup(
     }
 }
 
-/// Looks up `service` and reports whether it is found, missing, or present
-/// but unreadable. Unlike [`read_keychain`], this distinguishes the last two
-/// on macOS. Other platforms keep [`read_keychain`]'s lookup unchanged and
-/// report every failure as `Missing`.
+/// Looks up `service` in the macOS Keychain and reports whether it is found,
+/// missing, or present but unreadable.
+///
+/// Compiled only on macOS so non-macOS callers cannot pass a bare service name
+/// into a Windows Credential Manager lookup; see `read_wincred` for the exact
+/// `TargetName` entry point on Windows.
+#[cfg(target_os = "macos")]
 pub fn keychain_lookup(service: &str) -> KeychainLookup {
-    #[cfg(target_os = "macos")]
-    {
-        let security = |args: &[&str]| {
-            std::process::Command::new("security")
-                .args(args)
-                .output()
-                .map(|out| SecurityRun {
-                    code: out.status.code(),
-                    stdout: out.stdout,
-                    stderr: out.stderr,
-                })
-        };
-        classify_keychain_lookup(
-            security(&["find-generic-password", "-s", service, "-w"]),
-            || security(&["find-generic-password", "-s", service]),
-        )
-    }
+    keychain_lookup_macos(service, None)
+}
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        read_keychain(service)
-            .map(KeychainLookup::Found)
-            .unwrap_or(KeychainLookup::Missing)
+#[cfg(target_os = "macos")]
+pub(super) fn keychain_lookup_macos(service: &str, account: Option<&str>) -> KeychainLookup {
+    let security = |args: &[&str]| {
+        std::process::Command::new("security")
+            .args(args)
+            .output()
+            .map(|out| SecurityRun {
+                code: out.status.code(),
+                stdout: out.stdout,
+                stderr: out.stderr,
+            })
+    };
+    let mut args = vec!["find-generic-password", "-s", service];
+    if let Some(account) = account {
+        args.extend(["-a", account]);
     }
+    args.push("-w");
+    classify_keychain_lookup(security(&args), || security(&args[..args.len() - 1]))
 }
 
 /// Reads a credential blob from the Windows Credential Manager.

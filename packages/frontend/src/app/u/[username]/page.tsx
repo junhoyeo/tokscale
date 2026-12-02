@@ -1,55 +1,16 @@
 import type { Metadata } from 'next';
-import { notFound, permanentRedirect } from 'next/navigation';
-import type { ProfileDevice } from '@/components/profile';
+import { notFound, permanentRedirect, redirect } from 'next/navigation';
 import { loadPublicProfileDevicesForPage } from '@/lib/publicProfileDevices';
 import { loadPublicProfileForPage, parseProfileWindow } from '@/lib/publicProfileData';
 import { profileUrl } from '@/lib/seo/urls';
 import { getSession } from '@/lib/auth/session';
 import { getModerationNotice } from '@/lib/moderation/notice';
 import ProfilePageClient, { type ProfileData } from './ProfilePageClient';
-import { profilePeriodSearch, type ProfilePeriod, type ReportDateRange } from '@/lib/reportingPeriods';
+import { profilePeriodSearch } from '@/lib/reportingPeriods';
 import { TOKSCALE_X_HANDLE } from '@/lib/community';
 
 function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
-}
-
-async function getProfileData(
-  username: string,
-  period: ProfilePeriod,
-  customRange: ReportDateRange | null,
-): Promise<ProfileData | null> {
-  // Calling the shared server handler keeps Vercel Deployment Protection out
-  // of the render path. A server-side HTTP self-fetch is anonymous and is
-  // redirected to Vercel's HTML login page on protected preview deployments.
-  const result = await loadPublicProfileForPage(username, period, customRange);
-
-  if (result.kind === "redirect") {
-    if (result.location) {
-      const canonicalUsername = decodeURIComponent(
-        new URL(result.location).pathname.split("/").at(-1) ?? "",
-      );
-      if (canonicalUsername && canonicalUsername !== username) {
-        return getProfileData(canonicalUsername, period, customRange);
-      }
-    }
-  }
-
-  if (result.kind !== "data") {
-    return null;
-  }
-
-  return result.data as ProfileData;
-}
-
-// Devices are an enrichment on top of the core profile: if this fetch fails
-// we still render the profile, just without the Devices section.
-async function getProfileDevices(username: string) {
-  try {
-    return (await loadPublicProfileDevicesForPage(username)) as ProfileDevice[];
-  } catch {
-    return [];
-  }
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ username: string }> }): Promise<Metadata> {
@@ -97,18 +58,14 @@ export default async function ProfilePage({
     firstParam(resolvedSearchParams.from),
     firstParam(resolvedSearchParams.to),
   );
-  const [data, devices] = await Promise.all([
-    getProfileData(username, period, customRange),
-    getProfileDevices(username),
-  ]);
-
-  if (!data) {
-    notFound();
+  const result = await loadPublicProfileForPage(username, period, customRange);
+  if (result.kind === "redirect") {
+    const target = `/u/${encodeURIComponent(result.username)}${profilePeriodSearch(period, customRange)}`;
+    if (result.status === 308) permanentRedirect(target);
+    redirect(target);
   }
-
-  if (data.user?.username && data.user.username !== username) {
-    permanentRedirect(`/u/${data.user.username}${profilePeriodSearch(period, customRange)}`);
-  }
+  if (result.kind !== "data") notFound();
+  const data = result.data as ProfileData;
 
   // Fetched outside the cached public payload: publicProfileData is
   // unstable_cache'd and also backs /api/users/<username>, so carrying
@@ -124,7 +81,11 @@ export default async function ProfilePage({
   // loses only the banner and still gets a working profile; the owner keeps
   // the error, because someone who cannot see why their account is missing
   // from the leaderboard is the one person the failure actually matters to.
-  const session = await getSession().catch(() => null);
+  const [session, devices] = await Promise.all([
+    getSession().catch(() => null),
+    // Optional enrichment, using the same UUID as the profile payload.
+    loadPublicProfileDevicesForPage(data.user).catch(() => []),
+  ]);
   const isOwner = Boolean(session && data.user?.id && session.id === data.user.id);
   const moderationNotice = data.user?.id
     ? await getModerationNotice(data.user.id, isOwner ? "owner" : "public").catch((error) => {

@@ -429,6 +429,7 @@ pub struct ParsedMessage {
     pub reasoning: i64,
     pub duration_ms: Option<i64>,
     pub message_count: i32,
+    pub gemini_stats_aggregate: bool,
     pub agent: Option<SharedStr>,
     /// Cost in USD as the parser reported it. This lane applies no pricing, so
     /// the figure is only meaningful when `cost_source` is
@@ -4963,6 +4964,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::hindsight::parse_hindsight_file,
     );
 
+    // Each Empryo dedup key includes its per-file occurrence number, so this
+    // pass collapses copied rows across ledgers without dropping parallel calls.
+    parse_cached_lane_deduped(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::Empryo,
+        sessions::empryo::parse_empryo_file,
+    );
+
     // Muse Code `model_completed` records carry usage but never a cost, so
     // every message leaves the parser at 0.0 and pricing is its only cost
     // source. That makes the generic source cache safe here — unlike Junie
@@ -8868,6 +8881,21 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::Hindsight, hindsight_count);
     messages.extend(hindsight_msgs);
 
+    let empryo_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::Empryo)
+        .par_iter()
+        .flat_map(|path| sessions::empryo::parse_empryo_file(path))
+        .collect();
+    let mut empryo_seen: HashSet<String> = HashSet::new();
+    let empryo_msgs: Vec<ParsedMessage> = empryo_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut empryo_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let empryo_count = summed_parsed_message_count(&empryo_msgs);
+    counts.set(ClientId::Empryo, empryo_count);
+    messages.extend(empryo_msgs);
+
     let muse_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Muse)
         .par_iter()
@@ -9568,6 +9596,7 @@ fn unified_to_parsed(msg: &UnifiedMessage) -> ParsedMessage {
         reasoning: msg.tokens.reasoning,
         duration_ms: msg.duration_ms,
         message_count: msg.message_count,
+        gemini_stats_aggregate: msg.gemini_stats_aggregate,
         agent: msg.agent.clone(),
         cost: msg.cost,
         cost_source: msg.cost_source,
@@ -9929,6 +9958,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         service_tier: msg.service_tier.clone(),
         duration_ms: msg.duration_ms,
         message_count: msg.message_count,
+        gemini_stats_aggregate: msg.gemini_stats_aggregate,
         agent: msg.agent.clone(),
         dedup_key: None,
         session_title: None,
@@ -15333,6 +15363,131 @@ mod tests {
         assert_eq!(messages[0].model_id, "Composer 1.5");
         assert!(messages[0].cost > 0.0);
         assert!(!messages[0].has_authoritative_cost());
+    }
+
+    fn empryo_test_usage_dir(home: &Path) -> std::path::PathBuf {
+        let usage = home.join(if cfg!(windows) {
+            "AppData/Local/Empryo/usage"
+        } else {
+            ".empryo/usage"
+        });
+        std::fs::create_dir_all(&usage).unwrap();
+        usage
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn empryo_preserves_zero_for_local_models_on_cold_and_warm_scans() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = tempfile::TempDir::new().unwrap();
+        let path = empryo_test_usage_dir(home.path()).join("usage-2026-11.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"ts":1794963601989,"modelId":"lmstudio/qwen3-8b","provider":"lmstudio","input":1000,"output":20,"cost":0}
+{"ts":1794963601990,"modelId":"ollama/qwen3-8b","provider":"ollama","input":1000,"output":20,"cost":0}
+{"ts":1794963601991,"modelId":"lmstudio/qwen3-8b","provider":"lmstudio","input":1000,"output":20}
+"#,
+        )
+        .unwrap();
+        let pricing = pricing::PricingService::new(
+            HashMap::from([(
+                "llamagate/qwen3-8b".to_string(),
+                pricing::ModelPricing {
+                    input_cost_per_token: Some(4e-8),
+                    output_cost_per_token: Some(1.4e-7),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+        );
+        let scan = || {
+            parse_all_messages_with_pricing(
+                home.path().to_str().unwrap(),
+                &["empryo".into()],
+                Some(&pricing),
+            )
+        };
+        let cold = scan();
+        assert_eq!(cold.len(), 3);
+        for message in &cold[..2] {
+            assert_eq!(
+                message.cost, 0.0,
+                "explicit zero on {}",
+                message.provider_id
+            );
+            assert!(message.has_authoritative_cost());
+        }
+        assert!(cold[2].cost > 0.0, "missing cost must remain priceable");
+        assert!(!cold[2].has_authoritative_cost());
+        let cache = message_cache::SourceMessageCache::load();
+        assert!(cache
+            .get(
+                message_cache::CacheIdentity::for_client(ClientId::Empryo),
+                &path
+            )
+            .is_some());
+        assert_eq!(scan(), cold);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn empryo_keeps_same_millisecond_occurrences_and_deduplicates_copies() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = tempfile::TempDir::new().unwrap();
+        let usage = empryo_test_usage_dir(home.path());
+        let event = |duration| {
+            format!(
+                r#"{{"ts":1794963601989,"modelId":"local-20128/od-go/deepseek-v4.1-flash-eco","provider":"local-20128","source":"other","lane":"namer","input":136,"output":127,"cacheRead":0,"cacheWrite":0,"cost":0.00022748,"durationMs":{duration}}}"#
+            )
+        };
+        let a = event(2966);
+        let b = event(2874);
+        let original = usage.join("usage-2026-11.jsonl");
+        std::fs::write(&original, format!("{a}\n{b}\n{a}\n")).unwrap();
+
+        let scan_direct = || {
+            parse_local_clients(LocalParseOptions {
+                home_dir: Some(home.path().to_str().unwrap().into()),
+                use_env_roots: false,
+                clients: Some(vec!["empryo".into()]),
+                since: None,
+                until: None,
+                year: None,
+                scanner_settings: Default::default(),
+            })
+            .unwrap()
+        };
+        let direct = scan_direct();
+        assert_eq!(
+            direct.counts.get(ClientId::Empryo),
+            3,
+            "one ledger contains three calls"
+        );
+        let mut durations: Vec<_> = direct.messages.iter().map(|msg| msg.duration_ms).collect();
+        durations.sort_unstable();
+        assert_eq!(durations, [Some(2874), Some(2966), Some(2966)]);
+
+        let copy = usage.join("usage-2026-11-copy.jsonl");
+        let reordered_a = serde_json::from_str::<serde_json::Value>(&a)
+            .unwrap()
+            .to_string();
+        let with_effort = format!(r#"{{"effort":"high",{}"#, &a[1..]);
+        std::fs::write(&copy, format!("{b}\n{reordered_a}\n{with_effort}\n")).unwrap();
+        let scan_cached = || {
+            parse_all_messages_with_pricing(home.path().to_str().unwrap(), &["empryo".into()], None)
+        };
+        let direct_with_copy = scan_direct();
+        assert_eq!(direct_with_copy.messages.len(), 4);
+        assert_eq!(direct_with_copy.counts.get(ClientId::Empryo), 4);
+        let cold = scan_cached();
+        assert_eq!(cold.len(), 4);
+        let cache = message_cache::SourceMessageCache::load();
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Empryo);
+        assert_eq!(cache.get(identity, &original).unwrap().messages.len(), 3);
+        assert_eq!(cache.get(identity, &copy).unwrap().messages.len(), 3);
+        assert_eq!(scan_cached(), cold);
     }
 
     #[test]

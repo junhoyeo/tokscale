@@ -1,0 +1,326 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const mockState = vi.hoisted(() => {
+  const revalidateTag = vi.fn();
+  const revalidatePath = vi.fn();
+  const expireExploreCache = vi.fn();
+  const revalidateUserGroupLeaderboards = vi.fn(async () => undefined);
+  const updateWhere = vi.fn(async () => undefined);
+  const updateSet = vi.fn(() => ({ where: updateWhere }));
+  const db = {
+    select: vi.fn(),
+    update: vi.fn(() => ({ set: updateSet })),
+    delete: vi.fn(),
+    insert: vi.fn(),
+    transaction: vi.fn(),
+  };
+
+  return {
+    revalidateTag,
+    revalidatePath,
+    expireExploreCache,
+    revalidateUserGroupLeaderboards,
+    updateWhere,
+    updateSet,
+    db,
+    reset() {
+      revalidateTag.mockClear();
+      revalidatePath.mockClear();
+      expireExploreCache.mockClear();
+      revalidateUserGroupLeaderboards.mockClear();
+      updateWhere.mockClear();
+      updateSet.mockClear();
+      db.select.mockReset();
+      db.update.mockClear();
+      db.delete.mockReset();
+      db.insert.mockReset();
+      db.transaction.mockReset();
+    },
+  };
+});
+
+vi.mock("next/cache", () => ({
+  revalidateTag: mockState.revalidateTag,
+  revalidatePath: mockState.revalidatePath,
+}));
+
+vi.mock("@/lib/explore/cache", () => ({
+  expireExploreCache: mockState.expireExploreCache,
+}));
+
+vi.mock("@/lib/groups/cache", () => ({
+  revalidateUserGroupLeaderboards: mockState.revalidateUserGroupLeaderboards,
+}));
+
+vi.mock("@/lib/db", () => ({
+  db: mockState.db,
+  users: {
+    id: "users.id",
+    githubId: "users.githubId",
+    username: "users.username",
+    displayName: "users.displayName",
+    avatarUrl: "users.avatarUrl",
+    email: "users.email",
+    updatedAt: "users.updatedAt",
+  },
+  userPreviousUsernames: {
+    usernameLower: "userPreviousUsernames.usernameLower",
+    username: "userPreviousUsernames.username",
+    userId: "userPreviousUsernames.userId",
+    changedAt: "userPreviousUsernames.changedAt",
+  },
+}));
+
+import {
+  GITHUB_PROFILE_RETRY_COOLDOWN_MS,
+  GITHUB_PROFILE_SYNC_TTL_MS,
+  fetchGitHubProfileById,
+  invalidateUserIdentityCaches,
+  isSyntheticReleasedUsername,
+  maybeRefreshStaleGitHubUser,
+  parseGitHubAvatarOwnerId,
+  probeGitHubUsernameOwnership,
+  rewriteReturnToForRenamedUser,
+} from "../../src/lib/auth/syncGitHubUser";
+
+beforeEach(() => {
+  mockState.reset();
+  delete process.env.GITHUB_TOKEN;
+});
+
+describe("syncGitHubUser helpers", () => {
+  it("parses numeric GitHub user IDs from avatars.githubusercontent.com redirect headers", () => {
+    expect(
+      parseGitHubAvatarOwnerId(
+        "https://avatars.githubusercontent.com/u/181460144?v=4",
+      ),
+    ).toBe(181460144);
+    expect(
+      parseGitHubAvatarOwnerId("https://identicons.github.com/alice.png"),
+    ).toBeNull();
+    expect(parseGitHubAvatarOwnerId(null)).toBeNull();
+  });
+
+  it("distinguishes parked synthetic handles from real gh-<digits> GitHub logins", async () => {
+    expect(isSyntheticReleasedUsername("gh-123")).toBe(false);
+    expect(isSyntheticReleasedUsername("gh-181460144")).toBe(false);
+    expect(isSyntheticReleasedUsername("__released_181460144")).toBe(true);
+    expect(isSyntheticReleasedUsername("__released_181460144-m1abc")).toBe(
+      true,
+    );
+
+    await invalidateUserIdentityCaches({
+      usernames: ["gh-123", "__released_181460144"],
+      userIds: ["user-1"],
+    });
+
+    expect(mockState.revalidateTag).toHaveBeenCalledWith("user:gh-123", "max");
+    expect(mockState.revalidateTag).not.toHaveBeenCalledWith(
+      "user:__released_181460144",
+      "max",
+    );
+  });
+
+  it("classifies GitHub avatar HEAD probes without spending REST API quota when current", async () => {
+    const currentFetch = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 302,
+          headers: {
+            location: "https://avatars.githubusercontent.com/u/181460144?v=4",
+          },
+        }),
+    );
+    await expect(
+      probeGitHubUsernameOwnership(
+        "Freakyskittle",
+        181460144,
+        currentFetch as unknown as typeof fetch,
+      ),
+    ).resolves.toBe("current");
+
+    const missingFetch = vi.fn(async () => new Response(null, { status: 404 }));
+    await expect(
+      probeGitHubUsernameOwnership(
+        "Jackson57279",
+        181460144,
+        missingFetch as unknown as typeof fetch,
+      ),
+    ).resolves.toBe("stale");
+
+    const reassignedFetch = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 302,
+          headers: {
+            location: "https://avatars.githubusercontent.com/u/999999?v=4",
+          },
+        }),
+    );
+    await expect(
+      probeGitHubUsernameOwnership(
+        "Jackson57279",
+        181460144,
+        reassignedFetch as unknown as typeof fetch,
+      ),
+    ).resolves.toBe("stale");
+  });
+
+  it("fetches and validates GitHub profiles by immutable numeric ID", async () => {
+    const okFetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            id: 181460144,
+            login: "Freakyskittle",
+            name: "Jackson",
+            avatar_url: "https://avatars.githubusercontent.com/u/181460144?v=4",
+          }),
+          { status: 200 },
+        ),
+    );
+
+    await expect(
+      fetchGitHubProfileById(181460144, okFetch as unknown as typeof fetch),
+    ).resolves.toEqual({
+      status: "ok",
+      user: {
+        id: 181460144,
+        login: "Freakyskittle",
+        name: "Jackson",
+        avatar_url: "https://avatars.githubusercontent.com/u/181460144?v=4",
+      },
+    });
+
+    const rateLimitedFetch = vi.fn(
+      async () => new Response("rate limit exceeded", { status: 403 }),
+    );
+    await expect(
+      fetchGitHubProfileById(
+        181460144,
+        rateLimitedFetch as unknown as typeof fetch,
+      ),
+    ).resolves.toEqual({
+      status: "unavailable",
+      statusCode: 403,
+    });
+  });
+
+  it("rewrites /u/<old-username> returnTo paths after a GitHub rename while leaving other routes untouched", () => {
+    expect(
+      rewriteReturnToForRenamedUser(
+        "/u/Jackson57279?period=last-month",
+        "Jackson57279",
+        "Freakyskittle",
+      ),
+    ).toBe("/u/Freakyskittle?period=last-month");
+
+    expect(
+      rewriteReturnToForRenamedUser(
+        "/u/jackson57279",
+        "Jackson57279",
+        "Freakyskittle",
+      ),
+    ).toBe("/u/Freakyskittle");
+
+    expect(
+      rewriteReturnToForRenamedUser(
+        "/settings",
+        "Jackson57279",
+        "Freakyskittle",
+      ),
+    ).toBe("/settings");
+
+    expect(
+      rewriteReturnToForRenamedUser(
+        "/u/freakyskittle",
+        "freakyskittle",
+        "Freakyskittle",
+      ),
+    ).toBe("/u/freakyskittle");
+  });
+
+  it("skips probing fresh users, bumps updatedAt when current, and persists a retry cooldown when indeterminate", async () => {
+    const now = new Date("2026-12-01T12:00:00.000Z");
+    const fetchSpy = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 302,
+          headers: {
+            location: "https://avatars.githubusercontent.com/u/181460144?v=4",
+          },
+        }),
+    );
+
+    // Fresh user within TTL -> zero network calls.
+    await expect(
+      maybeRefreshStaleGitHubUser(
+        {
+          id: "user-1",
+          githubId: 181460144,
+          username: "Freakyskittle",
+          displayName: "Jackson",
+          avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=4",
+          updatedAt: new Date(now.getTime() - GITHUB_PROFILE_SYNC_TTL_MS + 1000),
+        },
+        {
+          allowInTest: true,
+          now,
+          fetchImpl: fetchSpy as unknown as typeof fetch,
+        },
+      ),
+    ).resolves.toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Stale user whose username still belongs to the same githubId -> HEAD probe only + updatedAt bump.
+    await expect(
+      maybeRefreshStaleGitHubUser(
+        {
+          id: "user-1",
+          githubId: 181460144,
+          username: "Freakyskittle",
+          displayName: "Jackson",
+          avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=4",
+          updatedAt: new Date(now.getTime() - GITHUB_PROFILE_SYNC_TTL_MS - 1000),
+        },
+        {
+          allowInTest: true,
+          now,
+          fetchImpl: fetchSpy as unknown as typeof fetch,
+        },
+      ),
+    ).resolves.toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(mockState.db.update).toHaveBeenCalledTimes(1);
+    expect(mockState.updateSet).toHaveBeenCalledWith({ updatedAt: now });
+
+    mockState.reset();
+    const outageFetch = vi.fn(
+      async () => new Response("bad gateway", { status: 502 }),
+    );
+    await expect(
+      maybeRefreshStaleGitHubUser(
+        {
+          id: "user-1",
+          githubId: 181460144,
+          username: "Freakyskittle",
+          displayName: "Jackson",
+          avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=4",
+          updatedAt: new Date(now.getTime() - GITHUB_PROFILE_SYNC_TTL_MS - 1000),
+        },
+        {
+          allowInTest: true,
+          now,
+          fetchImpl: outageFetch as unknown as typeof fetch,
+        },
+      ),
+    ).resolves.toBeNull();
+    expect(mockState.db.update).toHaveBeenCalledTimes(1);
+    expect(mockState.updateSet).toHaveBeenCalledWith({
+      updatedAt: new Date(
+        now.getTime() -
+          (GITHUB_PROFILE_SYNC_TTL_MS - GITHUB_PROFILE_RETRY_COOLDOWN_MS),
+      ),
+    });
+  });
+});
