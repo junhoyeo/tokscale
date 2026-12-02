@@ -1284,6 +1284,7 @@ pub enum ClientFilter {
     Qoder,
     Capy,
     Raven,
+    Vllm,
     Synthetic,
 }
 
@@ -1357,6 +1358,7 @@ impl ClientFilter {
             Self::Qoder => "qoder",
             Self::Capy => "capy",
             Self::Raven => "raven",
+            Self::Vllm => "vllm",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1433,6 +1435,7 @@ impl ClientFilter {
             Self::Qoder => Some(ClientId::Qoder),
             Self::Capy => Some(ClientId::Capy),
             Self::Raven => Some(ClientId::Raven),
+            Self::Vllm => Some(ClientId::Vllm),
             Self::Synthetic => None,
         }
     }
@@ -1505,6 +1508,7 @@ impl ClientFilter {
             ClientId::Qoder => Self::Qoder,
             ClientId::Capy => Self::Capy,
             ClientId::Raven => Self::Raven,
+            ClientId::Vllm => Self::Vllm,
         }
     }
 
