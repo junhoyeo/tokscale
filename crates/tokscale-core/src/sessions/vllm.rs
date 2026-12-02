@@ -26,6 +26,7 @@ struct Usage {
 #[derive(Deserialize)]
 struct PromptDetails {
     cached_tokens: Option<i64>,
+    created_cache_tokens: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -33,10 +34,38 @@ struct CompletionDetails {
     reasoning_tokens: Option<i64>,
 }
 
+// vLLM defaults the public model name to --model, which may be a filesystem
+// path. Keep recognizable Hugging Face IDs, but discard directories otherwise.
+fn public_model_id(raw: &str) -> Option<&str> {
+    let model = raw.trim();
+    let has_drive = matches!(model.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]);
+    let model = if has_drive { &model[2..] } else { model };
+    let repo_part = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !has_drive
+        && model
+            .split_once('/')
+            .is_some_and(|(owner, name)| repo_part(owner) && repo_part(name))
+    {
+        return Some(model);
+    }
+
+    let name = model
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()?
+        .trim();
+    (!matches!(name, "" | "." | "..")).then_some(name)
+}
+
 impl Receipt {
     fn into_message(self) -> Option<UnifiedMessage> {
         let id = self.id.trim();
-        let model = self.model.trim();
+        let model = public_model_id(&self.model)?;
         // Require the original API identity, timestamp, and internally
         // consistent counters. Never infer historical dates from file times.
         let timestamp = chrono::DateTime::from_timestamp(self.created, 0)?.timestamp_millis();
@@ -44,7 +73,6 @@ impl Receipt {
         let prompt = usage.prompt_tokens;
         let completion = usage.completion_tokens;
         if id.is_empty()
-            || model.is_empty()
             || timestamp <= 0
             || prompt < 0
             || completion < 0
@@ -54,15 +82,22 @@ impl Receipt {
             return None;
         }
 
-        let cached = usage
-            .prompt_tokens_details
-            .and_then(|d| d.cached_tokens)
-            .unwrap_or(0);
+        let (cache_read, cache_write) = usage.prompt_tokens_details.map_or((0, 0), |details| {
+            (
+                details.cached_tokens.unwrap_or(0),
+                details.created_cache_tokens.unwrap_or(0),
+            )
+        });
         let reasoning = usage
             .completion_tokens_details
             .and_then(|d| d.reasoning_tokens)
             .unwrap_or(0);
-        if !(0..=prompt).contains(&cached) || !(0..=completion).contains(&reasoning) {
+        let cached = cache_read.checked_add(cache_write)?;
+        if cache_read < 0
+            || cache_write < 0
+            || cached > prompt
+            || !(0..=completion).contains(&reasoning)
+        {
             return None;
         }
 
@@ -75,7 +110,8 @@ impl Receipt {
             TokenBreakdown {
                 input: prompt - cached,
                 output: completion - reasoning,
-                cache_read: cached,
+                cache_read,
+                cache_write,
                 reasoning,
                 ..Default::default()
             },
@@ -101,4 +137,68 @@ pub fn parse_vllm_file(path: &Path) -> Vec<UnifiedMessage> {
         }
     });
     messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(model: &str, reads: i64, writes: i64) -> Option<UnifiedMessage> {
+        let row = serde_json::json!({
+            "id": "chatcmpl-a",
+            "model": model,
+            "created": 1783591200,
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {
+                    "cached_tokens": reads,
+                    "created_cache_tokens": writes,
+                },
+            },
+        });
+        serde_json::from_value::<Receipt>(row)
+            .unwrap()
+            .into_message()
+    }
+
+    #[test]
+    fn vllm_model_identity_does_not_retain_local_paths() {
+        for (raw, expected) in [
+            (" /Users/example/private/ExampleModel/ ", "ExampleModel"),
+            (r"C:\Users\example\private\ExampleModel", "ExampleModel"),
+            ("C:/Users/example/private/ExampleModel", "ExampleModel"),
+            (r"\\example\models\ExampleModel", "ExampleModel"),
+            ("~/private/ExampleModel", "ExampleModel"),
+            ("./private/ExampleModel", "ExampleModel"),
+            ("private/models/ExampleModel", "ExampleModel"),
+            ("Org/ExampleModel", "Org/ExampleModel"),
+        ] {
+            let row = message(raw, 0, 0).unwrap();
+            assert_eq!(row.model_id.as_ref(), expected, "{raw}");
+            assert_eq!(
+                crate::canonical_model_id(&row.model_id),
+                expected.to_lowercase(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn vllm_rejects_paths_without_a_model_name() {
+        for raw in ["/", r"C:\", "/models/..", "/models/ /", " "] {
+            assert!(message(raw, 0, 0).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn vllm_rejects_invalid_cache_splits() {
+        for (reads, writes) in [(30, 71), (0, -1), (1, i64::MAX), (101, 0)] {
+            assert!(
+                message("model", reads, writes).is_none(),
+                "{reads}/{writes}"
+            );
+        }
+    }
 }

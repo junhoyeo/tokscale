@@ -15410,7 +15410,7 @@ mod tests {
         let _cache_env = redirect_cache_home(cache_home.path());
         let logs = source_home.path().join(".vllm/usage");
         std::fs::create_dir_all(&logs).unwrap();
-        let receipt = r#"{"id":"chatcmpl-a","model":"fixture-model","created":1783591200,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":30},"completion_tokens_details":{"reasoning_tokens":5}}}"#;
+        let receipt = r#"{"id":"chatcmpl-a","model":"/srv/private/fixture-model","created":1783591200,"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":30,"created_cache_tokens":45},"completion_tokens_details":{"reasoning_tokens":5}}}"#;
         let distinct = r#"{"id":"chatcmpl-b","model":"fixture-model","created":1783591201,"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#;
         let invalid = r#"{"id":"chatcmpl-c","model":"fixture-model","created":1783591201,"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":2}}"#;
         std::fs::write(
@@ -15441,14 +15441,21 @@ mod tests {
         let cold = scan();
         assert_eq!(cold.len(), 2);
         let row = cold.iter().find(|row| row.tokens.total() == 120).unwrap();
-        assert_eq!(row.tokens.input, 70);
+        assert_eq!(row.tokens.input, 25);
         assert_eq!(row.tokens.output, 15);
         assert_eq!(row.tokens.cache_read, 30);
+        assert_eq!(row.tokens.cache_write, 45);
         assert_eq!(row.tokens.reasoning, 5);
         assert_eq!(row.client, "vllm");
+        assert_eq!(row.model_id, "fixture-model");
         assert!(cold
             .iter()
             .all(|row| row.cost == 0.0 && row.has_authoritative_cost()));
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Vllm);
+        let cached = message_cache::SourceMessageCache::load()
+            .take(identity, &logs.join("a.jsonl"))
+            .expect("the cold scan persisted the receipt file");
+        assert!(cached.messages.contains(row));
         assert_eq!(scan(), cold);
     }
 

@@ -2562,7 +2562,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3: delegated sub-agent rows that repeat another record are
         // skipped, and rows written before `schema_version` are counted.
         ClientId::Raven => 3,
-        ClientId::Vllm => 1,
+        // v2: model path sanitization and distinct prefix-cache write tokens.
+        ClientId::Vllm => 2,
         // Shared-family members are versioned by `SHARED_PARSER_FAMILIES`
         // through the roster lookup at the top of this function. Listing
         // them here keeps the match exhaustive at compile time; reaching

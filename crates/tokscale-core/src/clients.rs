@@ -1210,7 +1210,8 @@ define_clients!(
         pattern: "*.jsonl",
         headless: false,
         parse_local: true,
-        submit_default: true
+        // Endpoint receipts can repeat usage already logged by agent clients.
+        submit_default: false
     }
 );
 
@@ -1325,11 +1326,11 @@ mod tests {
     }
 
     #[test]
-    fn test_vllm_client_registered_for_local_reports_and_submissions() {
+    fn test_vllm_client_registered_for_local_reports_and_opt_in_submission() {
         let client = ClientId::from_str("vllm").unwrap();
         assert_eq!(client.display_name(), "vLLM");
-        assert!(client.data().parse_local);
-        assert!(client.data().submit_default);
+        assert!(client.parse_local());
+        assert!(!client.submit_default());
     }
 
     #[test]

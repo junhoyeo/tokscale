@@ -13,10 +13,42 @@ def counter(value):
     return value
 
 
+def model_id(value):
+    model = value.strip()
+    has_drive = (
+        len(model) >= 2 and model[0].isascii() and model[0].isalpha() and model[1] == ":"
+    )
+    if has_drive:
+        model = model[2:]
+
+    # Retain normal Hugging Face IDs without retaining filesystem prefixes.
+    parts = model.split("/")
+    if not has_drive and len(parts) == 2 and all(
+        part and part[0].isascii() and part[0].isalnum()
+        and all(c.isascii() and (c.isalnum() or c in "._-") for c in part)
+        for part in parts
+    ):
+        return model
+    name = model.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].strip()
+    if name in ("", ".", ".."):
+        raise ValueError("missing model name")
+    return name
+
+
+def usage_details(usage, field, keys, limit):
+    details = usage.get(field)
+    if details is None:
+        return {}
+    counts = {key: counter(details[key]) for key in keys if details.get(key) is not None}
+    if sum(counts.values()) > limit:
+        raise ValueError("invalid usage detail")
+    return counts
+
+
 def receipt(response):
     # Whitelist metadata only. Never emit choices, text, headers, or paths.
     request_id, model, created = (response[k] for k in ("id", "model", "created"))
-    if not all(isinstance(v, str) and v.strip() for v in (request_id, model)):
+    if not isinstance(request_id, str) or not request_id.strip() or not isinstance(model, str):
         raise ValueError("missing response identity")
     if type(created) is not int or not 0 < created <= 253402300799:
         raise ValueError("invalid creation timestamp")
@@ -29,19 +61,14 @@ def receipt(response):
     if total == 0 or prompt + output != total:
         raise ValueError("inconsistent usage")
     clean = {"prompt_tokens": prompt, "completion_tokens": output, "total_tokens": total}
-    for field, key, limit in (
-        ("prompt_tokens_details", "cached_tokens", prompt),
-        ("completion_tokens_details", "reasoning_tokens", output),
+    for field, keys, limit in (
+        ("prompt_tokens_details", ("cached_tokens", "created_cache_tokens"), prompt),
+        ("completion_tokens_details", ("reasoning_tokens",), output),
     ):
-        details = usage.get(field)
-        if details is not None:
-            value = details.get(key)
-            if value is not None:
-                n = counter(value)
-                if n > limit:
-                    raise ValueError("invalid usage detail")
-                clean[field] = {key: n}
-    return {"id": request_id.strip(), "model": model.strip(), "created": created, "usage": clean}
+        details = usage_details(usage, field, keys, limit)
+        if details:
+            clean[field] = details
+    return {"id": request_id.strip(), "model": model_id(model), "created": created, "usage": clean}
 
 
 def main():
@@ -59,11 +86,12 @@ def main():
         if not path.is_file():
             continue
         try:
-            row = receipt(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            response = json.loads(path.read_text(encoding="utf-8"))
+            row = receipt(response)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             skipped += 1
             continue
-        if args.model and row["model"] != args.model:
+        if args.model and response["model"].strip() != args.model:
             continue
         previous = records.setdefault(row["id"], row)
         if previous != row:
@@ -71,7 +99,7 @@ def main():
     if not records:
         parser.error("no valid matching receipts; no JSONL written")
     for row in records.values():
-        print(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+        print(json.dumps(row, separators=(",", ":")))
     print(f"{len(records)} unique receipts; {skipped} unreadable or invalid files", file=sys.stderr)
 
 
