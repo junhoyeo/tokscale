@@ -175,8 +175,9 @@ describe("profile moderation notice delivery", () => {
       throw new Error("NEXT_PERMANENT_REDIRECT");
     });
     loadPublicProfileForPage.mockResolvedValue({
-      kind: "data",
-      data: profileData,
+      kind: "redirect",
+      username: "owner",
+      status: 308,
     });
 
     await expect(
@@ -194,15 +195,11 @@ describe("profile moderation notice delivery", () => {
     redirect.mockImplementationOnce(() => {
       throw new Error("NEXT_TEMP_REDIRECT");
     });
-    loadPublicProfileForPage
-      .mockResolvedValueOnce({
-        kind: "redirect",
-        location: "http://tokscale.internal/api/users/owner?period=month",
-      })
-      .mockResolvedValueOnce({
-        kind: "data",
-        data: profileData,
-      });
+    loadPublicProfileForPage.mockResolvedValue({
+      kind: "redirect",
+      username: "owner",
+      status: 307,
+    });
 
     await expect(
       ProfilePage({
@@ -212,6 +209,8 @@ describe("profile moderation notice delivery", () => {
     ).rejects.toThrow("NEXT_TEMP_REDIRECT");
 
     expect(redirect).toHaveBeenCalledWith("/u/owner?period=month");
+    expect(loadPublicProfileForPage).toHaveBeenCalledTimes(1);
+    expect(loadPublicProfileDevicesForPage).not.toHaveBeenCalled();
     expect(permanentRedirect).not.toHaveBeenCalled();
   });
 });

@@ -4,6 +4,7 @@ import {
   getUserEmbedStats,
   getUserEmbedContributions,
   type EmbedSortBy,
+  type UserEmbedStats,
 } from "@/lib/embed/getUserEmbedStats";
 import {
   renderProfileEmbedErrorSvg,
@@ -84,15 +85,15 @@ interface RouteParams {
 }
 
 async function getContributionsWithEvidence(
-  username: string,
+  owner: UserEmbedStats["user"],
   template: EmbedTemplate | "3d",
   dateRange: EmbedPeriodDateRange | null,
 ) {
   try {
-    return await getUserEmbedContributions(username, dateRange);
+    return await getUserEmbedContributions(owner, dateRange);
   } catch (error) {
     console.warn("[embed-svg] contribution fetch failed", {
-      username,
+      username: owner.username,
       template,
       error: error instanceof Error ? error.message : "unknown_error",
     });
@@ -180,7 +181,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
 
     if (view === "3d") {
       const contributions = await getContributionsWithEvidence(
-        username,
+        data.user,
         "3d",
         data.dateRange,
       );
@@ -225,7 +226,7 @@ export async function GET(request: NextRequest, { params }: RouteParams) {
       template === "receipt";
     const contributions = wantsContributions
       ? await getContributionsWithEvidence(
-          username,
+          data.user,
           template,
           data.dateRange,
         )

@@ -3,10 +3,25 @@ import { NextRequest } from "next/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, inArray } from "drizzle-orm";
 
+const cache = vi.hoisted(
+  () => new Map<string, { tags: string[]; value: unknown }>(),
+);
+
 vi.mock("next/cache", () => ({
-  revalidateTag: vi.fn(),
+  revalidateTag: (tag: string) => {
+    // Model immediate eviction, even though Next's "max" permits stale reads.
+    for (const [key, entry] of cache) {
+      if (entry.tags.includes(tag)) cache.delete(key);
+    }
+  },
   revalidatePath: vi.fn(),
-  unstable_cache: (fn: (...args: unknown[]) => unknown) => fn,
+  unstable_cache:
+    (load: () => Promise<unknown>, keyParts: string[], { tags }: { tags: string[] }) =>
+    async () => {
+      const key = JSON.stringify(keyParts);
+      if (!cache.has(key)) cache.set(key, { tags, value: await load() });
+      return cache.get(key)?.value;
+    },
 }));
 
 import { db, userPreviousUsernames, users } from "@/lib/db";
@@ -14,7 +29,7 @@ import {
   syncGitHubUserById,
   upsertGitHubUserProfile,
 } from "@/lib/auth/syncGitHubUser";
-import { getPublicProfileResponse } from "@/lib/publicProfileData";
+import { getPublicProfileResponse, loadPublicProfileForPage } from "@/lib/publicProfileData";
 import { getPublicProfileDevicesResponse } from "@/lib/publicProfileDevices";
 import { GET as getUserGroups } from "@/app/api/users/[username]/groups/route";
 import { GET as getBadgeSvg } from "@/app/api/badge/[username]/svg/route";
@@ -29,13 +44,20 @@ const runIntegration =
   () => {
     const suffix = randomUUID().replace(/-/g, "").slice(0, 8);
     const githubBase = 1_800_000_000 + Math.floor(Math.random() * 50_000_000);
-    const createdGithubIds = [
-      githubBase + 1,
-      githubBase + 2,
-      githubBase + 3,
-      githubBase + 4,
-      githubBase + 5,
-    ];
+    const createdGithubIds = Array.from({ length: 16 }, (_, i) => githubBase + i + 1);
+    const profile = (githubId: number, login: string) => ({
+      githubId,
+      login,
+      displayName: login,
+      avatarUrl: `https://avatars.githubusercontent.com/u/${githubId}?v=4`,
+    });
+    const providerProfile = (id: number, login: string) =>
+      Response.json({
+        id,
+        login,
+        name: "Refreshed name",
+        avatar_url: `https://avatars.githubusercontent.com/u/${id}?v=4`,
+      });
 
     beforeAll(async () => {
       await db
@@ -178,21 +200,26 @@ const runIntegration =
         avatarUrl: `https://avatars.githubusercontent.com/u/${ghIdB}?v=4`,
       });
 
-      const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const mockFetch: typeof fetch = async (input) => {
         const url = String(input);
-        if (url.endsWith(`/user/${ghIdB}`)) {
-          return new Response(
-            JSON.stringify({
-              id: ghIdB,
-              login: handleA,
-              name: "User B",
-              avatar_url: `https://avatars.githubusercontent.com/u/${ghIdB}?v=4`,
-            }),
-            { status: 200 },
-          );
+        if (url.endsWith(`/user/${ghIdA}`)) {
+          return Response.json({
+            id: ghIdA,
+            login: handleB,
+            name: "User A",
+            avatar_url: `https://avatars.githubusercontent.com/u/${ghIdA}?v=4`,
+          });
         }
-        return new Response("not found", { status: 404 });
-      });
+        if (url.endsWith(`/user/${ghIdB}`)) {
+          return Response.json({
+            id: ghIdB,
+            login: handleA,
+            name: "User B",
+            avatar_url: `https://avatars.githubusercontent.com/u/${ghIdB}?v=4`,
+          });
+        }
+        throw new Error(`Unexpected GitHub request: ${url}`);
+      };
 
       const swapped = await upsertGitHubUserProfile(
         {
@@ -201,7 +228,7 @@ const runIntegration =
           displayName: "User A",
           avatarUrl: `https://avatars.githubusercontent.com/u/${ghIdA}?v=4`,
         },
-        { fetchImpl: mockFetch as unknown as typeof fetch },
+        { fetchImpl: mockFetch },
       );
       expect(swapped.user.username).toBe(handleB);
 
@@ -214,7 +241,116 @@ const runIntegration =
       expect(byGhId.get(ghIdB)).toBe(handleA);
     });
 
-    it("does not recreate an account when syncGitHubUserById races with account deletion", async () => {
+    it("resolves a warm oldest alias directly to its owner after a second rename and reclaim", async () => {
+      const first = `First-${suffix}`;
+      const middle = `Middle-${suffix}`;
+      const latest = `Latest-${suffix}`;
+      const ownerId = createdGithubIds[5];
+      const claimantId = createdGithubIds[6];
+      const sync = (githubId: number, login: string) =>
+        upsertGitHubUserProfile(profile(githubId, login));
+
+      const owner = await sync(ownerId, first);
+      await sync(ownerId, middle);
+      expect(await loadPublicProfileForPage(first, "all")).toEqual({
+        kind: "redirect",
+        username: middle,
+        status: 307,
+      });
+      expect(await getUserEmbedStats(first)).toMatchObject({
+        user: { id: owner.user.id, username: middle },
+      });
+      await sync(ownerId, latest);
+      const claimant = await sync(claimantId, middle);
+
+      expect(await loadPublicProfileForPage(first, "all")).toEqual({
+        kind: "redirect",
+        username: latest,
+        status: 307,
+      });
+      expect(await loadPublicProfileForPage(latest, "all")).toMatchObject({
+        kind: "data",
+        data: { user: { id: owner.user.id, username: latest } },
+      });
+      expect(await loadPublicProfileForPage(middle, "all")).toMatchObject({
+        kind: "data",
+        data: { user: { id: claimant.user.id, username: middle } },
+      });
+      // The same loader serves the per-user OG image and embeds.
+      expect(await getUserEmbedStats(first)).toMatchObject({
+        user: { id: owner.user.id, username: latest },
+      });
+      expect(await getUserEmbedStats(middle)).toMatchObject({
+        user: { id: claimant.user.id, username: middle },
+      });
+    });
+
+    it.each([200, 404, 503])(
+      "does not displace a holder when the by-ID response is %i and does not confirm release",
+      async (holderStatus) => {
+        const previous = `Claimant-${suffix}-${holderStatus}`;
+        const contested = `Contested-${suffix}-${holderStatus}`;
+        const i = [200, 404, 503].indexOf(holderStatus);
+        const [claimantId, holderId] = createdGithubIds.slice(7 + 2 * i);
+        await upsertGitHubUserProfile(profile(claimantId, previous));
+        await upsertGitHubUserProfile(profile(holderId, contested));
+
+        const fetchImpl: typeof fetch = async (input) => {
+          const id = String(input).endsWith(`/user/${holderId}`) ? holderId : claimantId;
+          if (id === holderId && holderStatus !== 200) {
+            return new Response(null, { status: holderStatus });
+          }
+          return providerProfile(id, contested);
+        };
+        await expect(
+          upsertGitHubUserProfile(profile(claimantId, contested), { fetchImpl }),
+        ).rejects.toThrow("Could not verify GitHub username ownership");
+
+        const rows = await db
+          .select({ githubId: users.githubId, username: users.username, displayName: users.displayName })
+          .from(users)
+          .where(inArray(users.githubId, [claimantId, holderId]));
+        expect(rows).toEqual(expect.arrayContaining([
+          { githubId: holderId, username: contested, displayName: contested },
+          { githubId: claimantId, username: previous, displayName: previous },
+        ]));
+      },
+    );
+
+    it("rechecks both GitHub IDs when the locked holder differs from the verified row", async () => {
+      const previous = `RaceClaimant-${suffix}`;
+      const contested = `RaceContested-${suffix}`;
+      const released = `RaceFormer-${suffix}`;
+      const [claimantId, holderId, newHolderId] = createdGithubIds.slice(13);
+      await upsertGitHubUserProfile(profile(claimantId, previous));
+      await upsertGitHubUserProfile(profile(holderId, contested));
+
+      const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+        const id = Number(String(input).split("/").at(-1));
+        if (id === holderId) {
+          // The incumbent moves and a different account takes the name
+          // while the initial by-ID lookup is in flight.
+          await upsertGitHubUserProfile(profile(holderId, released));
+          await upsertGitHubUserProfile(profile(newHolderId, contested));
+          return providerProfile(id, released);
+        }
+        return providerProfile(id, contested);
+      });
+      await expect(
+        upsertGitHubUserProfile(profile(claimantId, contested), { fetchImpl }),
+      ).rejects.toThrow("Could not verify GitHub username ownership");
+
+      const [active] = await db
+        .select({ githubId: users.githubId })
+        .from(users)
+        .where(eq(users.username, contested));
+      expect(active.githubId).toBe(newHolderId);
+      const requests = fetchImpl.mock.calls.map(([input]) => String(input));
+      expect(requests.filter((url) => url.endsWith(`/user/${claimantId}`))).toHaveLength(2);
+      expect(requests).toContain(`https://api.github.com/user/${newHolderId}`);
+    });
+
+    it("does not recreate an already deleted account", async () => {
       const deletedGhId = createdGithubIds[4];
       const deletedUserId = randomUUID();
       const mockFetch = vi.fn(

@@ -1,7 +1,12 @@
 import { eq } from "drizzle-orm";
 import * as dbModule from "@/lib/db";
 import type { db } from "@/lib/db";
-import { normalizeUsernameCacheKey } from "./usernameLookup";
+import {
+  getSingleUsernameMatch,
+  normalizeUsernameCacheKey,
+  usernameEqualsIgnoreCase,
+  USERNAME_LOOKUP_LIMIT,
+} from "./usernameLookup";
 
 type PreviousUsernameLookupDb = Pick<typeof db, "select">;
 
@@ -58,6 +63,40 @@ export async function findPreviousUsernameUserId(
     .limit(1);
 
   return rows[0]?.userId ?? null;
+}
+
+/** Resolve the active owner or follow an alias by UUID, outside data caches. */
+export async function resolvePublicUsernameOwner(
+  dbClient: PreviousUsernameLookupDb,
+  username: string,
+) {
+  const usersTable = dbModule.users;
+  const fields = {
+    id: usersTable.id,
+    githubId: usersTable.githubId,
+    username: usersTable.username,
+    displayName: usersTable.displayName,
+    avatarUrl: usersTable.avatarUrl,
+    createdAt: usersTable.createdAt,
+    updatedAt: usersTable.updatedAt,
+  };
+  const matches = await dbClient
+    .select(fields)
+    .from(usersTable)
+    .where(usernameEqualsIgnoreCase(username))
+    .limit(USERNAME_LOOKUP_LIMIT);
+  const active = getSingleUsernameMatch(matches, username);
+  if (active) return active;
+
+  const previousTable = getPreviousUsernamesTable();
+  if (!previousTable) return null;
+  const [owner] = await dbClient
+    .select(fields)
+    .from(previousTable)
+    .innerJoin(usersTable, eq(previousTable.userId, usersTable.id))
+    .where(eq(previousTable.usernameLower, normalizeUsernameCacheKey(username)))
+    .limit(1);
+  return owner ?? null;
 }
 
 /**

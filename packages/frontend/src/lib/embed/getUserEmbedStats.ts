@@ -1,13 +1,8 @@
 import { getProfileDateRange, type ReportDateRange } from "@/lib/reportingPeriods";
 import { unstable_cache } from "next/cache";
-import { db, users, submissions, dailyBreakdown } from "@/lib/db";
-import {
-  USERNAME_LOOKUP_LIMIT,
-  getSingleUsernameMatch,
-  normalizeUsernameCacheKey,
-  usernameEqualsIgnoreCase,
-} from "@/lib/db/usernameLookup";
-import { findPreviousUsernameUserId } from "@/lib/db/previousUsernames";
+import { db, submissions, dailyBreakdown } from "@/lib/db";
+import { normalizeUsernameCacheKey } from "@/lib/db/usernameLookup";
+import { resolvePublicUsernameOwner } from "@/lib/db/previousUsernames";
 import { eq, sql, and, gte, lte } from "drizzle-orm";
 import {
   getContributionIntensity,
@@ -50,64 +45,35 @@ export interface UserEmbedStats {
 }
 
 async function fetchUserEmbedStats(
-  username: string,
+  userId: string,
   sortBy: EmbedSortBy,
   period: EmbedPeriod,
   now: Date,
-): Promise<UserEmbedStats | null> {
-  const matchingUsers = await db
+): Promise<Omit<UserEmbedStats, "user">> {
+  const [result] = await db
     .select({
-      id: users.id,
-      username: users.username,
-      displayName: users.displayName,
-      avatarUrl: users.avatarUrl,
-      totalTokens: sql<number>`COALESCE(${submissions.totalTokens}, 0)`,
-      totalCost: sql<number>`COALESCE(CAST(${submissions.totalCost} AS DECIMAL(18,4)), 0)`,
-      submissionCount: sql<number>`COALESCE(${submissions.submitCount}, 0)`,
+      totalTokens: submissions.totalTokens,
+      totalCost: submissions.totalCost,
+      submissionCount: submissions.submitCount,
       latestDate: submissions.dateEnd,
       updatedAt: submissions.updatedAt,
-      hasBackfill: sql<boolean>`COALESCE(${submissions.hasBackfill}, false)`,
+      hasBackfill: submissions.hasBackfill,
     })
-    .from(users)
-    .leftJoin(submissions, eq(submissions.userId, users.id))
-    .where(usernameEqualsIgnoreCase(username))
-    .limit(USERNAME_LOOKUP_LIMIT);
-  let result = getSingleUsernameMatch(matchingUsers, username);
-  if (!result) {
-    const previousOwnerId = await findPreviousUsernameUserId(db, username);
-    if (previousOwnerId) {
-      const fallbackUsers = await db
-        .select({
-          id: users.id,
-          username: users.username,
-          displayName: users.displayName,
-          avatarUrl: users.avatarUrl,
-          totalTokens: sql<number>`COALESCE(${submissions.totalTokens}, 0)`,
-          totalCost: sql<number>`COALESCE(CAST(${submissions.totalCost} AS DECIMAL(18,4)), 0)`,
-          submissionCount: sql<number>`COALESCE(${submissions.submitCount}, 0)`,
-          latestDate: submissions.dateEnd,
-          updatedAt: submissions.updatedAt,
-          hasBackfill: sql<boolean>`COALESCE(${submissions.hasBackfill}, false)`,
-        })
-        .from(users)
-        .leftJoin(submissions, eq(submissions.userId, users.id))
-        .where(eq(users.id, previousOwnerId))
-        .limit(1);
-      result = fallbackUsers[0] ?? null;
-    }
-  }
-
-  if (!result) {
-    return null;
-  }
+    .from(submissions)
+    .where(eq(submissions.userId, userId))
+    .limit(1);
 
   let rank: number | null = null;
   let rankTotal: number | null = null;
-  const dateRange = getEmbedPeriodDateRange(period, result.latestDate, now);
+  const dateRange = getEmbedPeriodDateRange(
+    period,
+    result?.latestDate ?? null,
+    now,
+  );
   const rankDateRange = getProfileDateRange(period, now);
 
-  let totalTokens = Number(result.totalTokens) || 0;
-  let totalCost = Number(result.totalCost) || 0;
+  let totalTokens = Number(result?.totalTokens) || 0;
+  let totalCost = Number(result?.totalCost) || 0;
 
   if (dateRange) {
     const periodResult = await db.execute<{
@@ -119,7 +85,7 @@ async function fetchUserEmbedStats(
         COALESCE(SUM(CAST(d.cost AS DECIMAL(18,4))), 0) AS "totalCost"
       FROM daily_breakdown d
       INNER JOIN submissions s ON d.submission_id = s.id
-      WHERE s.user_id = ${result.id}
+      WHERE s.user_id = ${userId}
         AND d.date >= ${dateRange.start}
         AND d.date <= ${dateRange.end}
     `);
@@ -169,7 +135,7 @@ async function fetchUserEmbedStats(
             FROM rankable
           )
           SELECT rank, (SELECT COUNT(*)::int FROM rankable) AS total
-          FROM ranked WHERE user_id = ${result.id}
+          FROM ranked WHERE user_id = ${userId}
         `)
       : await db.execute<{ rank: number; total: number }>(sql`
           WITH rankable AS (
@@ -192,7 +158,7 @@ async function fetchUserEmbedStats(
             FROM rankable
           )
           SELECT rank, (SELECT COUNT(*)::int FROM rankable) AS total
-          FROM ranked WHERE user_id = ${result.id}
+          FROM ranked WHERE user_id = ${userId}
         `);
 
     const rankRow = (
@@ -209,36 +175,34 @@ async function fetchUserEmbedStats(
     period,
     dateRange,
     rankDateRange,
-    user: {
-      id: result.id,
-      username: result.username,
-      displayName: result.displayName,
-      avatarUrl: result.avatarUrl,
-    },
     stats: {
       totalTokens,
       totalCost,
-      submissionCount: Number(result.submissionCount) || 0,
+      submissionCount: Number(result?.submissionCount) || 0,
       rank,
       rankTotal,
-      updatedAt: result.updatedAt?.toISOString() || null,
-      hasBackfill: Boolean(result.hasBackfill),
+      updatedAt: result?.updatedAt?.toISOString() || null,
+      hasBackfill: Boolean(result?.hasBackfill),
     },
   };
 }
 
-export function getUserEmbedStats(
+export async function getUserEmbedStats(
   username: string,
   sortBy: EmbedSortBy = "tokens",
   period: EmbedPeriod = "all",
 ): Promise<UserEmbedStats | null> {
-  const usernameCacheKey = normalizeUsernameCacheKey(username);
+  const owner = await resolvePublicUsernameOwner(db, username);
+  if (!owner) return null;
+
+  const { id, username: canonicalUsername, displayName, avatarUrl } = owner;
+  const usernameCacheKey = normalizeUsernameCacheKey(canonicalUsername);
   const now = new Date();
   const utcDateKey = period === "all" ? "all" : now.toISOString().slice(0, 10);
 
-  return unstable_cache(
-    () => fetchUserEmbedStats(username, sortBy, period, now),
-    [`embed-user:${usernameCacheKey}:${sortBy}:${period}:${utcDateKey}`],
+  const stats = await unstable_cache(
+    () => fetchUserEmbedStats(id, sortBy, period, now),
+    ["embed-user", id, usernameCacheKey, sortBy, period, utcDateKey],
     {
       tags: [
         "leaderboard",
@@ -250,27 +214,16 @@ export function getUserEmbedStats(
       revalidate: 60,
     },
   )();
+  return {
+    ...stats,
+    user: { id, username: canonicalUsername, displayName, avatarUrl },
+  };
 }
 
 async function fetchUserEmbedContributions(
-  username: string,
+  userId: string,
   dateRange: EmbedPeriodDateRange | null,
-): Promise<EmbedContributionDay[] | null> {
-  const matchingUsers = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(usernameEqualsIgnoreCase(username))
-    .limit(USERNAME_LOOKUP_LIMIT);
-  let user = getSingleUsernameMatch(matchingUsers, username);
-  if (!user) {
-    const previousOwnerId = await findPreviousUsernameUserId(db, username);
-    if (previousOwnerId) {
-      user = { id: previousOwnerId };
-    }
-  }
-
-  if (!user) return null;
-
+): Promise<EmbedContributionDay[]> {
   let cutoff: string;
   if (dateRange) {
     cutoff = dateRange.start;
@@ -291,11 +244,11 @@ async function fetchUserEmbedContributions(
 
   const contributionFilter = dateRange
     ? and(
-        eq(submissions.userId, user.id),
+        eq(submissions.userId, userId),
         gte(dailyBreakdown.date, dateRange.start),
         lte(dailyBreakdown.date, dateRange.end),
       )
-    : and(eq(submissions.userId, user.id), gte(dailyBreakdown.date, cutoff));
+    : and(eq(submissions.userId, userId), gte(dailyBreakdown.date, cutoff));
 
   const rows = await db
     .select({
@@ -341,17 +294,17 @@ async function fetchUserEmbedContributions(
 }
 
 export function getUserEmbedContributions(
-  username: string,
+  owner: Pick<UserEmbedStats["user"], "id" | "username">,
   dateRange: EmbedPeriodDateRange | null = null,
-): Promise<EmbedContributionDay[] | null> {
-  const usernameCacheKey = normalizeUsernameCacheKey(username);
+): Promise<EmbedContributionDay[]> {
+  const usernameCacheKey = normalizeUsernameCacheKey(owner.username);
   const rangeKey = dateRange
     ? `${dateRange.start}:${dateRange.end}`
     : "all";
 
   return unstable_cache(
-    () => fetchUserEmbedContributions(username, dateRange),
-    [`embed-contrib:${usernameCacheKey}:${rangeKey}`],
+    () => fetchUserEmbedContributions(owner.id, dateRange),
+    ["embed-contrib", owner.id, usernameCacheKey, rangeKey],
     {
       tags: [
         `user:${usernameCacheKey}`,

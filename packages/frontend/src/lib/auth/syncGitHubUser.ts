@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { eq, or } from "drizzle-orm";
 import { revalidatePath, revalidateTag } from "next/cache";
 import { db, userPreviousUsernames, users } from "@/lib/db";
 import {
@@ -305,171 +305,179 @@ export function rewriteReturnToForRenamedUser(
   return returnTo;
 }
 
+interface GitHubProfileWrite {
+  githubId: number;
+  login: string;
+  displayName: string | null;
+  avatarUrl: string;
+  email?: string | null;
+  expectedUserId?: string;
+  allowCreate: boolean;
+}
+
+type GitHubProfileWriteOptions = { fetchImpl?: FetchLike; now?: Date };
+
+class GitHubUsernameConflictError extends Error {
+  constructor() {
+    super("Could not verify GitHub username ownership");
+    this.name = "GitHubUsernameConflictError";
+  }
+}
+
+const identityRowsChanged = Symbol("GitHub identity rows changed");
+
 async function persistGitHubUserProfile(
-  input: {
-    githubId: number;
-    login: string;
-    displayName: string | null;
-    avatarUrl: string;
-    email?: string | null;
-    expectedUserId?: string;
-    allowCreate: boolean;
-  },
-  options: {
-    fetchImpl?: FetchLike;
-    now?: Date;
-  } = {},
+  input: GitHubProfileWrite,
+  options: GitHubProfileWriteOptions,
 ): Promise<UpsertGitHubUserResult | null> {
+  const result = await persistGitHubUserProfileAttempt(input, options, false);
+  if (result !== identityRowsChanged) return result;
+
+  // The rows changed while checking GitHub. Repeat both checks with fresh data.
+  const retried = await persistGitHubUserProfileAttempt(input, options, true);
+  if (retried === identityRowsChanged) throw new GitHubUsernameConflictError();
+  return retried;
+}
+
+async function persistGitHubUserProfileAttempt(
+  input: GitHubProfileWrite,
+  options: GitHubProfileWriteOptions,
+  retry: boolean,
+): Promise<UpsertGitHubUserResult | null | typeof identityRowsChanged> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? new Date();
   const normalizedLogin = normalizeUsernameCacheKey(input.login);
+  const identityFields = {
+    id: users.id,
+    githubId: users.githubId,
+    username: users.username,
+    displayName: users.displayName,
+    avatarUrl: users.avatarUrl,
+    email: users.email,
+  };
+  // Read both identities in one snapshot. There can be at most one other
+  // holder, enforced by users' case-insensitive unique index.
+  const identityCondition = or(
+    eq(users.githubId, input.githubId),
+    usernameEqualsIgnoreCase(input.login),
+  );
+  const observeIdentities = (client: Pick<typeof db, "select">) =>
+    client.select(identityFields).from(users).where(identityCondition).orderBy(users.id);
+  const observedRows = await observeIdentities(db);
+  const observedClaimant = observedRows.find((row) => row.githubId === input.githubId);
+  if (!input.allowCreate && observedClaimant?.id !== input.expectedUserId) {
+    return null;
+  }
+  const observedHolder = observedRows.find((row) => row.githubId !== input.githubId);
 
-  // Check before opening the write transaction whether another Tokscale account
-  // is still squatting on `input.login` after renaming or deleting on GitHub.
-  const preExistingConflicts = await db
-    .select({
-      id: users.id,
-      githubId: users.githubId,
-      username: users.username,
-    })
-    .from(users)
-    .where(
-      and(
-        usernameEqualsIgnoreCase(input.login),
-        sql`${users.githubId} <> ${input.githubId}`,
-      ),
-    )
-    .limit(2);
-
-  const resolvedConflictProfiles = new Map<number, PublicGitHubProfile>();
-  for (const conflict of preExistingConflicts) {
-    const refreshed = await fetchGitHubProfileById(
-      conflict.githubId,
-      fetchImpl,
-    );
+  let releasedProfile: PublicGitHubProfile | null = null;
+  if (observedHolder || retry) {
+    // A delayed OAuth/refresh result is not evidence of current ownership.
+    const [claimant, holder] = await Promise.all([
+      fetchGitHubProfileById(input.githubId, fetchImpl),
+      observedHolder && fetchGitHubProfileById(observedHolder.githubId, fetchImpl),
+    ]);
     if (
-      refreshed.status === "ok" &&
-      normalizeUsernameCacheKey(refreshed.user.login) !== normalizedLogin
+      claimant.status !== "ok" ||
+      normalizeUsernameCacheKey(claimant.user.login) !== normalizedLogin
     ) {
-      resolvedConflictProfiles.set(conflict.githubId, refreshed.user);
+      throw new GitHubUsernameConflictError();
     }
+    if (observedHolder) {
+      // A 404 may mean the GitHub account is not visible to this caller. Only
+      // a positive by-ID result for a different login establishes release.
+      if (
+        holder?.status !== "ok" ||
+        normalizeUsernameCacheKey(holder.user.login) === normalizedLogin
+      ) {
+        throw new GitHubUsernameConflictError();
+      }
+      releasedProfile = holder.user;
+    }
+    input = {
+      ...input,
+      login: claimant.user.login,
+      displayName: claimant.user.name,
+      avatarUrl: claimant.user.avatar_url,
+    };
   }
 
   const invalidatedUsernames = new Set<string>();
   const invalidatedUserIds = new Set<string>();
   let publicProfileChanged = false;
 
-  const txResult = await db.transaction(async (tx) => {
-    const existingRows = await tx
-      .select({
-        id: users.id,
-        githubId: users.githubId,
-        username: users.username,
-        displayName: users.displayName,
-        avatarUrl: users.avatarUrl,
-        email: users.email,
-      })
-      .from(users)
-      .where(
-        input.expectedUserId
-          ? and(
-              eq(users.id, input.expectedUserId),
-              eq(users.githubId, input.githubId),
-            )
-          : eq(users.githubId, input.githubId),
-      )
-      .limit(1);
-
-    const existingUser = existingRows[0] ?? null;
-
-    // Background/settings refreshes must never recreate an account that was
-    // deleted while the GitHub lookup was in flight.
-    if (!existingUser && !input.allowCreate) {
+  const txResult = await db.transaction<
+    UpsertGitHubUserResult | null | typeof identityRowsChanged
+  >(async (tx) => {
+    // Lock in UUID order so concurrent swaps take the shared locks in the
+    // same order. Do not act on evidence captured for a different row/name.
+    const lockedRows = await observeIdentities(tx).for("update");
+    const existingUser = lockedRows.find((row) => row.githubId === input.githubId);
+    if (!input.allowCreate && existingUser?.id !== input.expectedUserId) {
       return null;
     }
-
-    // Vacate any other row still holding `input.login` case-insensitively.
-    const conflicts = await tx
-      .select({
-        id: users.id,
-        githubId: users.githubId,
-        username: users.username,
+    if (
+      lockedRows.length !== observedRows.length ||
+      lockedRows.some((row, i) => {
+        const observed = observedRows[i];
+        return row.id !== observed.id || row.githubId !== observed.githubId ||
+          row.username !== observed.username;
       })
-      .from(users)
-      .where(
-        and(
-          usernameEqualsIgnoreCase(input.login),
-          sql`${users.githubId} <> ${input.githubId}`,
-        ),
-      );
+    ) {
+      return identityRowsChanged;
+    }
 
-    const pendingSwaps: Array<{
-      userId: string;
-      desiredProfile: PublicGitHubProfile;
-    }> = [];
+    let pendingSwap: { userId: string; profile: PublicGitHubProfile } | null = null;
 
-    for (const conflict of conflicts) {
+    if (observedHolder && releasedProfile) {
+      const conflict = observedHolder;
       invalidatedUsernames.add(conflict.username);
       invalidatedUserIds.add(conflict.id);
       publicProfileChanged = true;
 
-      const conflictGitHub = resolvedConflictProfiles.get(conflict.githubId);
-      if (conflictGitHub) {
-        const desiredTaken = await tx
-          .select({ id: users.id })
-          .from(users)
+      const desiredTaken = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(usernameEqualsIgnoreCase(releasedProfile.login))
+        .limit(1);
+
+      if (desiredTaken.length === 0) {
+        await tx
+          .update(users)
+          .set({
+            username: releasedProfile.login,
+            displayName: releasedProfile.name,
+            avatarUrl: releasedProfile.avatar_url,
+            updatedAt: now,
+          })
+          .where(eq(users.id, conflict.id));
+        await tx
+          .delete(userPreviousUsernames)
           .where(
-            and(
-              usernameEqualsIgnoreCase(conflictGitHub.login),
-              sql`${users.id} <> ${conflict.id}`,
+            eq(
+              userPreviousUsernames.usernameLower,
+              normalizeUsernameCacheKey(releasedProfile.login),
             ),
-          )
-          .limit(1);
-
-        if (desiredTaken.length === 0) {
-          await tx
-            .update(users)
-            .set({
-              username: conflictGitHub.login,
-              displayName: conflictGitHub.name,
-              avatarUrl: conflictGitHub.avatar_url,
-              updatedAt: now,
-            })
-            .where(eq(users.id, conflict.id));
-          await tx
-            .delete(userPreviousUsernames)
-            .where(
-              eq(
-                userPreviousUsernames.usernameLower,
-                normalizeUsernameCacheKey(conflictGitHub.login),
-              ),
-            );
-          invalidatedUsernames.add(conflictGitHub.login);
-          continue;
+          );
+        invalidatedUsernames.add(releasedProfile.login);
+      } else {
+        // For a two-way swap, park this holder until its new handle is free.
+        if (existingUser?.id === desiredTaken[0].id) {
+          pendingSwap = { userId: conflict.id, profile: releasedProfile };
         }
 
-        // Two-way swap: `existingUser` currently holds `conflictGitHub.login`
-        // and is about to move to `input.login`. Park `conflict` on a temporary
-        // handle first, then finalize `conflict` onto `conflictGitHub.login`.
-        if (existingUser && desiredTaken[0]?.id === existingUser.id) {
-          pendingSwaps.push({
-            userId: conflict.id,
-            desiredProfile: conflictGitHub,
-          });
-        }
+        const fallbackUsername = await buildReleasedFallbackUsername(
+          tx,
+          conflict.githubId,
+        );
+        await tx
+          .update(users)
+          .set({
+            username: fallbackUsername,
+            updatedAt: new Date(0),
+          })
+          .where(eq(users.id, conflict.id));
       }
-
-      const fallbackUsername = await buildReleasedFallbackUsername(
-        tx,
-        conflict.githubId,
-      );
-      await tx
-        .update(users)
-        .set({
-          username: fallbackUsername,
-          updatedAt: new Date(0),
-        })
-        .where(eq(users.id, conflict.id));
     }
 
     // `input.login` is now an active username on `users`; clear any prior
@@ -519,11 +527,8 @@ async function persistGitHubUserProfile(
       const previousNormalized = normalizeUsernameCacheKey(
         existingUser.username,
       );
-      const claimedByPendingSwap = pendingSwaps.some(
-        (swap) =>
-          normalizeUsernameCacheKey(swap.desiredProfile.login) ===
-          previousNormalized,
-      );
+      const claimedByPendingSwap = pendingSwap &&
+        normalizeUsernameCacheKey(pendingSwap.profile.login) === previousNormalized;
 
       if (
         previousNormalized !== normalizedLogin &&
@@ -583,25 +588,25 @@ async function persistGitHubUserProfile(
       };
     }
 
-    for (const swap of pendingSwaps) {
+    if (pendingSwap) {
       await tx
         .update(users)
         .set({
-          username: swap.desiredProfile.login,
-          displayName: swap.desiredProfile.name,
-          avatarUrl: swap.desiredProfile.avatar_url,
+          username: pendingSwap.profile.login,
+          displayName: pendingSwap.profile.name,
+          avatarUrl: pendingSwap.profile.avatar_url,
           updatedAt: now,
         })
-        .where(eq(users.id, swap.userId));
+        .where(eq(users.id, pendingSwap.userId));
       await tx
         .delete(userPreviousUsernames)
         .where(
           eq(
             userPreviousUsernames.usernameLower,
-            normalizeUsernameCacheKey(swap.desiredProfile.login),
+            normalizeUsernameCacheKey(pendingSwap.profile.login),
           ),
         );
-      invalidatedUsernames.add(swap.desiredProfile.login);
+      invalidatedUsernames.add(pendingSwap.profile.login);
     }
 
     return {
@@ -612,8 +617,8 @@ async function persistGitHubUserProfile(
     };
   });
 
-  if (!txResult) {
-    return null;
+  if (txResult === identityRowsChanged || !txResult) {
+    return txResult;
   }
 
   if (publicProfileChanged || invalidatedUsernames.size > 0) {
@@ -683,26 +688,33 @@ export async function syncGitHubUserById(
     return { status: "unavailable", statusCode: fetched.statusCode };
   }
 
-  const updated = await persistGitHubUserProfile(
-    {
-      expectedUserId: userId,
-      allowCreate: false,
-      githubId: fetched.user.id,
-      login: fetched.user.login,
-      displayName: fetched.user.name,
-      avatarUrl: fetched.user.avatar_url,
-    },
-    options,
-  );
+  try {
+    const updated = await persistGitHubUserProfile(
+      {
+        expectedUserId: userId,
+        allowCreate: false,
+        githubId: fetched.user.id,
+        login: fetched.user.login,
+        displayName: fetched.user.name,
+        avatarUrl: fetched.user.avatar_url,
+      },
+      options,
+    );
 
-  if (!updated) {
-    return { status: "not_found" };
+    if (!updated) {
+      return { status: "not_found" };
+    }
+
+    return {
+      status: "synced",
+      ...updated,
+    };
+  } catch (error) {
+    if (error instanceof GitHubUsernameConflictError) {
+      return { status: "unavailable" };
+    }
+    throw error;
   }
-
-  return {
-    status: "synced",
-    ...updated,
-  };
 }
 
 /**
