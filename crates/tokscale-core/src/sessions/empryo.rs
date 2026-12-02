@@ -4,10 +4,8 @@
 //! repository, edits code by symbol, and checks its own work. Every model
 //! request it sends — main turns, subagent runs, and its internal lanes such as
 //! the session namer — is metered into a local append-only ledger at
-//! `~/.empryo/usage/usage-<YYYY-MM>.jsonl`, one JSON object per line. That
-//! ledger is the only surface that attributes tokens to a model, so it is what
-//! this parser reads; `~/.empryo/sessions/<id>/session.jsonl` holds the
-//! transcripts but records per-turn usage without a model identity.
+//! `configDir()/usage/usage-<YYYY-MM>.jsonl`, one JSON object per line.
+//! Session transcripts record per-turn usage without a model identity.
 //!
 //! # Token Semantics
 //!
@@ -23,9 +21,10 @@
 //! - **Cost:** the ledger's `cost` is the amount Empryo recorded for that
 //!   request — its own price-table answer, or the provider's `costUSD` when one
 //!   was reported. A positive value is treated like OpenCode's per-message cost:
-//!   authoritative, and immune to Tokscale's repricing pass. A zero value means
-//!   Empryo itself had no price for the model, so it is left `Unknown` for
-//!   Tokscale to estimate.
+//!   authoritative, and immune to Tokscale's repricing pass. An explicit zero
+//!   on a known free route (LM Studio or Ollama) is also authoritative. A missing
+//!   price or a zero on other routes can mean Empryo had no rate, so Tokscale
+//!   estimates those from the token counts.
 //! - **Failed or empty calls:** Empryo's writer never appends a row without
 //!   tokens, but the ledger is a plain file a user can edit, so rows that state
 //!   no usage are skipped here as well.
@@ -34,6 +33,8 @@ use super::utils::lossy_lines;
 use super::{BillingIdentityOrigin, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::Path;
 
@@ -45,8 +46,6 @@ struct EmpryoUsageRecord {
     #[serde(default)]
     provider: String,
     #[serde(default)]
-    source: String,
-    #[serde(default)]
     input: i64,
     #[serde(default)]
     output: i64,
@@ -55,11 +54,9 @@ struct EmpryoUsageRecord {
     #[serde(default, rename = "cacheWrite")]
     cache_write: i64,
     #[serde(default)]
-    cost: f64,
+    cost: Option<f64>,
     #[serde(default, rename = "durationMs")]
     duration_ms: Option<i64>,
-    #[serde(default)]
-    lane: Option<String>,
 }
 
 /// The model reference Empryo actually asked for.
@@ -104,6 +101,7 @@ pub fn parse_empryo_file(path: &Path) -> Vec<UnifiedMessage> {
         .unwrap_or("empryo-usage")
         .to_string();
 
+    let mut occurrences = HashMap::<_, usize>::new();
     lossy_lines(BufReader::new(file))
         .filter_map(|line| {
             let line = line.trim();
@@ -111,7 +109,8 @@ pub fn parse_empryo_file(path: &Path) -> Vec<UnifiedMessage> {
                 return None;
             }
 
-            let record: EmpryoUsageRecord = serde_json::from_str(line).ok()?;
+            let mut row: serde_json::Value = serde_json::from_str(line).ok()?;
+            let record = EmpryoUsageRecord::deserialize(&row).ok()?;
 
             if record.ts <= 0 {
                 return None;
@@ -126,7 +125,7 @@ pub fn parse_empryo_file(path: &Path) -> Vec<UnifiedMessage> {
             let cache_write = record.cache_write.max(0);
             let reported_input = record.input.max(0);
             let cache_total = cache_read.saturating_add(cache_write);
-            // `input` is the cache-inclusive prompt total; sature instead of
+            // `input` is the cache-inclusive prompt total; saturate instead of
             // widening the prompt when a hand-edited row claims more cache than
             // input, since the cache count is then not a valid subset.
             let input = if cache_total > 0 && cache_total <= reported_input {
@@ -149,26 +148,18 @@ pub fn parse_empryo_file(path: &Path) -> Vec<UnifiedMessage> {
 
             let provider = record.provider.trim();
             let model = model_id_without_provider_prefix(model_id, provider);
-            let cost = if record.cost.is_finite() && record.cost > 0.0 {
-                record.cost
-            } else {
-                0.0
-            };
+            let cost = record.cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
+            let free_route = provider.eq_ignore_ascii_case("lmstudio")
+                || provider.eq_ignore_ascii_case("ollama");
 
-            // Every row is one request, keyed by the fields that identify it so
-            // a row repeated in a later file (a replayed or hand-copied ledger)
-            // cannot be counted twice.
-            let dedup_key = format!(
-                "empryo:{}:{}:{}:{}:{}:{}:{}:{}",
-                record.ts,
-                model_id,
-                provider,
-                record.source.trim(),
-                record.lane.as_deref().unwrap_or("").trim(),
-                input,
-                output,
-                cache_read,
-            );
+            // Hash the whole record, including fields not exposed by Tokscale.
+            // The ordinal restarts per file so repeated requests in one ledger
+            // survive, while copies of the same occurrences in other files do not.
+            row.sort_all_objects();
+            let fingerprint = Sha256::digest(row.to_string());
+            let occurrence = occurrences.entry(fingerprint).or_default();
+            *occurrence += 1;
+            let dedup_key = format!("empryo:{fingerprint:x}:{occurrence}");
 
             let mut message = UnifiedMessage::new_with_dedup(
                 "empryo",
@@ -177,7 +168,7 @@ pub fn parse_empryo_file(path: &Path) -> Vec<UnifiedMessage> {
                 &session_id,
                 record.ts,
                 tokens,
-                cost,
+                cost.unwrap_or_default(),
                 Some(dedup_key),
             )
             .with_billing(
@@ -186,7 +177,7 @@ pub fn parse_empryo_file(path: &Path) -> Vec<UnifiedMessage> {
             );
 
             message.duration_ms = record.duration_ms.filter(|duration| *duration > 0);
-            if cost > 0.0 {
+            if cost.is_some_and(|cost| cost > 0.0 || free_route) {
                 message.mark_provider_reported_cost();
             }
 

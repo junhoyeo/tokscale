@@ -2,6 +2,7 @@
 pub enum PathRoot {
     Home,
     ReasonixHome,
+    EmpryoConfig,
     XdgData,
     Config,
     /// The per-user application data directory, resolved via the `dirs` crate:
@@ -128,6 +129,7 @@ impl PathRoot {
                     join_home(home_dir, ".reasonix")
                 }
             }
+            PathRoot::EmpryoConfig => empryo_config_dir(home_dir, use_env_roots),
             PathRoot::XdgData => {
                 if use_env_roots {
                     std::env::var("XDG_DATA_HOME")
@@ -201,6 +203,37 @@ impl PathRoot {
     pub fn resolve(&self, home_dir: &str) -> String {
         self.resolve_with_env_strategy(home_dir, true)
     }
+}
+
+fn empryo_config_dir(home_dir: &str, use_env_roots: bool) -> String {
+    use std::path::PathBuf;
+
+    let var = if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "EMPRYO_HOME"
+    };
+    let env_root = use_env_roots
+        .then(|| std::env::var_os(var))
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let scan_home = || PathBuf::from(home_dir);
+    let config = if cfg!(windows) {
+        let local_app_data = env_root.unwrap_or_else(|| {
+            // Empryo's Windows fallback is the OS profile, not a HOME redirect.
+            let home = if use_env_roots {
+                dirs::home_dir().unwrap_or_else(scan_home)
+            } else {
+                scan_home()
+            };
+            home.join("AppData").join("Local")
+        });
+        local_app_data.join("Empryo")
+    } else {
+        env_root.unwrap_or_else(scan_home).join(".empryo")
+    };
+    config.to_string_lossy().into_owned()
 }
 
 fn clean_reasonix_env_dir(name: &str, home_dir: &str) -> Option<String> {
@@ -1198,18 +1231,15 @@ define_clients!(
         parse_local: true,
         submit_default: true
     },
-    // Empryo meters every model request it sends — main turns, subagent runs
-    // and its internal lanes such as the session namer — into a per-month
-    // append-only ledger at `~/.empryo/usage/usage-<YYYY-MM>.jsonl`. That
-    // ledger is the only local record that attributes tokens to a model, so it
-    // is the parsed source; the session transcripts beside it are not.
+    // The monthly ledger under configDir()/usage attributes requests to models;
+    // Empryo's session transcripts do not.
     Empryo = 63 => {
         id: "empryo",
         display: "Empryo",
         logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-empryo.png"),
-        root: PathRoot::Home,
-        relative: ".empryo/usage",
-        pattern: "usage-*.jsonl",
+        root: PathRoot::EmpryoConfig,
+        relative: "usage",
+        pattern: "empryo-usage",
         headless: false,
         parse_local: true,
         submit_default: true
@@ -2537,14 +2567,20 @@ mod tests {
     #[test]
     fn test_empryo_client_registered_as_local_session_source() {
         let client = ClientId::from_str("empryo").expect("empryo client should be registered");
+        let home = tempfile::TempDir::new().unwrap();
+        let relative = if cfg!(windows) {
+            "AppData/Local/Empryo/usage"
+        } else {
+            ".empryo/usage"
+        };
         assert_eq!(
-            client.data().resolve_path("/tmp/home"),
-            native_join(std::path::Path::new("/tmp/home"), ".empryo/usage")
+            client
+                .data()
+                .resolve_path_with_env_strategy(home.path().to_str().unwrap(), false),
+            native_join(home.path(), relative)
         );
-        assert_eq!(client.data().relative_path, ".empryo/usage");
-        // The ledger is append-only per month, so the glob has to admit a
-        // `usage-<YYYY-MM>.jsonl` name rather than a bare `*.jsonl` set.
-        assert_eq!(client.data().pattern, "usage-*.jsonl");
+        assert_eq!(client.data().relative_path, "usage");
+        assert_eq!(client.data().pattern, "empryo-usage");
         assert!(client.data().parse_local);
         assert!(client.data().submit_default);
         assert!(!client.data().headless);
