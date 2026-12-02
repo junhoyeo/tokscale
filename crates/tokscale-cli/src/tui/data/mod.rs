@@ -2469,6 +2469,7 @@ mod tests {
         assert_eq!(clients[60], ClientId::Qoder);
         assert_eq!(clients[61], ClientId::Capy);
         assert_eq!(clients[62], ClientId::Raven);
+        assert_eq!(clients[63], ClientId::Empryo);
     }
 
     #[test]
@@ -2537,6 +2538,7 @@ mod tests {
             "Qoder",
             "Capy",
             "Raven",
+            "Empryo",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);
@@ -2738,6 +2740,10 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('!'),
             Some(ClientId::Capy)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('"'),
+            Some(ClientId::Empryo)
         );
     }
 
