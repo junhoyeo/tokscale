@@ -192,7 +192,10 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
                     anyhow::bail!("Antigravity is running but not signed in")
                 }
                 Some(summary) => summary,
-                None => direct_quota().await?,
+                None => match cli_usage_quota() {
+                    Some(summary) if !summary.groups.is_empty() => summary,
+                    _ => direct_quota().await?,
+                },
             };
 
             Ok(summary.groups.into_iter().map(output_for_group).collect())
@@ -1394,6 +1397,126 @@ fn has_saved_sign_in() -> bool {
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .chain(std::iter::once_with(keychain_sign_in).flatten())
         .any(|saved| saved.contains("refresh_token"))
+}
+
+/// `agy usage --json` response envelope.
+#[derive(Debug, Deserialize)]
+struct AgyUsageEnvelope {
+    #[serde(default)]
+    command: Option<AgyUsageCommand>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageCommand {
+    #[serde(default)]
+    data: Option<AgyUsageData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageData {
+    #[serde(default)]
+    groups: Vec<AgyUsageGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageGroup {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    buckets: Vec<AgyUsageBucket>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgyUsageBucket {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    window: Option<String>,
+    #[serde(default)]
+    remaining_fraction: Option<f64>,
+    #[serde(default)]
+    reset_time: Option<String>,
+}
+
+/// Parses `agy usage --json` stdout into a [`QuotaSummary`].
+///
+/// `agy` emits the Unix epoch (`1970-01-01T00:00:00Z`) when a bucket has no
+/// active reset window (for example 0% used), which we drop to `None` so
+/// downstream renderers do not display a 1970 reset timestamp.
+fn parse_agy_usage_json(raw: &str) -> Option<QuotaSummary> {
+    let envelope: AgyUsageEnvelope = serde_json::from_str(raw).ok()?;
+    let data = envelope.command?.data?;
+    let groups = data
+        .groups
+        .into_iter()
+        .map(|g| QuotaGroup {
+            display_name: g.name,
+            buckets: g
+                .buckets
+                .into_iter()
+                .map(|b| QuotaBucket {
+                    display_name: b.name,
+                    window: b.window,
+                    remaining_fraction: b.remaining_fraction,
+                    reset_time: b.reset_time.filter(|ts| {
+                        chrono::DateTime::parse_from_rfc3339(ts)
+                            .map(|dt| dt.timestamp() > 0)
+                            .unwrap_or(false)
+                    }),
+                })
+                .collect(),
+        })
+        .collect();
+    Some(QuotaSummary { groups })
+}
+
+#[cfg(test)]
+fn cli_usage_quota() -> Option<QuotaSummary> {
+    None
+}
+
+/// Runs `agy usage --json` with a 30 second limit to read every model group
+/// (both Gemini Models and Claude and GPT models) when no local language
+/// server answered.
+#[cfg(not(test))]
+fn cli_usage_quota() -> Option<QuotaSummary> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    if std::env::var_os("TOKSCALE_NO_AGY_REFRESH").is_some() {
+        return None;
+    }
+    let agy = agy_binary()?;
+    let mut child = Command::new(agy)
+        .args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    if !exited_ok {
+        return None;
+    }
+    let raw = std::str::from_utf8(&bytes).ok()?;
+    parse_agy_usage_json(raw)
 }
 
 #[cfg(test)]
@@ -3254,5 +3377,64 @@ mod tests {
 
         assert!(error.to_string().contains("403"), "{error}");
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn parses_agy_usage_json_with_both_groups_and_drops_epoch_reset() {
+        let raw = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.75,
+                                    "reset_time": "2026-12-08T12:00:20Z"
+                                },
+                                {
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.84,
+                                    "reset_time": "2026-12-02T17:00:19Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        let summary = parse_agy_usage_json(raw).expect("valid agy usage JSON");
+        let outputs: Vec<UsageOutput> = summary.groups.into_iter().map(output_for_group).collect();
+        let labels: Vec<_> = outputs
+            .iter()
+            .map(|o| o.account.as_ref().unwrap().label.as_deref().unwrap())
+            .collect();
+        assert_eq!(labels, ["Gemini Models", "Claude and GPT models"]);
+        assert_eq!(outputs[0].metrics.len(), 2);
+        assert_eq!(outputs[0].metrics[0].label, "weekly");
+        assert!((outputs[0].metrics[0].remaining_percent - 75.0).abs() < 1e-6);
+        assert_eq!(
+            outputs[0].metrics[0].resets_at.as_deref(),
+            Some("2026-12-08T12:00:20Z")
+        );
+        assert_eq!(outputs[1].metrics.len(), 1);
+        assert_eq!(outputs[1].metrics[0].resets_at, None);
     }
 }
