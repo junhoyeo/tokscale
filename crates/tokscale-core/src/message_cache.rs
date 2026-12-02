@@ -2275,7 +2275,9 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3 rejects Fusion routing profiles as models, indexes CLI
         // `sessions/*/meta.json` lookups, and parses SQLite `acp-messages/*.db`
         // stores alongside legacy NDJSON streams.
-        ClientId::DevinDesktop => 3,
+        // v3->v4 bounds cachedReadTokens to inputTokens in ACP usage_update
+        // subtraction so negative input counts cannot persist across rescans.
+        ClientId::DevinDesktop => 4,
         // WARNING — bumping this discards data that is not recoverable by
         // re-parsing. Claude Code rewrites a transcript in place on
         // resume/compact, and since #994 a Claude entry deliberately carries
@@ -6699,7 +6701,7 @@ mod tests {
     #[test]
     fn test_devin_parser_versions_invalidate_v5_row_stats_entries() {
         assert_eq!(parser_version(ClientId::DevinCli), 8);
-        assert_eq!(parser_version(ClientId::DevinDesktop), 3);
+        assert_eq!(parser_version(ClientId::DevinDesktop), 4);
     }
 
     #[test]
@@ -6847,7 +6849,7 @@ mod tests {
         .unwrap();
 
         let identity = CacheIdentity::for_client(ClientId::DevinDesktop);
-        assert_eq!(identity.parser_version, 3);
+        assert_eq!(identity.parser_version, 4);
         let predecessor = CacheIdentity {
             namespace: identity.namespace,
             parser_version: 2,
@@ -6916,7 +6918,110 @@ mod tests {
 
         let cache = SourceMessageCache::load();
         let persisted = cache.get(identity, &ndjson_path).unwrap();
-        assert_eq!(persisted.parser_version, 3);
+        assert_eq!(persisted.parser_version, 4);
+        assert_eq!(persisted.messages, rebuilt);
+        assert_eq!(scan(), rebuilt);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn devin_desktop_rebuilds_predecessor_v3_cache_for_negative_input() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+
+        let meta_path = home
+            .path()
+            .join(".local/share/devin/cli/sessions/cli-meta-bounded/meta.json");
+        fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        fs::write(
+            &meta_path,
+            r#"{"id":"cli-meta-bounded","title":"Bounded cache read","model":"claude-opus-4-6","working_directory":"/tmp/devin-ws"}"#,
+        )
+        .unwrap();
+
+        let ndjson_path = home
+            .path()
+            .join("Library/Application Support/Devin/User/acp-events/desktop-bounded.ndjson");
+        fs::create_dir_all(ndjson_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ndjson_path,
+            concat!(
+                r#"{"notification":{"sessionUpdate":"session_info_update","title":"Bounded cache read"}}"#,
+                "\n",
+                r#"{"notification":{"sessionUpdate":"usage_update","_meta":{"cognition.ai/inputTokens":100,"cognition.ai/outputTokens":25,"cognition.ai/cachedReadTokens":120}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let identity = CacheIdentity::for_client(ClientId::DevinDesktop);
+        assert_eq!(identity.parser_version, 4);
+        let predecessor = CacheIdentity {
+            namespace: identity.namespace,
+            parser_version: 3,
+        };
+        let lookup_paths = vec![meta_path.clone()];
+        let fingerprint = match SourceFingerprint::check_devin_desktop_path_samples_only(
+            &ndjson_path,
+            &lookup_paths,
+            None,
+        ) {
+            Some(FingerprintStatus::Changed(fp)) => fp,
+            other => panic!("expected initial desktop fingerprint, got {other:?}"),
+        };
+
+        let lookup = crate::sessions::devin::load_devin_desktop_session_lookup(&lookup_paths);
+        let mut legacy =
+            crate::sessions::devin::parse_devin_desktop_ndjson_with_lookup(&ndjson_path, &lookup);
+        assert_eq!(legacy.len(), 1);
+        // Simulate predecessor v3 output where input.saturating_sub(cache_read)
+        // produced a negative input count and uncapped cache_read.
+        legacy[0].tokens.input = -20;
+        legacy[0].tokens.cache_read = 120;
+
+        let entry = CachedSourceEntry::new(
+            predecessor,
+            &ndjson_path,
+            fingerprint.clone(),
+            legacy,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(identity, &ndjson_path);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, predecessor, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+        assert!(matches!(
+            read_shard(&shard, identity),
+            ShardReadStatus::Stale
+        ));
+
+        let scan = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["devin-desktop".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+        let rebuilt = scan();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].tokens.input, 0);
+        assert_eq!(rebuilt[0].tokens.cache_read, 100);
+        assert_eq!(rebuilt[0].tokens.output, 25);
+        assert_eq!(rebuilt[0].tokens.total(), 125);
+        assert!(matches!(
+            SourceFingerprint::check_devin_desktop_path_samples_only(
+                &ndjson_path,
+                &lookup_paths,
+                Some(&fingerprint),
+            ),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        let cache = SourceMessageCache::load();
+        let persisted = cache.get(identity, &ndjson_path).unwrap();
+        assert_eq!(persisted.parser_version, 4);
         assert_eq!(persisted.messages, rebuilt);
         assert_eq!(scan(), rebuilt);
     }
