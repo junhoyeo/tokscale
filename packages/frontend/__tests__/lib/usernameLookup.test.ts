@@ -6,11 +6,14 @@ const mockState = vi.hoisted(() => {
     strings: Array.from(strings),
     values,
   }));
+  const eq = vi.fn((left: unknown, right: unknown) => ({ left, right }));
 
   return {
     sql,
+    eq,
     reset() {
       sql.mockClear();
+      eq.mockClear();
     },
   };
 });
@@ -18,6 +21,7 @@ const mockState = vi.hoisted(() => {
 vi.mock("drizzle-orm", async (importOriginal) => ({
   ...(await importOriginal<typeof import("drizzle-orm")>()),
   sql: mockState.sql,
+  eq: mockState.eq,
 }));
 
 import {
@@ -26,6 +30,11 @@ import {
   getSingleUsernameMatch,
   usernameEqualsIgnoreCase,
 } from "../../src/lib/db/usernameLookup";
+import {
+  findCanonicalUsernameByPreviousUsername,
+  findPreviousUsernameUserId,
+  usernameRedirectStatus,
+} from "../../src/lib/db/previousUsernames";
 import {
   USERS_USERNAME_LOWER_UNIQUE_INDEX,
   usernameLowerExpression,
@@ -97,5 +106,60 @@ describe("username lookup helpers", () => {
     expect(migration).toContain("CREATE UNIQUE INDEX IF NOT EXISTS");
     expect(migration).toContain('"users_username_lower_unique"');
     expect(migration).toContain('ON "users" (lower("username"))');
+  });
+
+  it("distinguishes permanent case redirects from temporary previous-username redirects", () => {
+    expect(usernameRedirectStatus("freakyskittle", "Freakyskittle")).toBe(308);
+    expect(usernameRedirectStatus("Jackson57279", "Freakyskittle")).toBe(307);
+  });
+
+  it("resolves a previous username to the owning user's current canonical username", async () => {
+    const results: Array<Array<Record<string, string>>> = [
+      [{ userId: "user-42" }],
+      [{ username: "Freakyskittle" }],
+    ];
+    const whereCalls: unknown[] = [];
+    const mockDb = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: (predicate: unknown) => {
+            whereCalls.push(predicate);
+            return {
+              limit: async () => results.shift() ?? [],
+            };
+          },
+        }),
+      })),
+    };
+
+    await expect(
+      findCanonicalUsernameByPreviousUsername(
+        mockDb as unknown as Parameters<typeof findCanonicalUsernameByPreviousUsername>[0],
+        "Jackson57279",
+      ),
+    ).resolves.toBe("Freakyskittle");
+    expect(mockState.eq).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      "jackson57279",
+    );
+    expect(mockState.eq).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      "user-42",
+    );
+    expect(whereCalls).toHaveLength(2);
+
+    await expect(
+      findPreviousUsernameUserId(
+        mockDb as unknown as Parameters<typeof findPreviousUsernameUserId>[0],
+        "Unknown-Handle",
+      ),
+    ).resolves.toBeNull();
+    expect(mockState.eq).toHaveBeenNthCalledWith(
+      3,
+      expect.anything(),
+      "unknown-handle",
+    );
   });
 });

@@ -21,8 +21,8 @@ const mockState = vi.hoisted(() => {
   const setSessionCookie = vi.fn(async () => undefined);
   const generateRandomString = vi.fn(() => "state-token");
 
-  const selectLimit = vi.fn(async () => [
-    {
+  const upsertGitHubUserProfile = vi.fn(async () => ({
+    user: {
       id: "user-1",
       githubId: 123,
       username: "alice",
@@ -30,18 +30,10 @@ const mockState = vi.hoisted(() => {
       avatarUrl: "https://avatars.example/alice.png",
       email: "alice@example.com",
     },
-  ]);
-  const selectWhere = vi.fn(() => ({ limit: selectLimit }));
-  const selectFrom = vi.fn(() => ({ where: selectWhere }));
-  const updateWhere = vi.fn(async () => undefined);
-  const updateSet = vi.fn(() => ({ where: updateWhere }));
-  const insertReturning = vi.fn(async () => [{ id: "user-1" }]);
-  const insertValues = vi.fn(() => ({ returning: insertReturning }));
-  const db = {
-    select: vi.fn(() => ({ from: selectFrom })),
-    update: vi.fn(() => ({ set: updateSet })),
-    insert: vi.fn(() => ({ values: insertValues })),
-  };
+    isNewUser: false,
+    previousUsername: "alice",
+    usernameChanged: false,
+  }));
 
   return {
     cookieStore,
@@ -53,8 +45,7 @@ const mockState = vi.hoisted(() => {
     createSession,
     setSessionCookie,
     generateRandomString,
-    db,
-    selectLimit,
+    upsertGitHubUserProfile,
     reset() {
       cookieStore.get.mockReset();
       cookieStore.set.mockReset();
@@ -67,10 +58,20 @@ const mockState = vi.hoisted(() => {
       createSession.mockClear();
       setSessionCookie.mockClear();
       generateRandomString.mockClear();
-      db.select.mockClear();
-      db.update.mockClear();
-      db.insert.mockClear();
-      selectLimit.mockClear();
+      upsertGitHubUserProfile.mockClear();
+      upsertGitHubUserProfile.mockResolvedValue({
+        user: {
+          id: "user-1",
+          githubId: 123,
+          username: "alice",
+          displayName: "Alice",
+          avatarUrl: "https://avatars.example/alice.png",
+          email: "alice@example.com",
+        },
+        isNewUser: false,
+        previousUsername: "alice",
+        usernameChanged: false,
+      });
     },
   };
 });
@@ -95,16 +96,9 @@ vi.mock("@/lib/auth/utils", () => ({
   generateRandomString: mockState.generateRandomString,
 }));
 
-vi.mock("@/lib/db", () => ({
-  db: mockState.db,
-  users: {
-    id: "users.id",
-    githubId: "users.githubId",
-  },
-}));
-
-vi.mock("drizzle-orm", () => ({
-  eq: vi.fn(() => "eq"),
+vi.mock("@/lib/auth/syncGitHubUser", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/lib/auth/syncGitHubUser")>()),
+  upsertGitHubUserProfile: mockState.upsertGitHubUserProfile,
 }));
 
 type StartRouteExports = typeof import("../../src/app/api/auth/github/route");
@@ -186,6 +180,38 @@ describe("GitHub OAuth returnTo safety", () => {
 
     expect(response.headers.get("location")).toBe(
       "https://tokscale.ai/device?code=abc"
+    );
+  });
+
+  it("rewrites a profile returnTo path when OAuth sync detects a GitHub username rename", async () => {
+    mockState.upsertGitHubUserProfile.mockResolvedValueOnce({
+      user: {
+        id: "user-1",
+        githubId: 123,
+        username: "Freakyskittle",
+        displayName: "Jackson",
+        avatarUrl: "https://avatars.example/123.png",
+        email: "jackson@example.com",
+      },
+      isNewUser: false,
+      previousUsername: "Jackson57279",
+      usernameChanged: true,
+    });
+    mockState.cookieStore.get.mockReturnValue({
+      value: JSON.stringify({
+        state: "state-token",
+        returnTo: "/u/Jackson57279?period=month",
+      }),
+    });
+
+    const response = await callbackGET(
+      new Request(
+        "https://tokscale.ai/api/auth/github/callback?code=ok&state=state-token"
+      )
+    );
+
+    expect(response.headers.get("location")).toBe(
+      "https://tokscale.ai/u/Freakyskittle?period=month"
     );
   });
 });

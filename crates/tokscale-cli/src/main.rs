@@ -7967,6 +7967,15 @@ fn post_submission(
                     println!("{}", format!("    Active days: {}", days).bright_black());
                 }
             }
+            if auth_token.source == auth::ApiTokenSource::StoredCredentials {
+                if let Some(server_username) = body.username.as_deref() {
+                    let _ = auth::sync_stored_credentials_profile(
+                        &auth_token.token,
+                        server_username,
+                        None,
+                    );
+                }
+            }
             if let Some(username) = body
                 .username
                 .clone()
