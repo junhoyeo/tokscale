@@ -68,9 +68,9 @@ struct ParsedPlanInfo {
 }
 
 impl ParsedPlanInfo {
-    fn current_weekly_reset(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    fn weekly_reset(&self) -> Option<DateTime<Utc>> {
         self.included_reset_at
-            .filter(|reset| self.period == IncludedUsagePeriod::Weekly && *reset > now)
+            .filter(|_| self.period == IncludedUsagePeriod::Weekly)
     }
 }
 
@@ -452,6 +452,11 @@ fn should_fetch_usage_status_v2(
     if plan.period == Monthly || (!plan.is_merged && plan.period != Weekly) {
         return false;
     }
+    let weekly_reset = plan.weekly_reset();
+    if weekly_reset.is_some_and(|reset| reset <= now) {
+        // No current dashboard window can match a known expired plan reset.
+        return false;
+    }
     if let Some(sand_value) = sand {
         match parse_sand_usage(sand_value) {
             Ok(Some(parsed)) if sand_replaces_cursor_tracks(plan, &parsed) => return false,
@@ -468,7 +473,7 @@ fn should_fetch_usage_status_v2(
     if plan.period == Unknown {
         return merged_percent(Some(usage)).is_none();
     }
-    if plan.current_weekly_reset(now).is_none() {
+    if weekly_reset.is_none() {
         return true;
     }
     if plan.is_merged {
@@ -499,7 +504,7 @@ fn map_cursor_metrics_with_status(
     }
 
     let merged_quota = plan_info.is_merged.then(|| merged_percent(usage)).flatten();
-    let weekly_reset = plan_info.current_weekly_reset(now);
+    let weekly_reset = plan_info.weekly_reset();
     let weekly_status = if plan_info.period == Weekly
         || (plan_info.is_merged && plan_info.period == Unknown && merged_quota.is_none())
     {
@@ -508,11 +513,14 @@ fn map_cursor_metrics_with_status(
         None
     };
     let reset_at = if plan_info.period == Weekly {
-        weekly_reset.map(billing_iso).or_else(|| {
-            weekly_status
-                .as_ref()
-                .and_then(|metric| metric.resets_at.clone())
-        })
+        weekly_reset
+            .filter(|reset| *reset > now)
+            .map(billing_iso)
+            .or_else(|| {
+                weekly_status
+                    .as_ref()
+                    .and_then(|metric| metric.resets_at.clone())
+            })
     } else {
         invoice_reset(usage, plan)
     };
@@ -563,7 +571,7 @@ fn map_cursor_metrics_with_status(
 }
 
 fn merged_percent(usage: Option<&Value>) -> Option<(f64, f64)> {
-    percent_field(usage?.get("planUsage")?, "totalPercentUsed")
+    plan_percents(usage?.get("planUsage")?).ok()
 }
 
 fn invoice_reset(usage: Option<&Value>, plan: Option<&Value>) -> Option<String> {
@@ -2529,7 +2537,6 @@ mod tests {
         let plan = json!({
             "planInfo": {
                 "includedUsagePeriod": 2,
-                "includedUsageResetsAt": "2026-11-30T00:00:00Z",
                 "billingCycleEnd": "2026-12-29T00:00:00Z"
             }
         });
@@ -2601,6 +2608,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn expired_connect_reset_does_not_accept_a_different_dashboard_window() {
+        let plan = json!({
+            "isMerged": true,
+            "planInfo": {
+                "includedUsagePeriod": 2,
+                "includedUsageResetsAt": "2026-12-01T00:00:00Z"
+            }
+        });
+        for used in [0.0, 42.0] {
+            let usage = json!({"planUsage": {"totalPercentUsed": used}});
+            let status = current_weekly_status();
+            assert!(!should_fetch_usage_status_v2(
+                Some(&usage),
+                &parse_plan_info(Some(&plan)),
+                None,
+                fixture_now(),
+            ));
+            let metrics = map_cursor_metrics_with_status(
+                Some(&usage),
+                Some(&plan),
+                None,
+                Some(&status),
+                fixture_now(),
+            )
+            .unwrap();
+            assert_eq!(metrics.len(), 1);
+            assert_eq!(metrics[0].used_percent, used);
+            assert!(metrics[0].resets_at.is_none());
+        }
+    }
+
+    #[test]
+    fn merged_monthly_uses_plan_wide_amounts_if_total_percent_is_absent() {
+        let plan = json!({"isMerged": true, "planInfo": {"includedUsagePeriod": 1}});
+        let mut usage = json!({
+            "billingCycleEnd": "2026-12-31T00:00:00Z",
+            "planUsage": {
+                "remaining": 58,
+                "limit": 100,
+                "autoPercentUsed": 20.0,
+                "apiPercentUsed": 65.0
+            }
+        });
+        let metrics = map_cursor_metrics(&usage, Some(&plan), None).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Monthly");
+        assert_eq!(metrics[0].used_percent, 42.0);
+        assert_eq!(metrics[0].remaining_percent, 58.0);
+        assert_eq!(
+            metrics[0].resets_at.as_deref(),
+            Some("2026-12-31T00:00:00.000Z")
+        );
+
+        usage["planUsage"]["totalPercentUsed"] = json!(37.0);
+        let metrics = map_cursor_metrics(&usage, Some(&plan), None).unwrap();
+        assert_eq!(metrics[0].used_percent, 37.0);
     }
 
     fn current_weekly_status() -> Value {
