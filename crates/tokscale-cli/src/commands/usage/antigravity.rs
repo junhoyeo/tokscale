@@ -27,33 +27,14 @@
 //! token is present. When RPC discovery returns no quota, the official CLI can
 //! provide the same model-group data through its structured `/usage` output.
 //!
-//! Calling Google's `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
-//! directly was tried first and rejected: authentication succeeds, but a
-//! `GEMINI_CLI` client identity is answered with `UNSUPPORTED_CLIENT` /
-//! `SUBSCRIPTION_REQUIRED` now that individual users have been migrated to
-//! Antigravity.
-//!
-//! When no language server answers, the quota is read from Code Assist
-//! directly with the access token `agy` saved, so the card does not need a
-//! running Antigravity. An earlier attempt at this called
-//! `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` as a
-//! `GEMINI_CLI` client and was answered with `UNSUPPORTED_CLIENT` /
-//! `SUBSCRIPTION_REQUIRED`. The route that works asks the way Antigravity
-//! itself does, and differs in three ways:
-//!
-//! 1. The `User-Agent` names the Antigravity desktop app
-//!    (`antigravity/<version> <goos>/<goarch>`). Without it Google answers 403,
-//!    and only the desktop version is sent the "Gemini Models" group.
-//! 2. The method is `retrieveUserQuotaSummary`, for the project that
-//!    `loadCodeAssist` names, not `retrieveUserQuota`.
-//! 3. The summary comes from `daily-cloudcode-pa.googleapis.com`, the host that
-//!    meters a Google-account sign-in.
-//!
-//! The answer has the same `groups` shape the language server returns, without
-//! its `response` envelope. The saved token is never refreshed (tokscale does
-//! not hold the CLI's client secret). With no unexpired token the provider is
-//! left out of the report, as it was before this route existed; a failed call
-//! is reported like any other provider's fetch error. See [`direct_quota`].
+//! When no language server answers and `agy` cannot return quota, the final
+//! fallback reads Code Assist directly with the access token `agy` saved.
+//! It uses the Antigravity desktop User-Agent, looks up the account project
+//! with `loadCodeAssist`, then reads `retrieveUserQuotaSummary` from
+//! `daily-cloudcode-pa.googleapis.com`. An earlier `retrieveUserQuota` call
+//! identifying as `GEMINI_CLI` was rejected for Antigravity subscriptions.
+//! The direct response uses the same `groups` shape without the RPC envelope.
+//! Tokscale never refreshes the saved token.
 //!
 //! Antigravity meters quota **per model group** — Gemini models share one
 //! weekly and one five-hour limit, Claude and GPT models share another — so
@@ -180,28 +161,9 @@ struct QuotaBucket {
 
 // ── Provider interface ──
 
-/// Whether a reachable language server is serving quota (or rejecting it for
-/// missing CSRF auth) right now.
-///
-/// This probes rather than checking for a credential file, because Antigravity
-/// keeps its token inside the running process: "is it installed" and "can we
-/// read quota" are different questions, and only the second one should put a
-/// card on screen. The probe is a loopback request against a port read out of
-/// the CLI log, so on a machine that has one it costs a few milliseconds. A
-/// machine with neither a logged port nor an Antigravity process sends no
-/// request at all and builds no HTTP client: what it pays is the log read and
-/// the process scan.
-///
-/// When a running loopback server answers HTTP 401 Connect-RPC CSRF rejection
-/// and no fallback source succeeds, this returns `true` so [`fetch_all`] can
-/// surface a diagnostic telling the user to set `ANTIGRAVITY_CSRF_TOKEN` or
-/// run via an `agy` agent shell. When RPC discovery yields no usable summary
-/// and the official `agy` CLI is on PATH, this also admits the provider so the
-/// fetch can fall back to the CLI's structured `/usage` output.
-///
-/// This runs the same [`discover_quota_outcome`] the fetch runs, so the two
-/// cannot disagree about whether a server is answering: a summary that clears
-/// this gate is a summary the fetch can also obtain.
+/// Admits the provider if `agy` is installed, a loopback RPC server answers
+/// (including when it asks for CSRF authentication), or a saved sign-in has
+/// an unexpired access token. This gate never sends the token to Code Assist.
 pub fn has_credentials() -> bool {
     agy_executable().is_some() || has_rpc_quota() || saved_access_token().is_some()
 }
@@ -233,7 +195,8 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
         rt.block_on(async {
             let outcome = discover_quota_outcome().await;
             let summary =
-                quota_with_discovery_fallback(outcome, agy_executable().as_deref()).await?;
+                quota_with_discovery_fallback(outcome, agy_executable().as_deref(), direct_quota())
+                    .await?;
 
             if summary.groups.is_empty() {
                 anyhow::bail!("Antigravity is running but not signed in");
@@ -271,16 +234,17 @@ fn agy_executable_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
             }
         })
 }
-/// Applies the quota precedence to the RPC outcome: a non-empty summary wins;
-/// otherwise the official `agy` CLI runs when present, and its failure keeps
-/// the richer discovery context, so a rejected loopback server still surfaces
-/// the CSRF diagnostic instead of a generic error. A signed-out empty-group
-/// summary is preserved when there is no CLI to fall back to.
+/// Preserve the existing RPC → agy order. Only when discovery finds no server
+/// and agy is unavailable or fails may Code Assist use a saved sign-in. A
+/// signed-out RPC reply or a CSRF rejection does not authorize switching to
+/// a saved sign-in whose account might differ from the running server's.
 async fn quota_with_discovery_fallback(
     outcome: DiscoveryOutcome,
     agy: Option<&Path>,
+    direct: impl std::future::Future<Output = Result<Option<QuotaSummary>>>,
 ) -> Result<QuotaSummary> {
-    match (outcome, agy) {
+    let allow_direct = matches!(outcome, DiscoveryOutcome::NotFound);
+    let local = match (outcome, agy) {
         (DiscoveryOutcome::Found(summary), _) if !summary.groups.is_empty() => Ok(summary),
         (outcome, Some(agy)) => fetch_cli_quota_with_backoff(agy).await.map_err(|cli_err| {
             if let DiscoveryOutcome::CsrfAuthRequired { port } = outcome {
@@ -291,9 +255,15 @@ async fn quota_with_discovery_fallback(
         }),
         (DiscoveryOutcome::Found(summary), None) => Ok(summary),
         (DiscoveryOutcome::CsrfAuthRequired { port }, None) => {
-            anyhow::bail!("{}", csrf_auth_required_message(port))
+            Err(anyhow::anyhow!(csrf_auth_required_message(port)))
         }
-        (DiscoveryOutcome::NotFound, None) => direct_quota().await,
+        (DiscoveryOutcome::NotFound, None) => Err(anyhow::anyhow!(
+            "Antigravity language server is not running"
+        )),
+    };
+    match local {
+        Err(local_error) if allow_direct => direct.await?.ok_or(local_error),
+        result => result,
     }
 }
 
@@ -1476,11 +1446,6 @@ const DIRECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Secret Service, WSL).
 const TOKEN_FILE: &str = "antigravity-oauth-token";
 
-/// The macOS Keychain service `agy` stores the same JSON under, through
-/// `go-keyring`.
-#[cfg(target_os = "macos")]
-const KEYCHAIN_SERVICE: &str = "gemini";
-
 /// A token this close to expiry is treated as expired, so it cannot lapse
 /// between the check and the second call.
 const TOKEN_EXPIRY_MARGIN_SECS: i64 = 60;
@@ -1508,21 +1473,19 @@ struct LoadCodeAssistResponse {
 /// The quota from Code Assist itself, for when no language server answered.
 ///
 /// Uses the access token `agy` saved and never refreshes it: tokscale does not
-/// hold the CLI's client secret, and `agy` refreshes the token whenever it
-/// runs. No usable token, or any failed call, is an error, never a reading.
-async fn direct_quota() -> Result<QuotaSummary> {
-    let access_token = saved_access_token().context(
-        "Antigravity language server is not running and no unexpired agy sign-in was found",
-    )?;
+/// hold the CLI's client secret. No usable token leaves this fallback
+/// unavailable; a failed request or an empty summary is an error.
+async fn direct_quota() -> Result<Option<QuotaSummary>> {
+    let Some(access_token) = saved_access_token() else {
+        return Ok(None);
+    };
     let summary = fetch_direct_quota(CODE_ASSIST_URL, DAILY_CODE_ASSIST_URL, &access_token)
         .await
-        .context(
-            "Antigravity language server is not running and Code Assist did not return a quota",
-        )?;
+        .context("Code Assist did not return Antigravity quota")?;
     if summary.groups.is_empty() {
         anyhow::bail!("Code Assist returned no Antigravity quota groups");
     }
-    Ok(summary)
+    Ok(Some(summary))
 }
 
 /// `loadCodeAssist` on `load_base` for the account's project, then
@@ -1593,38 +1556,42 @@ fn antigravity_user_agent() -> String {
     format!("antigravity/{ANTIGRAVITY_DESKTOP_VERSION} {os}/{arch}")
 }
 
-/// The access token of the first saved `agy` sign-in that is not about to
-/// expire: the token file in `ANTIGRAVITY_APP_DATA_DIR`, then the one in the
-/// default app data folder, then the macOS Keychain item.
+/// An explicit app data directory selects a profile. Never fall back to a
+/// different profile if that directory has no usable sign-in. Without an
+/// override, use the default token file if present, or the macOS Keychain
+/// when there is no token file.
 fn saved_access_token() -> Option<String> {
     let now = chrono::Utc::now();
-    token_file_paths()
-        .into_iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .chain(std::iter::once_with(keychain_sign_in).flatten())
-        .find_map(|saved| usable_access_token(&saved, now))
-}
+    if let Some(dir) = std::env::var_os("ANTIGRAVITY_APP_DATA_DIR") {
+        if dir.is_empty() {
+            return None;
+        }
+        let saved = std::fs::read_to_string(PathBuf::from(dir).join(TOKEN_FILE)).ok()?;
+        return usable_access_token(&saved, now);
+    }
 
-fn token_file_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(dir) = std::env::var("ANTIGRAVITY_APP_DATA_DIR") {
-        paths.push(PathBuf::from(dir).join(TOKEN_FILE));
-    }
     if let Some(home) = tokscale_core::paths::home_dir() {
-        paths.push(
-            home.join(".gemini")
-                .join("antigravity-cli")
-                .join(TOKEN_FILE),
-        );
+        let path = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join(TOKEN_FILE);
+        match std::fs::read_to_string(path) {
+            Ok(saved) => return usable_access_token(&saved, now),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
     }
-    paths
+    usable_access_token(&keychain_sign_in()?, now)
 }
 
 #[cfg(target_os = "macos")]
 fn keychain_sign_in() -> Option<String> {
-    super::helpers::read_keychain(KEYCHAIN_SERVICE)
-        .ok()
-        .and_then(|raw| decode_go_keyring(&raw))
+    use super::helpers::{keychain_lookup_macos, KeychainLookup};
+
+    match keychain_lookup_macos("gemini", Some("antigravity")) {
+        KeychainLookup::Found(raw) => decode_go_keyring(&raw),
+        KeychainLookup::Missing | KeychainLookup::Unreadable { .. } => None,
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1633,6 +1600,7 @@ fn keychain_sign_in() -> Option<String> {
 }
 
 /// `go-keyring` stores a value as `go-keyring-base64:<base64>` on macOS.
+#[cfg(any(target_os = "macos", test))]
 fn decode_go_keyring(raw: &str) -> Option<String> {
     use base64::Engine;
     match raw.strip_prefix("go-keyring-base64:") {
@@ -1750,14 +1718,57 @@ mod tests {
     /// running on the machine under test cannot be mistaken for the fixture.
     const FIXTURE_QUOTA: &str = r#"{"response":{"groups":[{"displayName":"Fixture Models","buckets":[{"displayName":"Weekly Limit Remaining","window":"weekly","remainingFraction":0.25}]}]}}"#;
 
+    async fn no_direct_quota() -> Result<Option<QuotaSummary>> {
+        panic!("Code Assist must not run when a local source has precedence")
+    }
+
+    #[tokio::test]
+    async fn a_running_server_without_quota_does_not_trigger_code_assist() {
+        let signed_out = quota_with_discovery_fallback(
+            DiscoveryOutcome::Found(QuotaSummary { groups: vec![] }),
+            None,
+            no_direct_quota(),
+        )
+        .await
+        .unwrap();
+        assert!(signed_out.groups.is_empty());
+
+        let csrf = quota_with_discovery_fallback(
+            DiscoveryOutcome::CsrfAuthRequired { port: 1234 },
+            None,
+            no_direct_quota(),
+        )
+        .await
+        .unwrap_err();
+        assert!(csrf.to_string().contains("Set ANTIGRAVITY_CSRF_TOKEN"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn code_assist_is_used_if_no_rpc_answers_and_agy_fails() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(&directory, "exit 3");
+        for agy in [None, Some(agy.as_path())] {
+            let summary = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, agy, async {
+                Ok(Some(serde_json::from_str::<QuotaSummary>(DIRECT_SUMMARY)?))
+            })
+            .await
+            .unwrap();
+            assert_eq!(summary.groups[0].display_name, "Gemini Models");
+        }
+    }
+
     #[tokio::test]
     async fn rpc_quota_takes_precedence_over_agy() {
         let rpc: QuotaSummaryEnvelope = serde_json::from_str(FIXTURE_QUOTA).unwrap();
         let agy = TempDir::new().unwrap().path().join("missing-agy");
-        let summary =
-            quota_with_discovery_fallback(DiscoveryOutcome::Found(rpc.response), Some(&agy))
-                .await
-                .unwrap();
+        let summary = quota_with_discovery_fallback(
+            DiscoveryOutcome::Found(rpc.response),
+            Some(&agy),
+            no_direct_quota(),
+        )
+        .await
+        .unwrap();
         assert_eq!(summary.groups[0].display_name, "Fixture Models");
     }
 
@@ -1823,9 +1834,14 @@ mod tests {
 
     #[cfg(unix)]
     fn stub_agy(directory: &TempDir, script: &str) -> PathBuf {
+        stub_executable(directory, "agy", script)
+    }
+
+    #[cfg(unix)]
+    fn stub_executable(directory: &TempDir, name: &str, script: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
-        let path = directory.path().join("agy");
+        let path = directory.path().join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
@@ -1875,9 +1891,13 @@ cat <<'JSON'
 }
 JSON"#,
         );
-        let summary = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy))
-            .await
-            .unwrap();
+        let summary = quota_with_discovery_fallback(
+            DiscoveryOutcome::NotFound,
+            Some(&agy),
+            no_direct_quota(),
+        )
+        .await
+        .unwrap();
         let outputs: Vec<_> = summary.groups.into_iter().map(output_for_group).collect();
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0].display_name(), "Antigravity (Gemini Models)");
@@ -1926,7 +1946,10 @@ JSON"#,
         };
 
         for _ in 0..3 {
-            let error = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy))
+            let error =
+                quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+                    Ok(None)
+                })
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("agy quota command failed"));
@@ -1946,9 +1969,11 @@ JSON"#,
             .get_mut(&agy)
             .expect("the failure is recorded for this agy")
             .0 = expired;
-        let _ = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy))
-            .await
-            .unwrap_err();
+        let _ = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+            Ok(None)
+        })
+        .await
+        .unwrap_err();
         assert_eq!(
             run_count(),
             2,
@@ -1989,6 +2014,7 @@ JSON"#,
         for key in ["HOME", "USERPROFILE"] {
             env.set(key, home.path());
         }
+        env.set("ANTIGRAVITY_APP_DATA_DIR", &log_dir);
         env.remove("ANTIGRAVITY_LS_ADDRESS");
         env.remove("ANTIGRAVITY_LS_PORT");
     }
@@ -2792,44 +2818,33 @@ JSON"#,
         );
     }
 
-    /// Regression for #1264. Both entry points build their own current-thread
-    /// runtime, and `block_on` panics with "Cannot start a runtime from within
-    /// a runtime" when the calling thread already has a runtime context
-    /// entered. No caller does that today, so what is pinned here is hardening.
-    ///
-    /// Calling them is not sufficient on its own. Both swallow a worker panic
-    /// (`unwrap_or(false)`, `unwrap_or_else`), so a worker that still panicked
-    /// inside the caller's runtime returns exactly like a working one, and
-    /// neither return value can be asserted on because whether a language
-    /// server answers is a property of the machine. Hence the assert, which
-    /// pins the isolation itself: work left on the caller's thread sees the
-    /// entered runtime context, and only work moved off that thread does not.
-    /// The two calls still carry the other half -- an entry point that stops
-    /// using the helper panics on them while the assert stays green -- so keep
-    /// both halves.
-    ///
-    /// `#[serial]` because those two calls run the home-rooted discovery, so
-    /// left to overlap they answer the fixture server of whichever test above
-    /// currently has `HOME` redirected, and its request count then counts
-    /// theirs.
+    /// Regression for #1264. Exercise both provider entry points under an
+    /// entered caller runtime using only a fixture language server and an
+    /// empty app data directory. Do not read a developer's saved sign-in.
     #[test]
     #[serial]
     fn entry_points_tolerate_an_entered_tokio_runtime_context() {
+        let (base, seen) = spawn_server(|_path, _calls| (200, FIXTURE_QUOTA.to_string()));
+        let home = TempDir::new().unwrap();
         let _path = without_agy_on_path();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
+        redirect_home_to_logged_ports(&mut env, &home, &[port_of(&base)]);
 
-        rt.block_on(async {
+        run(async {
             assert!(
                 off_caller_runtime(|| tokio::runtime::Handle::try_current().is_err())
                     .expect("the worker must not panic"),
                 "the work must run off the caller's runtime"
             );
-            let _ = has_credentials();
-            let _ = fetch_all();
+            assert!(has_credentials());
+            let outputs = fetch_all().unwrap();
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(
+                outputs[0].account.as_ref().unwrap().label.as_deref(),
+                Some("Fixture Models")
+            );
         });
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -3338,6 +3353,7 @@ JSON"#,
         let port = port_of(&base);
 
         let home = TempDir::new().unwrap();
+        let _path = without_agy_on_path();
         let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(&mut env, &home, &[port]);
 
@@ -3530,6 +3546,56 @@ JSON"#,
         env.set("ANTIGRAVITY_APP_DATA_DIR", dir.path());
 
         assert_eq!(saved_access_token().as_deref(), Some("from-file"));
+    }
+
+    #[test]
+    #[serial]
+    fn code_assist_regression_does_not_switch_from_selected_app_data_dir() {
+        let home = TempDir::new().unwrap();
+        let selected = TempDir::new().unwrap();
+        let default = home.path().join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&default).unwrap();
+        let expiry = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let personal = saved_sign_in("personal", &expiry);
+        let work = saved_sign_in("work", "2026-01-01T00:00:00Z")
+            .replace("user@example.com", "work@example.com");
+        std::fs::write(default.join(TOKEN_FILE), personal).unwrap();
+        std::fs::write(selected.path().join(TOKEN_FILE), work).unwrap();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
+        env.set("HOME", home.path());
+        env.set("USERPROFILE", home.path());
+        env.set("ANTIGRAVITY_APP_DATA_DIR", selected.path());
+
+        assert_eq!(saved_access_token(), None);
+        std::fs::remove_file(selected.path().join(TOKEN_FILE)).unwrap();
+        assert_eq!(saved_access_token(), None);
+
+        env.remove("ANTIGRAVITY_APP_DATA_DIR");
+        assert_eq!(saved_access_token().as_deref(), Some("personal"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial]
+    fn code_assist_regression_keychain_selects_the_antigravity_account() {
+        let directory = TempDir::new().unwrap();
+        stub_executable(
+            &directory,
+            "security",
+            r#"
+if [ "$*" = 'find-generic-password -s gemini -a antigravity -w' ]; then
+    printf '%s' 'antigravity token'
+elif [ "$*" = 'find-generic-password -s gemini -w' ]; then
+    printf '%s' 'another Gemini tool token'
+else
+    exit 1
+fi
+"#,
+        );
+        let mut env = EnvGuard::capture(&["PATH"]);
+        env.set("PATH", directory.path());
+
+        assert_eq!(keychain_sign_in().as_deref(), Some("antigravity token"));
     }
 
     #[test]
