@@ -1357,8 +1357,10 @@ mod tests {
     }
 
     #[test]
-    fn test_client_id_count() {
-        assert_eq!(ClientId::COUNT, 63);
+    fn test_client_ids_match_registry_indices() {
+        for (index, client) in ClientId::iter().enumerate() {
+            assert_eq!(client as usize, index, "{client:?}");
+        }
     }
 
     #[test]
