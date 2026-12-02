@@ -646,7 +646,7 @@ fn status_output(settings: &AutosubmitSettings) -> StatusOutput {
 /// jitter. Without this slack a tick that starts a few milliseconds earlier
 /// relative to its predecessor is `NotDue`, and the effective cadence silently
 /// doubles. The bound only has to absorb jitter, so it stays small for long
-/// intervals: extra launches (launchd `RunAtLoad`, systemd `OnBootSec`, a
+/// intervals: extra launches (launchd `RunAtLoad`, systemd `OnActiveSec`, a
 /// manual `run`) outside it stay `NotDue`.
 fn schedule_tolerance_ms(interval_ms: i64) -> i64 {
     (interval_ms / 10).min(5 * 60_000)
@@ -1052,9 +1052,10 @@ fn render_systemd_spec(exe: &Path, settings: &AutosubmitSettings) -> Result<Sche
         systemd_escape_path(&log_path),
         systemd_escape_path(&log_path)
     );
+    let initial_delay_minutes = settings.interval_minutes.clamp(1, 5);
     let timer = format!(
-        "[Unit]\nDescription=Run Tokscale autosubmit periodically\n\n[Timer]\nOnBootSec=5m\nOnUnitActiveSec={}min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n",
-        settings.interval_minutes
+        "[Unit]\nDescription=Run Tokscale autosubmit periodically\n\n[Timer]\nOnActiveSec={}min\nOnUnitActiveSec={}min\n\n[Install]\nWantedBy=timers.target\n",
+        initial_delay_minutes, settings.interval_minutes
     );
     Ok(SchedulerSpec {
         files: vec![(service_path, service), (timer_path, timer)],
@@ -1070,6 +1071,14 @@ fn render_systemd_spec(exe: &Path, settings: &AutosubmitSettings) -> Result<Sche
                     "--user".to_string(),
                     "enable".to_string(),
                     "--now".to_string(),
+                    SYSTEMD_TIMER_UNIT.to_string(),
+                ],
+            ),
+            (
+                "systemctl".to_string(),
+                vec![
+                    "--user".to_string(),
+                    "restart".to_string(),
                     SYSTEMD_TIMER_UNIT.to_string(),
                 ],
             ),
@@ -1936,7 +1945,58 @@ mod tests {
         let service = &spec.files[0].1;
         let timer = &spec.files[1].1;
         assert!(service.contains("ExecStart=/usr/local/bin/tokscale autosubmit run"));
+        assert!(timer.contains("OnActiveSec=5min"));
         assert!(timer.contains("OnUnitActiveSec=120min"));
+        assert!(!timer.contains("OnBootSec="));
+        assert!(!timer.contains("Persistent="));
+        assert_eq!(
+            spec.install_commands,
+            vec![
+                (
+                    "systemctl".to_string(),
+                    vec!["--user".to_string(), "daemon-reload".to_string()],
+                ),
+                (
+                    "systemctl".to_string(),
+                    vec![
+                        "--user".to_string(),
+                        "enable".to_string(),
+                        "--now".to_string(),
+                        SYSTEMD_TIMER_UNIT.to_string(),
+                    ],
+                ),
+                (
+                    "systemctl".to_string(),
+                    vec![
+                        "--user".to_string(),
+                        "restart".to_string(),
+                        SYSTEMD_TIMER_UNIT.to_string(),
+                    ],
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn systemd_spec_clamps_initial_active_delay_to_short_interval() {
+        let short = AutosubmitSettings {
+            interval_minutes: 2,
+            ..AutosubmitSettings::default()
+        };
+        let short_spec = render_systemd_spec(Path::new("/usr/local/bin/tokscale"), &short).unwrap();
+        let short_timer = &short_spec.files[1].1;
+        assert!(short_timer.contains("OnActiveSec=2min"));
+        assert!(short_timer.contains("OnUnitActiveSec=2min"));
+
+        let long = AutosubmitSettings {
+            interval_minutes: 720,
+            ..AutosubmitSettings::default()
+        };
+        let long_spec = render_systemd_spec(Path::new("/usr/local/bin/tokscale"), &long).unwrap();
+        let long_timer = &long_spec.files[1].1;
+        assert!(long_timer.contains("OnActiveSec=5min"));
+        assert!(long_timer.contains("OnUnitActiveSec=720min"));
     }
 
     #[test]
