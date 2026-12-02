@@ -3,10 +3,12 @@
 //! Auth comes from the desktop `state.vscdb` JWT, then the macOS Keychain items
 //! `cursor-access-token` / `cursor-refresh-token`, then a JWT embedded in a
 //! saved Tokscale Cursor session cookie. The IDE plan window is
-//! `GetCurrentPeriodUsage` on `api2.cursor.sh`. Grok Bot weekly usage is a
-//! separate Cursor-metered pool from `GetSandUsageStatus` (not the SuperGrok
-//! `cli-chat-proxy` credits used by the Grok card). Refreshed
-//! access tokens stay in memory and are never written back.
+//! `GetCurrentPeriodUsage` on `api2.cursor.sh`, with `v2/usage-status?scope=user`
+//! on `cursor.com` as a fallback for weekly/merged plans that omit plan
+//! percentages. Grok Bot weekly usage is a separate Cursor-metered pool from
+//! `GetSandUsageStatus` (not the SuperGrok `cli-chat-proxy` credits used by the
+//! Grok card). Refreshed access tokens stay in memory and are never written
+//! back.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -24,6 +26,7 @@ const PLAN_URL: &str = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetP
 /// Grok Bot weekly included usage. Metered on the Cursor account, not on xAI.
 const SAND_USAGE_URL: &str =
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus";
+const USAGE_STATUS_V2_URL: &str = "https://cursor.com/api/dashboard/v2/usage-status?scope=user";
 const REFRESH_URL: &str = "https://api2.cursor.sh/oauth/token";
 /// Public Cursor Auth0 client id. Not a user secret.
 const CLIENT_ID: &str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB";
@@ -56,6 +59,7 @@ struct ParsedPlanTracks {
 struct ParsedPlanInfo {
     plan_name: Option<String>,
     weekly_included: bool,
+    is_merged: bool,
     included_reset_at: Option<String>,
 }
 
@@ -119,16 +123,21 @@ pub fn fetch() -> Result<UsageOutput> {
         let now = Utc::now().timestamp();
         let mut access = bearer_for_request(&auth, now).await?;
         let client = plan_http_client()?;
-        let usage = connect_post_with_retry(
+        let usage_res = match connect_post_with_retry(
             &client,
             USAGE_URL,
             &auth,
             &mut access,
             "GetCurrentPeriodUsage",
         )
-        .await?;
+        .await
+        {
+            Ok(value) => Ok(value),
+            Err(err) if err.downcast_ref::<CursorAuthRejected>().is_some() => return Err(err),
+            Err(err) => Err(err),
+        };
         // Plan cadence is independent of the invoice-cycle reset carried by
-        // GetCurrentPeriodUsage, so fetch it on every successful usage read.
+        // GetCurrentPeriodUsage, so fetch it on every usage read.
         let plan = connect_post_with_retry(&client, PLAN_URL, &auth, &mut access, "GetPlanInfo")
             .await
             .ok();
@@ -143,14 +152,59 @@ pub fn fetch() -> Result<UsageOutput> {
         .ok();
 
         let plan_info = parse_plan_info(plan.as_ref());
-        let metrics = map_cursor_metrics(&usage, plan.as_ref(), sand.as_ref())?;
+        let usage = match usage_res {
+            Ok(value) => Some(value),
+            Err(err) => {
+                if !plan_info.weekly_included && !plan_info.is_merged {
+                    return Err(err);
+                }
+                None
+            }
+        };
+
+        let mut status_err = None;
+        let status = if should_fetch_usage_status_v2(usage.as_ref(), &plan_info, sand.as_ref()) {
+            match dashboard_get_with_retry(
+                &client,
+                USAGE_STATUS_V2_URL,
+                &auth,
+                &mut access,
+                "v2/usage-status",
+            )
+            .await
+            {
+                Ok(value) => Some(value),
+                Err(err) => {
+                    status_err = Some(err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let metrics = match map_cursor_metrics_with_status(
+            usage.as_ref(),
+            plan.as_ref(),
+            sand.as_ref(),
+            status.as_ref(),
+        ) {
+            Ok(metrics) => metrics,
+            Err(err) => {
+                if let Some(status_err) = status_err {
+                    return Err(status_err);
+                }
+                return Err(err);
+            }
+        };
         if metrics.is_empty() {
             anyhow::bail!("Cursor plan usage had no usable included quota");
         }
 
         let plan_name = plan_info.plan_name.or_else(|| {
             usage
-                .get("membershipType")
+                .as_ref()
+                .and_then(|u| u.get("membershipType"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
@@ -222,8 +276,18 @@ struct ParsedSandUsage {
 }
 
 fn parse_plan_info(value: Option<&Value>) -> ParsedPlanInfo {
-    let Some(info) = value.and_then(|value| value.get("planInfo")) else {
+    let Some(value) = value else {
         return ParsedPlanInfo::default();
+    };
+    let is_merged = value
+        .get("isMerged")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(info) = value.get("planInfo") else {
+        return ParsedPlanInfo {
+            is_merged,
+            ..ParsedPlanInfo::default()
+        };
     };
     let plan_name = info
         .get("planName")
@@ -231,15 +295,24 @@ fn parse_plan_info(value: Option<&Value>) -> ParsedPlanInfo {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_string);
-    let weekly_included = info
-        .get("includedUsagePeriod")
-        .and_then(Value::as_str)
-        .is_some_and(|period| period.trim().to_ascii_uppercase().ends_with("WEEKLY"));
+    let weekly_included = is_weekly_period(info.get("includedUsagePeriod"));
     let included_reset_at = billing_reset_iso(info.get("includedUsageResetsAt"));
     ParsedPlanInfo {
         plan_name,
         weekly_included,
+        is_merged,
         included_reset_at,
+    }
+}
+
+fn is_weekly_period(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(s)) => {
+            let upper = s.trim().to_ascii_uppercase();
+            upper.contains("WEEKLY") || upper == "2"
+        }
+        Some(Value::Number(n)) => n.as_u64() == Some(2),
+        _ => false,
     }
 }
 
@@ -323,13 +396,60 @@ fn parse_sand_usage(value: &Value) -> Result<Option<ParsedSandUsage>> {
 }
 
 fn sand_replaces_cursor_tracks(plan: &ParsedPlanInfo, sand: &ParsedSandUsage) -> bool {
-    plan.weekly_included || sand.is_unified
+    plan.weekly_included || plan.is_merged || sand.is_unified
 }
 
+fn should_fetch_usage_status_v2(
+    usage: Option<&Value>,
+    plan_info: &ParsedPlanInfo,
+    sand: Option<&Value>,
+) -> bool {
+    if !plan_info.weekly_included && !plan_info.is_merged {
+        return false;
+    }
+    if let Some(sand_value) = sand {
+        match parse_sand_usage(sand_value) {
+            Ok(Some(parsed)) if sand_replaces_cursor_tracks(plan_info, &parsed) => return false,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+    let Some(usage) = usage else {
+        return true;
+    };
+    if usage.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let missing_reset = plan_info.included_reset_at.is_none()
+        && billing_reset_iso(usage.get("billingCycleEnd")).is_none();
+    if plan_info.is_merged {
+        let has_total = usage
+            .get("planUsage")
+            .filter(|v| v.is_object())
+            .and_then(|plan_usage| percent_field(plan_usage, "totalPercentUsed"))
+            .is_some();
+        return !has_total || missing_reset;
+    }
+    match parse_plan_tracks(usage, None) {
+        Ok(tracks) => missing_reset && tracks.reset_at.is_none(),
+        Err(_) => true,
+    }
+}
+
+#[cfg(test)]
 fn map_cursor_metrics(
     usage: &Value,
     plan: Option<&Value>,
     sand: Option<&Value>,
+) -> Result<Vec<UsageMetric>> {
+    map_cursor_metrics_with_status(Some(usage), plan, sand, None)
+}
+
+fn map_cursor_metrics_with_status(
+    usage: Option<&Value>,
+    plan: Option<&Value>,
+    sand: Option<&Value>,
+    status: Option<&Value>,
 ) -> Result<Vec<UsageMetric>> {
     let plan_info = parse_plan_info(plan);
     // A malformed response for an eligible account is an error, not an
@@ -339,18 +459,142 @@ fn map_cursor_metrics(
     let unified = parsed_sand
         .as_ref()
         .is_some_and(|parsed| sand_replaces_cursor_tracks(&plan_info, parsed));
-    match (unified, parsed_sand.as_ref()) {
-        (true, Some(parsed)) => Ok(vec![parsed.metric.clone()]),
-        _ => {
-            let tracks = parse_plan_tracks(usage, plan)?;
-            let reset_override = if plan_info.weekly_included {
-                plan_info.included_reset_at
-            } else {
-                None
-            };
-            Ok(metrics_from_tracks(&tracks, reset_override))
+    if let (true, Some(parsed)) = (unified, parsed_sand.as_ref()) {
+        return Ok(vec![parsed.metric.clone()]);
+    }
+    if usage.is_some_and(|u| u.get("enabled").and_then(Value::as_bool) == Some(false)) {
+        anyhow::bail!("Cursor GetCurrentPeriodUsage reported no active subscription.");
+    }
+    if plan_info.is_merged {
+        return map_merged_weekly_metrics(usage, &plan_info, plan, status);
+    }
+    if plan_info.weekly_included {
+        let fallback_reset = plan_info
+            .included_reset_at
+            .clone()
+            .or_else(|| usage.and_then(|u| billing_reset_iso(u.get("billingCycleEnd"))))
+            .or_else(|| {
+                billing_reset_iso(plan.and_then(|value| value.pointer("/planInfo/billingCycleEnd")))
+            })
+            .or_else(|| status.and_then(weekly_status_reset_iso));
+
+        return match usage.map(|u| parse_plan_tracks(u, plan)) {
+            Some(Ok(tracks)) => {
+                if tracks.auto.is_none() && tracks.api.is_none() {
+                    if let Some(total) = tracks.total.as_ref() {
+                        return Ok(vec![metric_from_window("Weekly", total, fallback_reset)]);
+                    }
+                }
+                Ok(metrics_from_tracks(&tracks, fallback_reset))
+            }
+            Some(Err(err)) => {
+                if let Some(metric) =
+                    status.and_then(|s| parse_weekly_status_metric(s, fallback_reset.clone()))
+                {
+                    return Ok(vec![metric]);
+                }
+                Err(err)
+            }
+            None => {
+                if let Some(metric) =
+                    status.and_then(|s| parse_weekly_status_metric(s, fallback_reset))
+                {
+                    return Ok(vec![metric]);
+                }
+                anyhow::bail!("Cursor weekly plan usage had no usable included quota")
+            }
+        };
+    }
+
+    let usage = usage.ok_or_else(|| anyhow::anyhow!("Cursor GetCurrentPeriodUsage unavailable"))?;
+    let tracks = parse_plan_tracks(usage, plan)?;
+    Ok(metrics_from_tracks(&tracks, None))
+}
+
+fn map_merged_weekly_metrics(
+    usage: Option<&Value>,
+    plan_info: &ParsedPlanInfo,
+    plan: Option<&Value>,
+    status: Option<&Value>,
+) -> Result<Vec<UsageMetric>> {
+    let fallback_reset = plan_info
+        .included_reset_at
+        .clone()
+        .or_else(|| usage.and_then(|u| billing_reset_iso(u.get("billingCycleEnd"))))
+        .or_else(|| {
+            billing_reset_iso(plan.and_then(|value| value.pointer("/planInfo/billingCycleEnd")))
+        })
+        .or_else(|| status.and_then(weekly_status_reset_iso));
+
+    if let Some(usage) = usage {
+        if let Some(plan_usage) = usage.get("planUsage").filter(|v| v.is_object()) {
+            if let Some((used_percent, remaining_percent)) =
+                percent_field(plan_usage, "totalPercentUsed")
+            {
+                return Ok(vec![UsageMetric {
+                    label: "Weekly".into(),
+                    used_percent,
+                    remaining_percent,
+                    remaining_label: None,
+                    resets_at: fallback_reset,
+                }]);
+            }
         }
     }
+
+    if let Some(metric) = status.and_then(|s| parse_weekly_status_metric(s, fallback_reset.clone()))
+    {
+        return Ok(vec![metric]);
+    }
+
+    if let Some(usage) = usage {
+        let tracks = parse_plan_tracks(usage, plan)?;
+        if tracks.api.is_none() {
+            if let Some(window) = tracks.total.as_ref().or(tracks.auto.as_ref()) {
+                return Ok(vec![metric_from_window("Weekly", window, fallback_reset)]);
+            }
+        }
+        return Ok(metrics_from_tracks(&tracks, fallback_reset));
+    }
+
+    anyhow::bail!("Cursor weekly plan usage had no usable included quota")
+}
+
+fn json_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn weekly_status_reset_iso(status: &Value) -> Option<String> {
+    billing_reset_iso(status.pointer("/weeklyIncludedUsage/resetsAt"))
+}
+
+fn parse_weekly_status_metric(
+    status: &Value,
+    fallback_reset_at: Option<String>,
+) -> Option<UsageMetric> {
+    let weekly = status.get("weeklyIncludedUsage")?;
+    let used_cents = weekly
+        .get("usedCents")
+        .and_then(json_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    let budget_cents = weekly
+        .get("budgetCents")
+        .and_then(json_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let (used_percent, remaining_percent) =
+        round_pair((used_cents / budget_cents * 100.0).min(100.0));
+    let resets_at = billing_reset_iso(weekly.get("resetsAt")).or(fallback_reset_at);
+    Some(UsageMetric {
+        label: "Weekly".into(),
+        used_percent,
+        remaining_percent,
+        remaining_label: None,
+        resets_at,
+    })
 }
 
 fn sand_reset_iso(value: Option<&Value>) -> Option<String> {
@@ -401,8 +645,10 @@ fn plan_http_client() -> Result<reqwest::Client> {
     // that reject rustls on some networks (#1250). The one sanctioned
     // native-TLS builder lives in `crate::cursor`; everything else in the
     // workspace stays on rustls through `tokscale_core::http`.
+    // Never follow redirects so Cursor session cookies cannot be sent cross-domain.
     crate::cursor::cursor_http_client_builder()
         .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("Failed to build Cursor plan HTTP client")
 }
@@ -829,6 +1075,75 @@ async fn connect_post(
         .send()
         .await
         .with_context(|| format!("Cursor {label} request failed"))?;
+    parse_cursor_response(response, label).await
+}
+
+async fn dashboard_get_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    auth: &LocalCursorAuth,
+    access_token: &mut String,
+    label: &str,
+) -> Result<Value> {
+    match dashboard_get(client, url, access_token, label).await {
+        Err(error)
+            if error.downcast_ref::<CursorAuthRejected>().is_some()
+                && auth.refresh_token.is_some() =>
+        {
+            let rejected = access_token.clone();
+            *access_token = refreshed_bearer(auth, Utc::now().timestamp(), Some(&rejected)).await?;
+            dashboard_get(client, url, access_token, label).await
+        }
+        result => result,
+    }
+}
+
+async fn dashboard_get(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+    label: &str,
+) -> Result<Value> {
+    let session_cookie = session_cookie_from_access_token(access_token)?;
+    let mut cookie_header = reqwest::header::HeaderValue::from_str(&format!(
+        "WorkosCursorSessionToken={session_cookie}"
+    ))
+    .context("Invalid Cursor session cookie header")?;
+    cookie_header.set_sensitive(true);
+    let response = client
+        .get(url)
+        .header(reqwest::header::ORIGIN, "https://cursor.com")
+        .header(reqwest::header::REFERER, "https://cursor.com/dashboard")
+        .header(reqwest::header::COOKIE, cookie_header)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        )
+        .send()
+        .await
+        .with_context(|| format!("Cursor {label} request failed"))?;
+    parse_cursor_response(response, label).await
+}
+
+fn session_cookie_from_access_token(access_token: &str) -> Result<String> {
+    if let Ok(token) = crate::cursor::session_token_from_access_token(access_token) {
+        return Ok(token);
+    }
+    if let Some(sub) = jwt_subject(access_token) {
+        if let Some(user_id) = sub.rsplit('|').next().map(str::trim).filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }) {
+            return Ok(format!("{user_id}%3A%3A{access_token}"));
+        }
+    }
+    anyhow::bail!("Cannot derive Cursor session cookie from access token")
+}
+
+async fn parse_cursor_response(response: reqwest::Response, label: &str) -> Result<Value> {
     let status = response.status();
     let body = response
         .text()
@@ -1626,5 +1941,301 @@ mod tests {
             1000
         )
         .is_none());
+    }
+
+    #[test]
+    fn parse_plan_info_recognizes_numeric_weekly_and_is_merged() {
+        let numeric = json!({
+            "isMerged": true,
+            "planInfo": {
+                "planName": "Plus",
+                "includedUsagePeriod": 2,
+                "includedUsageResetsAt": "2026-12-02T09:45:29.810Z"
+            }
+        });
+        let info = parse_plan_info(Some(&numeric));
+        assert_eq!(info.plan_name.as_deref(), Some("Plus"));
+        assert!(info.weekly_included);
+        assert!(info.is_merged);
+        assert_eq!(
+            info.included_reset_at.as_deref(),
+            Some("2026-12-02T09:45:29.810Z")
+        );
+
+        let string_enum = json!({
+            "isMerged": false,
+            "planInfo": { "includedUsagePeriod": "2" }
+        });
+        let info = parse_plan_info(Some(&string_enum));
+        assert!(info.weekly_included);
+        assert!(!info.is_merged);
+
+        let monthly = json!({
+            "planInfo": { "includedUsagePeriod": "INCLUDED_USAGE_PERIOD_MONTHLY" }
+        });
+        let info = parse_plan_info(Some(&monthly));
+        assert!(!info.weekly_included);
+        assert!(!info.is_merged);
+    }
+
+    #[test]
+    fn merged_weekly_plan_prefers_total_percent_used_as_weekly_metric() {
+        let usage = json!({
+            "billingCycleEnd": "2026-12-02T09:47:13.442Z",
+            "planUsage": {
+                "totalPercentUsed": 50.985915492957744,
+                "autoPercentUsed": 50.985915492957744
+            }
+        });
+        let plan = json!({
+            "isMerged": true,
+            "planInfo": {
+                "planName": "Premium",
+                "includedUsagePeriod": "INCLUDED_USAGE_PERIOD_WEEKLY",
+                "includedUsageResetsAt": "2026-12-02T09:47:13.442Z"
+            }
+        });
+        let status = json!({
+            "weeklyIncludedUsage": {
+                "usedCents": 100,
+                "budgetCents": 1000
+            }
+        });
+
+        assert!(!should_fetch_usage_status_v2(
+            Some(&usage),
+            &parse_plan_info(Some(&plan)),
+            None
+        ));
+
+        let metrics =
+            map_cursor_metrics_with_status(Some(&usage), Some(&plan), None, Some(&status)).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Weekly");
+        assert!((metrics[0].used_percent - 50.99).abs() < 1e-9);
+        assert!((metrics[0].remaining_percent - 49.01).abs() < 1e-9);
+        assert_eq!(
+            metrics[0].resets_at.as_deref(),
+            Some("2026-12-02T09:47:13.442Z")
+        );
+    }
+
+    #[test]
+    fn merged_weekly_plan_falls_back_to_usage_status_cents_and_clamps_overage() {
+        let usage = json!({
+            "planUsage": { "autoPercentUsed": 0.0, "apiPercentUsed": 0.0 }
+        });
+        let plan = json!({
+            "isMerged": true,
+            "planInfo": {
+                "planName": "Plus",
+                "includedUsagePeriod": 2
+            }
+        });
+        let status = json!({
+            "weeklyIncludedUsage": {
+                "usedCents": "1042",
+                "budgetCents": 1040,
+                "resetsAt": "2026-12-02T09:45:29.810Z"
+            }
+        });
+
+        assert!(should_fetch_usage_status_v2(
+            Some(&usage),
+            &parse_plan_info(Some(&plan)),
+            None
+        ));
+
+        let metrics =
+            map_cursor_metrics_with_status(Some(&usage), Some(&plan), None, Some(&status)).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Weekly");
+        assert_eq!(metrics[0].used_percent, 100.0);
+        assert_eq!(metrics[0].remaining_percent, 0.0);
+        assert_eq!(
+            metrics[0].resets_at.as_deref(),
+            Some("2026-12-02T09:45:29.810Z")
+        );
+    }
+
+    #[test]
+    fn weekly_plan_with_empty_plan_usage_falls_back_to_usage_status() {
+        let usage = json!({ "planUsage": {} });
+        let plan = json!({
+            "planInfo": {
+                "planName": "Plus",
+                "includedUsagePeriod": "INCLUDED_USAGE_PERIOD_WEEKLY"
+            }
+        });
+        let status = json!({
+            "weeklyIncludedUsage": {
+                "usedCents": 2353,
+                "budgetCents": 4615,
+                "resetsAt": "2026-12-02T09:47:13.442Z"
+            }
+        });
+
+        assert!(should_fetch_usage_status_v2(
+            Some(&usage),
+            &parse_plan_info(Some(&plan)),
+            None
+        ));
+
+        let metrics =
+            map_cursor_metrics_with_status(Some(&usage), Some(&plan), None, Some(&status)).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Weekly");
+        assert!((metrics[0].used_percent - 50.99).abs() < 1e-9);
+        assert!((metrics[0].remaining_percent - 49.01).abs() < 1e-9);
+        assert_eq!(
+            metrics[0].resets_at.as_deref(),
+            Some("2026-12-02T09:47:13.442Z")
+        );
+    }
+
+    #[test]
+    fn disabled_merged_plan_does_not_fetch_or_emit_usage_status() {
+        let usage = json!({ "enabled": false, "planUsage": {} });
+        let plan = json!({
+            "isMerged": true,
+            "planInfo": { "includedUsagePeriod": 2 }
+        });
+        let status = json!({
+            "weeklyIncludedUsage": {
+                "usedCents": 100,
+                "budgetCents": 1000
+            }
+        });
+
+        assert!(!should_fetch_usage_status_v2(
+            Some(&usage),
+            &parse_plan_info(Some(&plan)),
+            None
+        ));
+        assert!(
+            map_cursor_metrics_with_status(Some(&usage), Some(&plan), None, Some(&status)).is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_weekly_status_values_are_rejected() {
+        for status in [
+            json!({}),
+            json!({ "weeklyIncludedUsage": { "usedCents": -1, "budgetCents": 100 } }),
+            json!({ "weeklyIncludedUsage": { "usedCents": 10, "budgetCents": 0 } }),
+            json!({ "weeklyIncludedUsage": { "usedCents": "bad", "budgetCents": 100 } }),
+        ] {
+            assert!(parse_weekly_status_metric(&status, None).is_none());
+        }
+    }
+
+    #[test]
+    fn dashboard_get_retries_with_refreshed_cookie_and_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let refresh = "synthetic-dashboard-refresh";
+        let old = auth_with_subject(Some(4_000_000_000), "auth0|user_old", Some(refresh), None);
+        let successor =
+            auth_with_subject(Some(5_000_000_000), "auth0|user_new", None, None).access_token;
+        lock_refreshed_auth().insert(
+            refresh_key(refresh),
+            RefreshedCursorAuth {
+                access_token: successor.clone(),
+                refresh_token: "synthetic-next-dashboard-refresh".into(),
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_thread = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let mut calls = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf).to_string();
+                let path = raw.split_whitespace().nth(1).unwrap_or("/");
+                captured_thread.lock().unwrap().push(raw.clone());
+                calls += 1;
+                let response = if path == "/redirect" {
+                    b"HTTP/1.1 302 Found\r\nLocation: https://grok.com/dashboard\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                } else if calls == 1 {
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        .to_vec()
+                } else {
+                    let body = serde_json::json!({
+                        "weeklyIncludedUsage": {
+                            "usedCents": 500,
+                            "budgetCents": 1000
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .into_bytes()
+                };
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        let base = format!("http://{addr}");
+
+        let client = plan_http_client().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut access = old.access_token.clone();
+        let value = runtime
+            .block_on(dashboard_get_with_retry(
+                &client,
+                &format!("{base}/api/dashboard/v2/usage-status?scope=user"),
+                &old,
+                &mut access,
+                "v2/usage-status",
+            ))
+            .unwrap();
+        assert_eq!(access, successor);
+        assert_eq!(value["weeklyIncludedUsage"]["usedCents"], 500);
+
+        let redirect_err = runtime
+            .block_on(dashboard_get(
+                &client,
+                &format!("{base}/redirect"),
+                &access,
+                "v2/usage-status",
+            ))
+            .unwrap_err();
+        assert!(redirect_err.to_string().contains("302"));
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains(&format!(
+            "WorkosCursorSessionToken=user_old%3A%3A{}",
+            old.access_token
+        )));
+        assert!(requests[1].contains(&format!(
+            "WorkosCursorSessionToken=user_new%3A%3A{successor}"
+        )));
+        assert!(requests[1]
+            .to_ascii_lowercase()
+            .contains("origin: https://cursor.com"));
+        assert!(requests[1]
+            .to_ascii_lowercase()
+            .contains("referer: https://cursor.com/dashboard"));
     }
 }
