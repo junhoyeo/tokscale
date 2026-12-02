@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { unstable_cache } from "next/cache";
 import { db, users, submissions, dailyBreakdown } from "@/lib/db";
-import { eq, desc, sql, and, gte } from "drizzle-orm";
+import { eq, desc, sql, and, gte, lte } from "drizzle-orm";
 import {
   AmbiguousUsernameError,
   USERNAME_LOOKUP_LIMIT,
@@ -10,8 +10,16 @@ import {
   usernameEqualsIgnoreCase,
 } from "@/lib/db/usernameLookup";
 import { buildSubmissionFreshness } from "@/lib/submissionFreshness";
+import { getPeriodSubmissionStats } from "@/lib/db/submissionDailyCounts";
 import { calculateIntensity } from "@/lib/utils";
-import { PROFILE_PERIODS, getProfileDateRange, type ProfilePeriod } from "@/lib/reportingPeriods";
+import {
+  PROFILE_PERIODS,
+  getProfileDateRange,
+  profilePeriodSearch,
+  type ProfilePeriod,
+  type ReportDateRange,
+} from "@/lib/reportingPeriods";
+import { parseProfileCustomRange } from "@/lib/profileCustomRange";
 
 const LEGACY_CLIENT_ALIASES: Record<string, string> = { kilocode: "kilo" };
 function normalizeClientId(id: string): string {
@@ -35,10 +43,26 @@ function getUtcToday(now: Date): Date {
   );
 }
 
-function parseProfilePeriod(value: string | null): ProfilePeriod {
-  return PROFILE_PERIODS.includes(value as ProfilePeriod)
-    ? (value as ProfilePeriod)
-    : "all";
+/**
+ * `?period=&from=&to=` to the window a profile shows. A custom period without
+ * a usable `from <= to` pair, or one longer than `MAX_PROFILE_RANGE_DAYS`,
+ * falls back to lifetime.
+ */
+export function parseProfileWindow(
+  period: string | null | undefined,
+  from: string | null | undefined,
+  to: string | null | undefined,
+): { period: ProfilePeriod; customRange: ReportDateRange | null } {
+  if (!PROFILE_PERIODS.includes(period as ProfilePeriod)) {
+    return { period: "all", customRange: null };
+  }
+  if (period !== "custom") {
+    return { period: period as ProfilePeriod, customRange: null };
+  }
+  const { range } = parseProfileCustomRange(from, to);
+  return range
+    ? { period: "custom", customRange: range }
+    : { period: "all", customRange: null };
 }
 
 const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -112,15 +136,20 @@ export async function getPublicProfileResponse(
   try {
     const { username } = await params;
     const { searchParams } = new URL(request.url);
-    const period = parseProfilePeriod(searchParams.get("period"));
+    const { period, customRange } = parseProfileWindow(
+      searchParams.get("period"),
+      searchParams.get("from"),
+      searchParams.get("to"),
+    );
     // One clock reading for the whole request, so a UTC midnight crossed
     // mid-request cannot put the query and the window on different days.
     // The window a period request draws ends on the anchor, which is only known
     // once the stats query returns. The anchor can only move *forward* of UTC
     // today, so a window measured back from UTC today starts on or before the
     // real one — fetching from there is a superset that `scopedContributions`
-    // trims to the anchored window.
-    const rankingRange = getProfileDateRange(period, now);
+    // trims to the anchored window. A custom window is its own dates for both
+    // the rank and the personal totals.
+    const rankingRange = getProfileDateRange(period, now, customRange);
     const periodFetchStart = rankingRange?.start;
 
     // Find user
@@ -142,21 +171,22 @@ export async function getPublicProfileResponse(
     }
 
     if (username !== user.username) {
-      const canonicalUrl = new URL(`/api/users/${user.username}`, request.url);
-      if (period !== "all") {
-        canonicalUrl.searchParams.set("period", period);
-      }
+      const canonicalUrl = new URL(
+        `/api/users/${user.username}${profilePeriodSearch(period, customRange)}`,
+        request.url,
+      );
       return NextResponse.redirect(canonicalUrl, 308);
     }
 
-    // Deliberately unbounded above: `submissions.dateEnd` is
+    // Preset windows are deliberately unbounded above: `submissions.dateEnd` is
     // `MAX(dailyBreakdown.date)`, so the anchor already dominates every row this
     // user has and an upper bound could only ever drop the newest day of an
-    // owner whose calendar runs ahead of UTC.
+    // owner whose calendar runs ahead of UTC. A custom window names its last day.
     const dailyBreakdownFilter = periodFetchStart
       ? and(
           eq(submissions.userId, user.id),
           gte(dailyBreakdown.date, periodFetchStart),
+          customRange ? lte(dailyBreakdown.date, customRange.end) : undefined,
         )
       : eq(submissions.userId, user.id);
 
@@ -191,6 +221,7 @@ export async function getPublicProfileResponse(
 
         db
           .select({
+            id: submissions.id,
             sourcesUsed: submissions.sourcesUsed,
             modelsUsed: submissions.modelsUsed,
             updatedAt: submissions.updatedAt,
@@ -257,6 +288,7 @@ export async function getPublicProfileResponse(
     const periodRange = getProfileDateRange(
       period,
       period === "this-month" || period === "last-month" ? now : rangeAnchor,
+      customRange,
     );
     if (period === "this-month" && periodRange) {
       const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0));
@@ -271,49 +303,58 @@ export async function getPublicProfileResponse(
       dailyData.some(
         (day) => day.date >= rankingRange.start && day.date <= rankingRange.end,
       );
-    const scopedRankResult = rankingRange
-      ? hasPeriodRows
-        ? await unstable_cache(
-            () =>
-              db.execute<{ rank: number }>(sql`
-                WITH user_totals AS (
-                  SELECT
-                    s.user_id,
-                    u.username,
-                    SUM(d.tokens) as total_tokens,
-                    SUM(CAST(d.cost AS DECIMAL(18,4))) as total_cost
-                  FROM daily_breakdown d
-                  INNER JOIN submissions s ON d.submission_id = s.id
-                  INNER JOIN users u ON u.id = s.user_id
-                  WHERE u.leaderboard_hidden = false
-                    AND d.date >= ${rankingRange.start}
-                    AND d.date <= ${rankingRange.end}
-                  GROUP BY s.user_id, u.username
-                ),
-                ranked AS (
-                  SELECT
-                    user_id,
-                    ROW_NUMBER() OVER (ORDER BY total_tokens DESC, total_cost DESC, LOWER(username) ASC, user_id ASC) as rank
-                  FROM user_totals
-                )
-                SELECT rank FROM ranked WHERE user_id = ${user.id}
-              `),
-            [
-              "profile-period-rank",
-              user.id,
-              rankingRange.start,
-              rankingRange.end,
-            ],
-            {
-              revalidate: 60,
-              tags: [
-                "leaderboard",
-                `user:${normalizeUsernameCacheKey(user.username)}`,
+    const [scopedRankResult, periodSubmissionStats] = await Promise.all([
+      rankingRange
+        ? hasPeriodRows
+          ? unstable_cache(
+              () =>
+                db.execute<{ rank: number }>(sql`
+                  WITH user_totals AS (
+                    SELECT
+                      s.user_id,
+                      u.username,
+                      SUM(d.tokens) as total_tokens,
+                      SUM(CAST(d.cost AS DECIMAL(18,4))) as total_cost
+                    FROM daily_breakdown d
+                    INNER JOIN submissions s ON d.submission_id = s.id
+                    INNER JOIN users u ON u.id = s.user_id
+                    WHERE u.leaderboard_hidden = false
+                      AND d.date >= ${rankingRange.start}
+                      AND d.date <= ${rankingRange.end}
+                    GROUP BY s.user_id, u.username
+                  ),
+                  ranked AS (
+                    SELECT
+                      user_id,
+                      ROW_NUMBER() OVER (ORDER BY total_tokens DESC, total_cost DESC, LOWER(username) ASC, user_id ASC) as rank
+                    FROM user_totals
+                  )
+                  SELECT rank FROM ranked WHERE user_id = ${user.id}
+                `),
+              [
+                "profile-period-rank",
+                user.id,
+                rankingRange.start,
+                rankingRange.end,
               ],
-            },
-          )()
-        : []
-      : rankResult;
+              {
+                revalidate: 60,
+                tags: [
+                  "leaderboard",
+                  `user:${normalizeUsernameCacheKey(user.username)}`,
+                ],
+              },
+            )()
+          : Promise.resolve([])
+        : Promise.resolve(rankResult),
+      rankingRange && latestSubmission?.id
+        ? getPeriodSubmissionStats(
+            latestSubmission.id,
+            rankingRange.start,
+            rankingRange.end,
+          )
+        : Promise.resolve(null),
+    ]);
     const rank =
       Number(
         (scopedRankResult as unknown as { rank: number }[])[0]?.rank,
@@ -737,6 +778,13 @@ export async function getPublicProfileResponse(
           ? periodTotals.reasoningTokens
           : Number(stats?.reasoningTokens) || 0,
         submissionCount: Number(stats?.submissionCount) || 0,
+        ...(isPeriodFiltered && periodSubmissionStats !== null
+          ? {
+              periodSubmissionCount: periodSubmissionStats.count,
+              submissionTrackingStartDate:
+                periodSubmissionStats.trackingStartDate,
+            }
+          : {}),
         activeDays,
         // Session count is only stored at submission level, so hide it for rolling ranges.
         sessionCount: isPeriodFiltered ? 0 : Number(stats?.sessionCount) || 0,
@@ -790,13 +838,14 @@ export type PublicProfilePageResult =
 export async function loadPublicProfileForPage(
   username: string,
   period: PublicProfilePeriod,
+  customRange: ReportDateRange | null = null,
 ): Promise<PublicProfilePageResult> {
   const now = new Date();
   const utcDateKey =
     period === "all" ? "all" : toUtcDateString(getUtcToday(now));
   const load = unstable_cache(
     async (): Promise<PublicProfilePageResult> => {
-      const query = period === "all" ? "" : `?period=${period}`;
+      const query = profilePeriodSearch(period, customRange);
       const response = await getPublicProfileResponse(
         new Request(
           `http://tokscale.internal/api/users/${encodeURIComponent(username)}${query}`,
@@ -818,7 +867,13 @@ export async function loadPublicProfileForPage(
 
       return { data: await response.json(), kind: "data" };
     },
-    ["public-profile-page", username, period, utcDateKey],
+    [
+      "public-profile-page",
+      username,
+      period,
+      utcDateKey,
+      ...(customRange ? [customRange.start, customRange.end] : []),
+    ],
     {
       revalidate: 60,
       tags: [`user:${normalizeUsernameCacheKey(username)}`],

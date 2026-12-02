@@ -731,6 +731,9 @@ fn main() -> Result<()> {
     use std::io::IsTerminal;
 
     let cli = Cli::parse();
+    if cli.debug {
+        tokscale_core::enable_codex_usage_debug();
+    }
     if cli.offline {
         validate_offline_command(cli.command.as_ref())?;
         tokscale_core::network::go_offline();
@@ -3317,6 +3320,11 @@ fn run_models_report(
             Some(range) => format!("Token Usage Report by Model ({})", range),
             None => "Token Usage Report by Model".to_string(),
         };
+        append_report_message_counts(
+            &mut table,
+            report.entries.iter().map(|e| e.message_count),
+            i64::from(report.total_messages),
+        );
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
@@ -3382,6 +3390,11 @@ fn run_monthly_report(
         .block_on(async { get_monthly_report_v2(context.report_options(GroupBy::default())).await })
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut report = report;
+    let total_messages: i64 = report
+        .entries
+        .iter()
+        .map(|entry| i64::from(entry.message_count))
+        .sum();
     if hide_zero {
         // Display-only filter: totals still include the hidden rows.
         report.entries.retain(|e| {
@@ -3651,6 +3664,11 @@ fn run_monthly_report(
             Some(range) => format!("Monthly Token Usage Report ({})", range),
             None => "Monthly Token Usage Report".to_string(),
         };
+        append_report_message_counts(
+            &mut table,
+            report.entries.iter().map(|e| e.message_count),
+            total_messages,
+        );
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
@@ -3669,6 +3687,34 @@ fn run_monthly_report(
     }
 
     Ok(())
+}
+
+fn append_report_message_counts(
+    table: &mut comfy_table::Table,
+    counts: impl Iterator<Item = i32>,
+    total: i64,
+) {
+    use comfy_table::{Cell, CellAlignment, Color};
+
+    let Some(mut header) = table.header().cloned() else {
+        return;
+    };
+    header.add_cell(Cell::new("Msgs").fg(Color::Cyan));
+    table.set_header(header);
+
+    // Both tables render one row per entry, followed by the total row.
+    let mut rows = table.row_iter_mut();
+    let Some(total_row) = rows.next_back() else {
+        return;
+    };
+    for (row, count) in rows.zip(counts) {
+        row.add_cell(Cell::new(count).set_alignment(CellAlignment::Right));
+    }
+    total_row.add_cell(
+        Cell::new(total)
+            .fg(Color::Yellow)
+            .set_alignment(CellAlignment::Right),
+    );
 }
 
 fn run_hourly_report(
@@ -4916,13 +4962,38 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     }
                 }
             }
+            if client == ClientId::DevinCli {
+                let mut devin_cli_candidates = Vec::new();
+                if let Some(cli_dir) = Path::new(&sessions_path).parent() {
+                    devin_cli_candidates.push(cli_dir.join("sessions"));
+                }
+                for root in
+                    tokscale_core::scanner::devin_cli_additional_roots(&home_dir_str, use_env_roots)
+                {
+                    devin_cli_candidates.push(root.join("sessions"));
+                    devin_cli_candidates.push(root.join("sessions.db"));
+                }
+                for candidate in devin_cli_candidates {
+                    let path_str = candidate.to_string_lossy().to_string();
+                    if path_str != sessions_path
+                        && !additional_paths.iter().any(|p| p.path == path_str)
+                    {
+                        additional_paths.push(AdditionalPath {
+                            path: path_str,
+                            exists: candidate.exists(),
+                        });
+                    }
+                }
+            }
             if client == ClientId::DevinDesktop {
                 for root in tokscale_core::scanner::devin_desktop_additional_roots(
                     &home_dir_str,
                     use_env_roots,
                 ) {
                     let path_str = root.to_string_lossy().to_string();
-                    if !additional_paths.iter().any(|p| p.path == path_str) {
+                    if path_str != sessions_path
+                        && !additional_paths.iter().any(|p| p.path == path_str)
+                    {
                         additional_paths.push(AdditionalPath {
                             path: path_str,
                             exists: root.exists(),
@@ -5370,6 +5441,10 @@ const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 2;
 // to the server-provided usage timestamp. The receiver replaces the complete
 // Amp daily layout at this generation, preserving lifetime totals.
 const AMP_SUBMISSION_PARSER_VERSION: u32 = 2;
+// Goose v2 dates each recorded call by its usage-ledger timestamp instead of
+// the session's creation day. Tokens only move between days, so the receiver
+// replaces the complete Goose daily layout at this generation.
+const GOOSE_SUBMISSION_PARSER_VERSION: u32 = 2;
 // The receiver admits the MiMo CLI/desktop split atomically only when both
 // selected surfaces declare this generation and cover the credited history.
 // This is a submission contract, independent of the on-disk parser cache version.
@@ -5806,6 +5881,7 @@ fn submit_scan_scope(
                 "copilot" => COPILOT_SUBMISSION_PARSER_VERSION,
                 "cursor" => CURSOR_SUBMISSION_PARSER_VERSION,
                 "devin-cli" => DEVIN_CLI_SUBMISSION_PARSER_VERSION,
+                "goose" => GOOSE_SUBMISSION_PARSER_VERSION,
                 "micode" | "micode-desktop" => MICODE_SUBMISSION_PARSER_VERSION,
                 _ => SUBMISSION_PARSER_VERSION,
             };
@@ -10723,6 +10799,24 @@ mod tests {
         let scope = submit_scan_scope(Some(&clients), true, true).expect("droid scope");
 
         assert_eq!(scope.parser_versions.get("droid"), Some(&1));
+    }
+
+    /// Goose generation 2 moves recorded calls from the session's creation day
+    /// to their usage-ledger day. The receiver replaces the Goose daily layout
+    /// only from a full snapshot at that generation, so even a date-bounded
+    /// submit must declare it and ship Goose complete.
+    #[test]
+    fn submit_scan_scope_declares_goose_generation_and_full_history() {
+        let clients = vec!["codex".to_string(), "goose".to_string()];
+        for full_history in [true, false] {
+            let scope = submit_scan_scope(Some(&clients), full_history, true).expect("scope");
+            assert_eq!(
+                scope.parser_versions.get("goose"),
+                Some(&GOOSE_SUBMISSION_PARSER_VERSION)
+            );
+            assert!(scope.full_history_clients.contains(&"goose".to_string()));
+        }
+        assert_eq!(GOOSE_SUBMISSION_PARSER_VERSION, 2);
     }
 
     /// The receiver registers generation 2 for the whole Antigravity family

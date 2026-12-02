@@ -5,11 +5,18 @@
 //! - macOS: `~/Library/Application Support/goose/sessions/sessions.db`
 //! - Legacy Block/goose: `~/.local/share/Block/goose/sessions/sessions.db`
 //! - Custom: `$GOOSE_PATH_ROOT/data/sessions/sessions.db`
+//!
+//! When `usage_ledger` exists, dated rows are dated by `created_timestamp`.
+//! Carried-forward and other uncovered totals stay on `sessions.created_at`.
+//! Both tables are read from one SQLite snapshot.
 
-use super::utils::{resolved_provider, sqlite_for_each_row, timestamp_secs_to_ms};
+use super::utils::{
+    open_readonly_sqlite_snapshot, resolved_provider, sqlite_for_each_row_on, timestamp_secs_to_ms,
+};
 use super::UnifiedMessage;
 use crate::TokenBreakdown;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +53,10 @@ fn parse_created_at(s: &str) -> f64 {
 }
 
 pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
+    let Some(conn) = open_readonly_sqlite_snapshot(db_path) else {
+        return Vec::new();
+    };
+
     let query = r#"
         SELECT
             id,
@@ -62,9 +73,93 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         WHERE model_config_json IS NOT NULL
           AND TRIM(model_config_json) != ''
     "#;
+    let ledger_query = r#"
+        SELECT l.id, l.session_id, l.created_timestamp, l.model,
+               l.input_tokens, l.output_tokens, l.total_tokens,
+               s.model_config_json, s.provider_name, l.cost_source
+        FROM usage_ledger l
+        JOIN sessions s ON s.id = l.session_id
+        WHERE s.model_config_json IS NOT NULL AND TRIM(s.model_config_json) != ''
+          AND (COALESCE(l.input_tokens, 0) != 0
+            OR COALESCE(l.output_tokens, 0) != 0
+            OR COALESCE(l.total_tokens, 0) != 0)
+    "#;
 
     let mut messages = Vec::new();
-    sqlite_for_each_row(db_path, query, Some("Goose session"), &mut |row| {
+    let mut ledger_all: HashMap<String, (i64, i64, i64)> = HashMap::new();
+    let mut ledger_dated: HashMap<String, (i64, i64, i64)> = HashMap::new();
+
+    let ledger_scan = sqlite_for_each_row_on(&conn, db_path, ledger_query, None, &mut |row| {
+        let ledger_id: i64 = row.get(0)?;
+        let session_id: String = row.get(1)?;
+        let created_timestamp: i64 = row.get(2)?;
+        let ledger_model: Option<String> = row.get(3)?;
+        let input = row.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0);
+        let output = row.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0);
+        let total = row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0);
+        let model_config_json: Option<String> = row.get(7)?;
+        let provider_name: Option<String> = row.get(8)?;
+        let cost_source: Option<String> = row.get(9)?;
+
+        let entry = ledger_all.entry(session_id.clone()).or_insert((0, 0, 0));
+        entry.0 = entry.0.saturating_add(input);
+        entry.1 = entry.1.saturating_add(output);
+        entry.2 = entry.2.saturating_add(total);
+
+        let dated = created_timestamp > 0 && cost_source.as_deref() != Some("carried_forward");
+        if !dated {
+            return Ok(());
+        }
+
+        let Some(model_id) = ledger_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+            .or_else(|| model_config_json.as_deref().and_then(parse_model_config))
+        else {
+            return Ok(());
+        };
+
+        let entry = ledger_dated.entry(session_id.clone()).or_insert((0, 0, 0));
+        entry.0 = entry.0.saturating_add(input);
+        entry.1 = entry.1.saturating_add(output);
+        entry.2 = entry.2.saturating_add(total);
+
+        let billing_provider = provider_name.clone();
+        let provider = resolved_provider(provider_name, &model_id, "goose");
+        let mut msg = UnifiedMessage::new(
+            "goose",
+            model_id,
+            provider,
+            session_id.clone(),
+            timestamp_secs_to_ms(created_timestamp as f64),
+            TokenBreakdown {
+                input,
+                output,
+                cache_read: 0,
+                cache_write: 0,
+                cache_write_1h: 0,
+                reasoning: if total > input + output {
+                    (total - input - output).max(0)
+                } else {
+                    0
+                },
+            },
+            0.0,
+        )
+        .with_billing(
+            billing_provider.as_deref(),
+            super::BillingIdentityOrigin::ExplicitRecord,
+        );
+        msg.dedup_key = Some(format!("goose:{session_id}:{ledger_id}"));
+        messages.push(msg);
+        Ok(())
+    });
+
+    let subtract_ledger = ledger_scan.prepared();
+
+    sqlite_for_each_row_on(&conn, db_path, query, Some("Goose session"), &mut |row| {
         let session_id: String = row.get(0)?;
         let model_config_json: Option<String> = row.get(1)?;
         let provider_name: Option<String> = row.get(2)?;
@@ -85,18 +180,28 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
 
         let created_at_ts = parse_created_at(&created_at);
 
-        let input = accumulated_input_tokens
+        let mut input = accumulated_input_tokens
             .or(input_tokens)
             .unwrap_or(0)
             .max(0);
-        let output = accumulated_output_tokens
+        let mut output = accumulated_output_tokens
             .or(output_tokens)
             .unwrap_or(0)
             .max(0);
-        let total = accumulated_total_tokens
+        let mut total = accumulated_total_tokens
             .or(total_tokens)
             .unwrap_or(0)
             .max(0);
+
+        if subtract_ledger {
+            let (all_input, all_output, all_total) =
+                ledger_all.get(&session_id).copied().unwrap_or((0, 0, 0));
+            let (dated_input, dated_output, dated_total) =
+                ledger_dated.get(&session_id).copied().unwrap_or((0, 0, 0));
+            input = input.max(all_input).saturating_sub(dated_input);
+            output = output.max(all_output).saturating_sub(dated_output);
+            total = total.max(all_total).saturating_sub(dated_total);
+        }
 
         if input == 0 && output == 0 && total == 0 {
             return Ok(());
@@ -143,6 +248,77 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::{params, Connection};
+    use std::path::Path;
+
+    const MODEL_JSON: &str = r#"{"model_name":"claude-sonnet-4-20250514","context_limit":200000}"#;
+    const SESSION_TS: &str = "2026-07-01T12:34:56Z";
+    const LEDGER_TS: i64 = 1_782_950_400;
+
+    fn create_sessions_table(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, model_config_json TEXT, provider_name TEXT, created_at TEXT,
+                total_tokens INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                accumulated_total_tokens INTEGER, accumulated_input_tokens INTEGER,
+                accumulated_output_tokens INTEGER
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn create_goose_db(path: &Path) -> Connection {
+        let conn = create_sessions_table(path);
+        conn.execute_batch(
+            "CREATE TABLE usage_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT, created_timestamp INTEGER, model TEXT,
+                input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+                cost_source TEXT
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_session(conn: &Connection, id: &str, input: i64, output: i64, total: i64) {
+        conn.execute(
+            "INSERT INTO sessions (
+                id, model_config_json, provider_name, created_at,
+                total_tokens, input_tokens, output_tokens,
+                accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens
+            ) VALUES (?1, ?2, 'anthropic', ?3, ?4, ?5, ?6, ?4, ?5, ?6)",
+            params![id, MODEL_JSON, SESSION_TS, total, input, output],
+        )
+        .unwrap();
+    }
+
+    fn insert_ledger(
+        conn: &Connection,
+        session_id: &str,
+        input: i64,
+        output: i64,
+        total: i64,
+        cost_source: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO usage_ledger (
+                session_id, created_timestamp, model,
+                input_tokens, output_tokens, total_tokens, cost_source
+            ) VALUES (?1, ?2, 'claude-sonnet-4-20250514', ?3, ?4, ?5, ?6)",
+            params![session_id, LEDGER_TS, input, output, total, cost_source],
+        )
+        .unwrap();
+    }
+
+    fn by_key<'a>(messages: &'a [UnifiedMessage], key: &str) -> &'a UnifiedMessage {
+        messages
+            .iter()
+            .find(|message| message.dedup_key.as_deref() == Some(key))
+            .unwrap()
+    }
 
     #[test]
     fn parse_goose_sqlite_returns_empty_for_missing_database() {
@@ -150,6 +326,43 @@ mod tests {
         let missing_db = temp_dir.path().join("missing.db");
 
         assert!(parse_goose_sqlite(&missing_db).is_empty());
+    }
+
+    #[test]
+    fn ledger_rows_use_their_own_timestamp_and_uncovered_totals_stay_on_created_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sessions.db");
+        let conn = create_goose_db(&db_path);
+        insert_session(&conn, "session-1", 200, 100, 300);
+        insert_ledger(&conn, "session-1", 100, 50, 150, Some("estimated"));
+        drop(conn);
+
+        let messages = parse_goose_sqlite(&db_path);
+        let dated = by_key(&messages, "goose:session-1:1");
+        let residual = by_key(&messages, "session-1");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(dated.timestamp, 1_782_950_400_000);
+        assert_eq!((dated.tokens.input, dated.tokens.output), (100, 50));
+        assert_eq!(residual.timestamp, 1_782_909_296_000);
+        assert_eq!((residual.tokens.input, residual.tokens.output), (100, 50));
+    }
+
+    #[test]
+    fn parse_goose_sqlite_without_usage_ledger_table_uses_session_created_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sessions.db");
+        let conn = create_sessions_table(&db_path);
+        insert_session(&conn, "session-1", 200, 100, 300);
+        drop(conn);
+
+        let messages = parse_goose_sqlite(&db_path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].dedup_key.as_deref(), Some("session-1"));
+        assert_eq!(messages[0].timestamp, 1_782_909_296_000);
+        assert_eq!(
+            (messages[0].tokens.input, messages[0].tokens.output),
+            (200, 100)
+        );
     }
 
     #[test]

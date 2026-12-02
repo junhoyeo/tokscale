@@ -606,9 +606,7 @@ pub(crate) fn is_kiro_ide_session_path(path: &Path) -> bool {
 /// (chars / 4), never measured. `messages.jsonl`'s exact schema is not
 /// documented, so each line is parsed as generic JSON and fed through the
 /// role-tolerant snapshot text collector (user/assistant/human/bot/prompt/
-/// response). Lines with no role-tagged text contribute nothing rather than
-/// being guessed at, so a session with no recognizable content is dropped
-/// instead of fabricating usage.
+/// response). Turns without text are kept only if the summary reports credits.
 fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
     let fallback_timestamp = file_modified_timestamp_ms(path);
 
@@ -677,8 +675,15 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
         context_usage_percentage: f64,
         elapsed_ms: Option<i64>,
         request_count: i32,
+        credits: f64,
     }
 
+    let has_usage = |turn: &IdeTurn| {
+        turn.credits > 0.0
+            || turn.prompt_chars > 0
+            || turn.assistant_chars > 0
+            || turn.tool_result_chars > 0
+    };
     let mut turns: Vec<IdeTurn> = Vec::new();
     let mut current_turn: Option<IdeTurn> = None;
     let mut has_structured_format = false;
@@ -763,35 +768,37 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                         }
                     }
                     "usage_summary" => {
-                        if let Some(elapsed) = payload.get("elapsedTime").and_then(|v| v.as_i64()) {
-                            if let Some(turn) = current_turn.as_mut() {
+                        if let Some(turn) = current_turn.as_mut() {
+                            if let Some(elapsed) =
+                                payload.get("elapsedTime").and_then(Value::as_i64)
+                            {
                                 turn.elapsed_ms = Some(elapsed);
                             }
-                        }
-                        // `requestIds.len()` is the per-turn request-count
-                        // signal (maps to message_count). It carries no
-                        // tokens and no credit.
-                        if let Some(request_count) = payload
-                            .get("requestIds")
-                            .and_then(|v| v.as_array())
-                            .map(|a| a.len())
-                        {
-                            if let Some(turn) = current_turn.as_mut() {
-                                turn.request_count = request_count as i32;
+                            if let Some(ids) = payload.get("requestIds").and_then(Value::as_array) {
+                                turn.request_count = ids.len() as i32;
+                            }
+                            if let Some(summaries) =
+                                payload.get("promptTurnSummaries").and_then(Value::as_array)
+                            {
+                                let credits: f64 = summaries
+                                    .iter()
+                                    .filter(|entry| {
+                                        entry.get("unit").and_then(Value::as_str) == Some("credit")
+                                    })
+                                    .filter_map(|entry| entry.get("usage").and_then(Value::as_f64))
+                                    .filter(|credit| credit.is_finite() && *credit > 0.0)
+                                    .sum();
+                                if credits.is_finite() && credits > 0.0 {
+                                    // This is a turn total, so repeated summaries replace it.
+                                    turn.credits = credits;
+                                }
                             }
                         }
                     }
                     "turn_end" => {
-                        if let Some(turn) = current_turn.as_mut() {
+                        if let Some(mut turn) = current_turn.take().filter(has_usage) {
                             turn.end_timestamp_ms = timestamp_ms;
-                        }
-                        if let Some(turn) = current_turn.take() {
-                            if turn.prompt_chars > 0
-                                || turn.assistant_chars > 0
-                                || turn.tool_result_chars > 0
-                            {
-                                turns.push(turn);
-                            }
+                            turns.push(turn);
                         }
                     }
                     _ => {}
@@ -812,11 +819,7 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
     });
 
     // Flush any in-flight structured turn
-    if let Some(turn) = current_turn.take() {
-        if turn.prompt_chars > 0 || turn.assistant_chars > 0 || turn.tool_result_chars > 0 {
-            turns.push(turn);
-        }
-    }
+    turns.extend(current_turn.filter(has_usage));
 
     if has_structured_format && !turns.is_empty() {
         // Per-turn structured output
@@ -824,7 +827,7 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
         return turns
             .into_iter()
             .enumerate()
-            .filter_map(|(index, turn)| {
+            .map(|(index, turn)| {
                 // Property 7 hybrid model: `input` is the turn's OWN new
                 // content — the user prompt bytes PLUS this turn's tool_result
                 // bytes (a tool_result is fresh input on the turn it first
@@ -841,10 +844,6 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                 };
                 let cache_read = (total_context - input).max(0);
                 let output = estimate_tokens(turn.assistant_chars);
-
-                if input + output == 0 {
-                    return None;
-                }
 
                 let duration_ms = turn.elapsed_ms.or_else(|| {
                     duration_between_ms(turn.prompt_timestamp_ms, turn.end_timestamp_ms)
@@ -883,14 +882,17 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                         cache_write_1h: 0,
                         reasoning: 0,
                     },
-                    0.0,
+                    turn.credits * CREDIT_TO_USD,
                     Some(format!("{}:ide:{}", session_id, index)),
                 );
+                if turn.credits > 0.0 {
+                    message.mark_provider_reported_cost();
+                }
                 message.message_count = turn.request_count.max(1);
                 message.is_turn_start = true;
                 message.duration_ms = duration_ms;
                 message.set_workspace(workspace_key.clone(), workspace_label.clone());
-                Some(message)
+                message
             })
             .collect();
     }
@@ -5870,6 +5872,92 @@ not valid json at all
             messages_b[0].message_count, 1,
             "message_count = 1 when requestIds absent"
         );
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_prices_structured_turn_credits_once() {
+        use crate::sessions::CostSource;
+
+        let dir = TempDir::new().unwrap();
+        let mut records = String::new();
+        let credit_summaries = [
+            serde_json::json!([{"unit": "credit", "usage": 1}]),
+            serde_json::json!([
+                {"unit": "credit", "usage": 1},
+                {"unit": "credit", "usage": 2},
+                {"unit": "tokens", "usage": 100},
+                {"unit": "credit", "usage": -1},
+                {"unit": "credit", "usage": "invalid"}
+            ]),
+            Value::Null,
+        ];
+        for summaries in credit_summaries {
+            let summary = serde_json::json!({
+                "type": "usage_summary",
+                "requestIds": ["request"],
+                "promptTurnSummaries": summaries
+            });
+            for payload in [
+                serde_json::json!({"type": "user", "content": "A short prompt"}),
+                serde_json::json!({"type": "assistant", "content": "A short reply"}),
+                summary.clone(),
+                summary,
+                serde_json::json!({"type": "turn_end"}),
+            ] {
+                records.push_str(&serde_json::json!({"payload": payload}).to_string());
+                records.push('\n');
+            }
+        }
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_credit",
+            r#"{"id":"sess_credit","modelId":"claude-sonnet-5-5"}"#,
+            &records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), 3);
+        for (message, cost) in messages.iter().zip([0.04, 0.12, 0.0]) {
+            assert_cost_approx(message.cost, cost, "structured turn");
+            assert_eq!(message.tokens, messages[0].tokens);
+            assert_eq!(message.message_count, 1);
+        }
+        assert_eq!(messages[0].cost_source, CostSource::ProviderReported);
+        assert_eq!(messages[1].cost_source, CostSource::ProviderReported);
+        assert_eq!(messages[2].cost_source, CostSource::Unknown);
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_keeps_billed_turn_without_text() {
+        use crate::sessions::CostSource;
+
+        let dir = TempDir::new().unwrap();
+        let records = r#"{"payload":{"type":"user","content":""}}
+{"payload":{"type":"turn_end"}}
+{"payload":{"type":"user","content":""}}
+{"payload":{"type":"assistant","content":""}}
+{"payload":{"type":"usage_summary","elapsedTime":1000,"requestIds":["req-1","req-2"],"promptTurnSummaries":[{"unit":"credit","usage":1}]}}
+"#;
+        for (state, end) in [
+            ("completed", r#"{"payload":{"type":"turn_end"}}"#),
+            ("in-flight", ""),
+        ] {
+            let path = create_ide_session_files(
+                &dir,
+                "ws",
+                &format!("sess_{state}"),
+                r#"{"modelId":"claude-sonnet-5-5"}"#,
+                &format!("{records}{end}\n"),
+            );
+            let messages = parse_kiro_file(&path);
+            assert_eq!(messages.len(), 1, "{state}");
+            let message = &messages[0];
+            assert_eq!(message.tokens, TokenBreakdown::default());
+            assert_cost_approx(message.cost, 0.04, state);
+            assert_eq!(message.cost_source, CostSource::ProviderReported);
+            assert_eq!(message.message_count, 2);
+            assert_eq!(message.duration_ms, Some(1000));
+        }
     }
 
     // Unit: IDE no double count across two structured turns. Turn 1 carries a

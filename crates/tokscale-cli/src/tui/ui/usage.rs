@@ -111,12 +111,13 @@ fn status_label(app: &App) -> String {
     }
 
     let inventory = usage_inventory(&app.subscription_usage);
+    let issue_count = app.usage_issue_count();
 
     if inventory.providers == 0 && app.usage_fetch_attempted {
-        if app.usage_fetch_diagnostics.is_empty() {
+        if issue_count == 0 {
             tr(lang, MessageKey::StatusNoData).to_string()
         } else {
-            usage_issue_count_label(lang, app.usage_fetch_diagnostics.len())
+            usage_issue_count_label(lang, issue_count)
         }
     } else if inventory.providers == 0 {
         tr(lang, MessageKey::StatusNotLoaded).to_string()
@@ -137,7 +138,7 @@ fn status_label(app: &App) -> String {
                 )
             }
         };
-        if app.usage_fetch_diagnostics.is_empty() {
+        if issue_count == 0 {
             format!(
                 "{} {separator} {}",
                 providers_str,
@@ -148,7 +149,7 @@ fn status_label(app: &App) -> String {
                 "{} {separator} {} {separator} {}",
                 providers_str,
                 identity_count_label(lang, inventory.saved, inventory.managed, app.glyphs),
-                usage_issue_count_label(lang, app.usage_fetch_diagnostics.len())
+                usage_issue_count_label(lang, issue_count)
             )
         }
     }
@@ -463,28 +464,6 @@ fn action_bar_buttons(app: &App, compact: bool) -> Vec<ActionBarButton> {
             action: ClickAction::CodexStartLogin,
         },
     ];
-    // The hook is a POSIX shell command, so it can only be registered on Unix.
-    if cfg!(unix) {
-        buttons.push(ActionBarButton {
-            key: if app.is_antigravity_hook_registered() {
-                if compact {
-                    MessageKey::ActionAntigravityLinkedShort
-                } else {
-                    MessageKey::ActionAntigravityLinked
-                }
-            } else if compact {
-                MessageKey::ActionLinkAntigravityShort
-            } else {
-                MessageKey::ActionLinkAntigravity
-            },
-            kind: if app.is_antigravity_hook_registered() {
-                ButtonKind::Disabled
-            } else {
-                ButtonKind::Secondary
-            },
-            action: ClickAction::AntigravityLinkHook,
-        });
-    }
     if !app.subscription_usage.is_empty() {
         buttons.push(ActionBarButton {
             key: match (app.hide_usage_emails, compact) {
@@ -656,6 +635,17 @@ fn button_label(label: &str) -> String {
 }
 
 fn button_style(app: &App, kind: ButtonKind, selected: bool) -> Style {
+    if app.theme.uses_terminal_background() {
+        let color = match kind {
+            ButtonKind::Primary | ButtonKind::Secondary => app.theme.accent,
+            ButtonKind::Warning => Color::Yellow,
+            ButtonKind::Danger => Color::Red,
+            ButtonKind::Disabled => return Style::default().fg(app.theme.muted),
+        };
+        return Style::default()
+            .fg(color)
+            .add_modifier(Modifier::UNDERLINED);
+    }
     if selected {
         return Style::default()
             .fg(Color::White)
@@ -664,9 +654,9 @@ fn button_style(app: &App, kind: ButtonKind, selected: bool) -> Style {
     }
 
     match kind {
-        ButtonKind::Primary => Style::default()
-            .fg(app.theme.background)
-            .bg(app.theme.accent)
+        ButtonKind::Primary => app
+            .theme
+            .accent_control_style()
             .add_modifier(Modifier::BOLD),
         ButtonKind::Secondary => Style::default().fg(app.theme.accent).bg(app.theme.border),
         ButtonKind::Warning => Style::default().fg(Color::Black).bg(Color::Yellow),
@@ -1292,6 +1282,9 @@ fn usage_status_summary_lines(
 fn diagnostic_line_reserve(app: &App, max_lines: usize) -> usize {
     if app.usage_fetch_diagnostics.is_empty() {
         0
+    } else if app.usage_issue_count() == 0 {
+        // Notes render as a single line without the Diagnostics heading.
+        1.min(max_lines.saturating_sub(1))
     } else if max_lines >= 7 {
         3
     } else {
@@ -1306,6 +1299,13 @@ fn append_usage_diagnostic_lines(
     max_lines: usize,
 ) {
     if app.usage_fetch_diagnostics.is_empty() || lines.len() >= max_lines {
+        return;
+    }
+    if app.usage_issue_count() == 0 {
+        let available = max_lines - lines.len();
+        for diagnostic in visible_usage_diagnostics(&app.usage_fetch_diagnostics, available) {
+            lines.push(usage_diagnostic_line(diagnostic, width, app.glyphs));
+        }
         return;
     }
 
@@ -1329,19 +1329,22 @@ fn append_usage_diagnostic_lines(
         return;
     }
 
-    let visible_count = if app.usage_fetch_diagnostics.len() > available && available > 1 {
+    let issue_count = app.usage_issue_count();
+    let visible_count = if issue_count > available && available > 1 {
         available - 1
     } else {
         app.usage_fetch_diagnostics.len().min(available)
     };
-    for diagnostic in visible_usage_diagnostics(&app.usage_fetch_diagnostics, visible_count) {
+    let diagnostics = visible_usage_diagnostics(&app.usage_fetch_diagnostics, visible_count);
+    let visible_issues = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.is_issue())
+        .count();
+    for diagnostic in diagnostics {
         lines.push(usage_diagnostic_line(diagnostic, width, app.glyphs));
     }
 
-    let hidden_count = app
-        .usage_fetch_diagnostics
-        .len()
-        .saturating_sub(visible_count);
+    let hidden_count = issue_count.saturating_sub(visible_issues);
     if hidden_count > 0 && lines.len() < max_lines {
         lines.push(Line::from(Span::styled(
             truncate_string(
@@ -1366,19 +1369,15 @@ fn visible_usage_diagnostics(
     diagnostics: &[UsageFetchDiagnostic],
     visible_count: usize,
 ) -> Vec<&UsageFetchDiagnostic> {
-    let visible_count = visible_count.min(diagnostics.len());
-    if visible_count >= diagnostics.len() {
-        return diagnostics.iter().collect();
-    }
-
-    let mut indexed: Vec<_> = diagnostics.iter().enumerate().collect();
-    indexed
-        .sort_by_key(|(index, diagnostic)| (diagnostic_severity_rank(diagnostic.severity), *index));
-    indexed.truncate(visible_count);
-    indexed
-        .into_iter()
-        .map(|(_, diagnostic)| diagnostic)
-        .collect()
+    let mut visible: Vec<_> = diagnostics.iter().collect();
+    visible.sort_by_key(|diagnostic| {
+        (
+            !diagnostic.is_issue(),
+            diagnostic_severity_rank(diagnostic.severity),
+        )
+    });
+    visible.truncate(visible_count);
+    visible
 }
 
 fn diagnostic_severity_rank(severity: UsageFetchDiagnosticSeverity) -> u8 {
@@ -2363,7 +2362,7 @@ fn render_accounts_table(frame: &mut Frame, app: &mut App, area: Rect, outputs: 
         .header(account_table_header(app))
         .column_spacing(1)
         .highlight_spacing(HighlightSpacing::Never)
-        .row_highlight_style(Style::default().bg(app.theme.selection))
+        .row_highlight_style(app.theme.selection_style())
         .flex(Flex::Start);
     frame.render_stateful_widget(table, inner, &mut table_state);
 
@@ -2407,7 +2406,7 @@ fn render_narrow_accounts_table(
     let table = Table::new(rows, [Constraint::Percentage(100)])
         .header(Row::new([Cell::from(narrow_table_header(app, area.width))]))
         .highlight_spacing(HighlightSpacing::Never)
-        .row_highlight_style(Style::default().bg(app.theme.selection))
+        .row_highlight_style(app.theme.selection_style())
         .flex(Flex::Start);
     frame.render_stateful_widget(table, area, &mut table_state);
 
@@ -2480,7 +2479,7 @@ fn account_table_widths(width: u16) -> [Constraint; 8] {
 
 fn narrow_table_row(app: &mut App, output: &UsageOutput, index: usize, area: Rect) -> Row<'static> {
     let separator = app.glyphs.compact_separator;
-    let selected = app.selected_index == index;
+    let selected = app.selected_index == index && !app.theme.uses_terminal_background();
     let width = area.width as usize;
     let row = usage_row_view(app, output);
     let lang = app.settings.tui_language;
@@ -3792,6 +3791,37 @@ mod tests {
     }
 
     #[test]
+    fn usage_summary_reserves_one_line_for_notes_only() {
+        let mut app = make_app();
+        app.usage_fetch_diagnostics = vec![UsageFetchDiagnostic::with_kind(
+            "Copilot",
+            None,
+            UsageFetchDiagnosticKind::PartialUsage,
+            UsageFetchDiagnosticSeverity::Info,
+            "AI Credits balance unavailable",
+        )];
+
+        assert_eq!(diagnostic_line_reserve(&app, 1), 0);
+        assert_eq!(diagnostic_line_reserve(&app, 2), 1);
+        assert_eq!(diagnostic_line_reserve(&app, 6), 1);
+        assert_eq!(diagnostic_line_reserve(&app, 12), 1);
+
+        let outputs = vec![output("Copilot", None)];
+        let max_lines = 6;
+        let reserve = diagnostic_line_reserve(&app, max_lines);
+        let mut lines = usage_status_summary_lines(&app, &outputs, 80, max_lines - reserve);
+        append_usage_diagnostic_lines(&mut lines, &app, 80, max_lines);
+
+        assert_eq!(lines.len(), max_lines);
+        assert!(lines[max_lines - 1]
+            .to_string()
+            .contains("AI Credits balance unavailable"));
+        assert!(lines
+            .iter()
+            .all(|line| !line.to_string().contains("Diagnostics")));
+    }
+
+    #[test]
     fn usage_summary_compacts_hidden_diagnostics() {
         let mut app = make_app();
         app.usage_fetch_diagnostics = vec![
@@ -3854,6 +3884,30 @@ mod tests {
         assert!(rendered.contains("+2 more issues"), "{rendered}");
         assert!(!rendered.contains("low priority issue"), "{rendered}");
         assert!(!rendered.contains("medium priority issue"), "{rendered}");
+    }
+
+    #[test]
+    fn usage_summary_shows_errors_before_quota_notes_when_both_fit() {
+        let mut app = make_app();
+        app.usage_fetch_diagnostics = vec![
+            UsageFetchDiagnostic::with_kind(
+                "Copilot",
+                None,
+                UsageFetchDiagnosticKind::PartialUsage,
+                UsageFetchDiagnosticSeverity::Info,
+                "AI Credits balance unavailable",
+            ),
+            UsageFetchDiagnostic::new("Codex", None, "usage endpoint failed"),
+        ];
+        let mut lines = Vec::new();
+
+        append_usage_diagnostic_lines(&mut lines, &app, 80, 3);
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].to_string().contains("usage endpoint failed"));
+        assert!(lines[2]
+            .to_string()
+            .contains("AI Credits balance unavailable"));
     }
 
     #[test]
@@ -5605,15 +5659,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn non_unix_action_bar_does_not_offer_antigravity_hook_registration() {
-        let app = make_app();
-        assert!(action_bar_buttons(&app, false)
-            .iter()
-            .all(|button| !matches!(button.action, ClickAction::AntigravityLinkHook)));
     }
 
     /// A translation must never cost the user a button.

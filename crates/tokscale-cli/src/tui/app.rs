@@ -225,7 +225,6 @@ pub enum ClickAction {
     CodexUseAccount { account_id: String },
     CodexRemoveAccount { account_id: String },
     CodexResetAccount { account_id: String },
-    AntigravityLinkHook,
 }
 
 fn codex_reset_outcome_label(
@@ -402,8 +401,6 @@ pub struct App {
     confirmed_codex_use_account_id: Rc<RefCell<Option<String>>>,
     confirmed_codex_remove_account_id: Rc<RefCell<Option<String>>>,
     confirmed_codex_reset_account_id: Rc<RefCell<Option<String>>>,
-    confirmed_antigravity_hook: Rc<RefCell<Option<String>>>,
-    antigravity_hook_registered: bool,
     pub hide_usage_emails: bool,
     pub codex_login_lines: Vec<String>,
     pub(crate) codex_login_outcome: Option<CodexLoginOutcome>,
@@ -510,7 +507,6 @@ impl App {
         let confirmed_codex_use_account_id = Rc::new(RefCell::new(None));
         let confirmed_codex_remove_account_id = Rc::new(RefCell::new(None));
         let confirmed_codex_reset_account_id = Rc::new(RefCell::new(None));
-        let confirmed_antigravity_hook = Rc::new(RefCell::new(None));
         let requested_tab = config.initial_tab.unwrap_or(Tab::Overview);
         let current_tab = if Self::tab_visible(&settings, requested_tab) {
             requested_tab
@@ -587,9 +583,6 @@ impl App {
             confirmed_codex_use_account_id,
             confirmed_codex_remove_account_id,
             confirmed_codex_reset_account_id,
-            confirmed_antigravity_hook,
-            antigravity_hook_registered:
-                crate::commands::usage::antigravity::is_antigravity_hook_registered(),
             hide_usage_emails: true,
             codex_login_lines: Vec::new(),
             codex_login_outcome: None,
@@ -910,7 +903,6 @@ impl App {
         if self.dialog_stack.is_active() {
             self.dialog_stack.handle_key(key.code);
             self.consume_confirmed_codex_account_action();
-            self.consume_confirmed_antigravity_hook_action();
             self.apply_pending_language_change();
             return false;
         }
@@ -1180,8 +1172,15 @@ impl App {
         self.usage_rx.is_some()
     }
 
+    pub(super) fn usage_issue_count(&self) -> usize {
+        self.usage_fetch_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.is_issue())
+            .count()
+    }
+
     fn usage_loaded_status(&self) -> String {
-        match self.usage_fetch_diagnostics.len() {
+        match self.usage_issue_count() {
             0 => "Usage data loaded".to_string(),
             1 => "Usage data loaded with 1 issue".to_string(),
             count => format!("Usage data loaded with {count} issues"),
@@ -1189,7 +1188,7 @@ impl App {
     }
 
     fn usage_empty_status(&self) -> String {
-        if self.usage_fetch_diagnostics.is_empty() {
+        if self.usage_issue_count() == 0 {
             "No usage data available".to_string()
         } else {
             format!("Usage fetch failed: {}", self.usage_diagnostic_summary())
@@ -1200,6 +1199,7 @@ impl App {
         let mut names = self
             .usage_fetch_diagnostics
             .iter()
+            .filter(|diagnostic| diagnostic.is_issue())
             .map(|diagnostic| diagnostic.display_name())
             .collect::<Vec<_>>();
         names.sort();
@@ -1340,9 +1340,6 @@ impl App {
             ClickAction::CodexResetAccount { account_id } => {
                 self.confirm_codex_rate_limit_reset(&account_id);
             }
-            ClickAction::AntigravityLinkHook => {
-                self.confirm_antigravity_hook_registration();
-            }
         }
     }
 
@@ -1457,48 +1454,6 @@ impl App {
         let account_id = self.confirmed_codex_reset_account_id.borrow_mut().take();
         if let Some(account_id) = account_id {
             self.reset_codex_rate_limits(&account_id);
-        }
-    }
-
-    pub fn is_antigravity_hook_registered(&self) -> bool {
-        self.antigravity_hook_registered
-    }
-
-    pub fn refresh_antigravity_hook_registered(&mut self) {
-        self.antigravity_hook_registered =
-            crate::commands::usage::antigravity::is_antigravity_hook_registered();
-    }
-
-    pub fn confirm_antigravity_hook_registration(&mut self) {
-        if self.is_antigravity_hook_registered() {
-            self.set_status("Antigravity CLI sync hook is already installed");
-            return;
-        }
-        let target_path = crate::commands::usage::antigravity::global_hooks_path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "~/.gemini/config/hooks.json".to_string());
-        let dialog = ConfirmDialog::antigravity_hook(
-            target_path,
-            self.confirmed_antigravity_hook.clone(),
-            self.settings.tui_language,
-        );
-        self.dialog_stack.show(Box::new(dialog));
-        self.set_status("Confirm Antigravity hook registration");
-    }
-
-    fn consume_confirmed_antigravity_hook_action(&mut self) {
-        let confirmed = self.confirmed_antigravity_hook.borrow_mut().take();
-        if confirmed.is_some() {
-            match crate::commands::usage::antigravity::register_antigravity_hook() {
-                Ok(path) => {
-                    self.antigravity_hook_registered = true;
-                    self.set_status(&format!("Registered hook in {}", path.display()));
-                    self.refresh_usage();
-                }
-                Err(e) => {
-                    self.set_status(&format!("Failed to register hook: {e}"));
-                }
-            }
         }
     }
 
@@ -1750,7 +1705,6 @@ impl App {
         if self.dialog_stack.is_active() {
             self.dialog_stack.handle_mouse(event);
             self.consume_confirmed_codex_account_action();
-            self.consume_confirmed_antigravity_hook_action();
             return;
         }
 
@@ -1858,9 +1812,6 @@ impl App {
         self.persist_current_sort();
 
         self.current_tab = target;
-        if target == Tab::Usage {
-            self.refresh_antigravity_hook_registered();
-        }
         if target != Tab::Daily {
             self.selected_daily_detail_date = None;
         }
@@ -5315,6 +5266,29 @@ mod tests {
             app.status_message.as_deref(),
             Some("Usage data loaded with 1 issue")
         );
+    }
+
+    #[test]
+    fn usage_partial_coverage_stays_in_details_without_counting_as_an_issue() {
+        use crate::commands::usage::{UsageFetchDiagnosticKind, UsageFetchDiagnosticSeverity};
+
+        let mut app = make_app();
+        app.usage_fetch_diagnostics
+            .push(UsageFetchDiagnostic::with_kind(
+                "Copilot",
+                None,
+                UsageFetchDiagnosticKind::PartialUsage,
+                UsageFetchDiagnosticSeverity::Info,
+                "AI Credits are unavailable.",
+            ));
+        assert_eq!(app.usage_loaded_status(), "Usage data loaded");
+        assert_eq!(app.usage_empty_status(), "No usage data available");
+
+        app.usage_fetch_diagnostics
+            .push(UsageFetchDiagnostic::new("Codex", None, "fetch failed"));
+        assert_eq!(app.usage_loaded_status(), "Usage data loaded with 1 issue");
+        assert_eq!(app.usage_empty_status(), "Usage fetch failed: Codex");
+        assert_eq!(app.usage_fetch_diagnostics.len(), 2);
     }
 
     #[test]

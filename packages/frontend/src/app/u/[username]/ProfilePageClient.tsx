@@ -2,13 +2,25 @@
 
 import { useId, useMemo, useState } from "react";
 import Link from "next/link";
-import styled from "styled-components";
+import { useRouter } from "next/navigation";
+import styled, { css } from "styled-components";
 import { Navigation } from "@/components/layout/Navigation";
 import { PublicFooter } from "@/components/layout/PublicFooter";
 import {
+  DateApplyButton,
+  DateInput,
+  DateSeparator,
+} from "@/components/leaderboard/RankingUI";
+import {
+  DEFAULT_MODEL_RANK_BY,
+  MODEL_RANK_BY_STORAGE_KEY,
+  ModelIdentity,
+  ModelRankToggle,
   createContributionRangeOptions,
   getContributionDayForDate,
   getDefaultContributionDate,
+  getFavoriteModel,
+  isModelRankBy,
   ProfileContributionBreakdown,
   ProfileContributionGraph,
   ProfileDevices,
@@ -20,19 +32,30 @@ import {
   resolveContributionRange,
   resolveContributionSelectedDate,
   TokenBreakdown,
+  type ModelRankBy,
   type ModelUsage,
   type ProfileDevice,
   type ProfileStatsData,
   type ProfileTab,
   type ProfileContributionView,
   type ProfileUser,
+  type RankedModelUsage,
 } from "@/components/profile";
+import { formatDateRange } from "@/components/explore/format";
 import type { DailyContribution } from "@/lib/types";
 import { useSettings } from "@/lib/useSettings";
 import { resolveEffectiveTimeZone } from "@/lib/timezone";
+import { formatCurrency, formatNumber } from "@/lib/utils";
 import type { ModerationNotice } from "@/lib/moderation/notice";
 
-import { PROFILE_PERIODS, PROFILE_PERIOD_LABELS, type ProfilePeriod } from "@/lib/reportingPeriods";
+import { parseProfileCustomRange } from "@/lib/profileCustomRange";
+import {
+  PROFILE_PERIODS,
+  PROFILE_PERIOD_LABELS,
+  profilePeriodSearch,
+  type ProfilePeriod,
+  type ReportDateRange,
+} from "@/lib/reportingPeriods";
 
 export interface ProfileData {
   user: {
@@ -53,6 +76,8 @@ export interface ProfileData {
     cacheWriteTokens: number;
     reasoningTokens?: number;
     submissionCount: number;
+    periodSubmissionCount?: number | null;
+    submissionTrackingStartDate?: string | null;
     activeDays: number;
     sessionCount: number;
   };
@@ -153,6 +178,10 @@ export default function ProfilePageClient({
   const contributionBreakdownId = useId();
   const data = initialData;
   const period = data.period ?? "all";
+  const customRange =
+    period === "custom" && data.dateRange.start && data.dateRange.end
+      ? { start: data.dateRange.start, end: data.dateRange.end }
+      : null;
   // Absolute instants ("Updated", "Joined") render in the viewer's display
   // timezone; calendar-day buckets never do — see resolveEffectiveTimeZone.
   // UTC before mount so the first client render matches the server markup.
@@ -255,21 +284,40 @@ export default function ProfilePageClient({
       reasoningTokens: data.stats.reasoningTokens ?? 0,
       activeDays: data.stats.activeDays,
       submissionCount: data.stats.submissionCount,
+      periodSubmissionCount: data.stats.periodSubmissionCount,
+      submissionTrackingStartDate: data.stats.submissionTrackingStartDate,
       sessionCount: data.stats.sessionCount,
     }),
     [data.stats],
   );
 
-  const favoriteModel = useMemo(() => {
-    const usage =
-      data.modelUsage?.filter((item) => item.model !== "<synthetic>") ?? [];
-    return (
-      usage.reduce<ModelUsage | null>(
-        (best, current) => (!best || current.cost > best.cost ? current : best),
-        null,
-      )?.model ?? null
-    );
-  }, [data.modelUsage]);
+  // Resolved after mount so SSR and first client paint match (no hydration
+  // mismatch), while persisting the user's choice across period switches.
+  const [storedModelRankBy, setStoredModelRankBy] =
+    useState<ModelRankBy | null>(() => {
+      if (typeof window === "undefined") return null;
+      try {
+        const stored = window.localStorage.getItem(MODEL_RANK_BY_STORAGE_KEY);
+        return isModelRankBy(stored) ? stored : null;
+      } catch {
+        return null;
+      }
+    });
+  const modelRankBy: ModelRankBy =
+    mounted && storedModelRankBy ? storedModelRankBy : DEFAULT_MODEL_RANK_BY;
+  const commitModelRankBy = (next: ModelRankBy) => {
+    setStoredModelRankBy(next);
+    try {
+      window.localStorage.setItem(MODEL_RANK_BY_STORAGE_KEY, next);
+    } catch {
+      // Ignore persistence failures; the in-memory choice still applies.
+    }
+  };
+
+  const favoriteModel = useMemo(
+    () => getFavoriteModel(data.modelUsage, modelRankBy),
+    [data.modelUsage, modelRankBy],
+  );
 
   const showResubmitBanner =
     EARLY_ADOPTERS.includes(data.user.username) &&
@@ -316,7 +364,13 @@ export default function ProfilePageClient({
             <TabsScroller>
               <ProfileTabBar activeTab={activeTab} onTabChange={setActiveTab} />
             </TabsScroller>
-            <ProfilePeriodSelector username={username} current={period} />
+            <ProfilePeriodSelector
+              // Remount per loaded window so the form never shows stale drafts.
+              key={profilePeriodSearch(period, customRange)}
+              username={username}
+              current={period}
+              customRange={customRange}
+            />
           </ViewControls>
 
           {activeTab === "activity" && (
@@ -362,7 +416,9 @@ export default function ProfilePageClient({
                               ? "Daily contribution density across the last 30 days."
                               : period === "week"
                                 ? "Daily contribution density across the last 7 days."
-                                : `Daily contribution density for ${PROFILE_PERIOD_LABELS[period].toLowerCase()} (UTC).`
+                                : customRange
+                                  ? `Daily contribution density for ${formatDateRange(customRange.start, customRange.end)}.`
+                                  : `Daily contribution density for ${PROFILE_PERIOD_LABELS[period].toLowerCase()} (UTC).`
                         }
                       />
                     </ContributionArea>
@@ -390,7 +446,9 @@ export default function ProfilePageClient({
                               ? "Model activity for the last 30 days, grouped by provider."
                               : period === "week"
                                 ? "Model activity for the last 7 days, grouped by provider."
-                                : `Model activity for ${PROFILE_PERIOD_LABELS[period].toLowerCase()} (UTC), grouped by provider.`
+                                : customRange
+                                  ? `Model activity for ${formatDateRange(customRange.start, customRange.end)}, grouped by provider.`
+                                  : `Model activity for ${PROFILE_PERIOD_LABELS[period].toLowerCase()} (UTC), grouped by provider.`
                         }
                       />
                     </UsageArea>
@@ -398,10 +456,13 @@ export default function ProfilePageClient({
                       <ProfileInsights
                         stats={stats}
                         favoriteModel={favoriteModel}
+                        modelRankBy={modelRankBy}
+                        onModelRankByChange={commitModelRankBy}
                         clients={data.clients}
                         models={data.models}
                         mcpServers={data.mcpServers ?? []}
                         period={period}
+                        customRange={customRange}
                       />
                     </DetailsArea>
                     <TokenArea>
@@ -430,6 +491,8 @@ export default function ProfilePageClient({
               <ProfileModels
                 models={data.models}
                 modelUsage={data.modelUsage}
+                rankBy={modelRankBy}
+                onRankByChange={commitModelRankBy}
               />
             </TabPanel>
           )}
@@ -443,28 +506,60 @@ export default function ProfilePageClient({
   );
 }
 
+function formatFavoriteModelMeta(
+  favoriteModel: RankedModelUsage,
+  rankBy: ModelRankBy,
+): { text: string; title: string } {
+  const shareText =
+    favoriteModel.share != null ? `${favoriteModel.share.toFixed(1)}%` : null;
+
+  if (rankBy === "tokens") {
+    const compact = `${formatNumber(favoriteModel.tokens)} tokens`;
+    const exact = `${favoriteModel.tokens.toLocaleString("en-US")} tokens`;
+    return {
+      text: shareText ? `${compact} · ${shareText}` : compact,
+      title: shareText ? `${exact} (${shareText} of tokens)` : exact,
+    };
+  }
+
+  const compact = formatCurrency(favoriteModel.cost);
+  const exact = favoriteModel.cost.toLocaleString("en-US", {
+    style: "currency",
+    currency: "USD",
+  });
+  return {
+    text: shareText ? `${compact} · ${shareText}` : compact,
+    title: shareText ? `${exact} (${shareText} of cost)` : exact,
+  };
+}
+
 function ProfileInsights({
   stats,
   favoriteModel,
+  modelRankBy,
+  onModelRankByChange,
   clients,
   models,
   mcpServers,
   period,
+  customRange,
 }: {
   stats: ProfileStatsData;
-  favoriteModel: string | null;
+  favoriteModel: RankedModelUsage | null;
+  modelRankBy: ModelRankBy;
+  onModelRankByChange: (next: ModelRankBy) => void;
   clients: string[];
   models: string[];
   mcpServers: string[];
   period: ProfilePeriod;
+  customRange: ReportDateRange | null;
 }) {
   const rangeLabel =
     period === "all" ? "1y" : PROFILE_PERIOD_LABELS[period];
-  const insights = [
-    {
-      label: `Favorite model (${rangeLabel})`,
-      value: favoriteModel ?? "Not available",
-    },
+  const favoriteMeta = favoriteModel
+    ? formatFavoriteModelMeta(favoriteModel, modelRankBy)
+    : null;
+  const secondaryInsights = [
     period === "all"
       ? {
           label: "Sessions (all-time)",
@@ -474,7 +569,13 @@ function ProfileInsights({
         }
       : {
           label: "Selected range",
-          value: period === "month" ? "Last 30 days" : period === "week" ? "Last 7 days" : `${rangeLabel} (UTC)`,
+          value: customRange
+            ? formatDateRange(customRange.start, customRange.end)
+            : period === "month"
+              ? "Last 30 days"
+              : period === "week"
+                ? "Last 7 days"
+                : `${rangeLabel} (UTC)`,
         },
     {
       label: period === "all" ? "Models (latest)" : `Models (${rangeLabel})`,
@@ -487,12 +588,39 @@ function ProfileInsights({
   return (
     <InsightsPanel aria-labelledby="profile-insights-title">
       <InsightsHeader>
-        <InsightsTitle id="profile-insights-title">Usage details</InsightsTitle>
-        <InsightsDescription>Scope is shown for each fact.</InsightsDescription>
+        <InsightsHeadingGroup>
+          <InsightsTitle id="profile-insights-title">Usage details</InsightsTitle>
+          <InsightsDescription>Scope is shown for each fact.</InsightsDescription>
+        </InsightsHeadingGroup>
+        {favoriteModel && (
+          <ModelRankToggle
+            label="Rank by"
+            ariaLabel="Rank favorite model by"
+            value={modelRankBy}
+            onChange={onModelRankByChange}
+          />
+        )}
       </InsightsHeader>
 
       <InsightsGrid>
-        {insights.map((item) => (
+        <InsightItem>
+          <InsightLabel>{`Favorite model (${rangeLabel})`}</InsightLabel>
+          {favoriteModel ? (
+            <>
+              <InsightValue title={favoriteModel.model}>
+                <FavoriteModelIdentity model={favoriteModel.model} emphasize />
+              </InsightValue>
+              {favoriteMeta && (
+                <InsightMeta title={favoriteMeta.title}>
+                  {favoriteMeta.text}
+                </InsightMeta>
+              )}
+            </>
+          ) : (
+            <InsightValue title="Not available">Not available</InsightValue>
+          )}
+        </InsightItem>
+        {secondaryInsights.map((item) => (
           <InsightItem key={item.label}>
             <InsightLabel>{item.label}</InsightLabel>
             <InsightValue title={item.value}>{item.value}</InsightValue>
@@ -532,40 +660,108 @@ function MetadataList({ label, items }: { label: string; items: string[] }) {
   );
 }
 
-const PERIOD_OPTIONS = PROFILE_PERIODS.map((value) => ({ value, label: PROFILE_PERIOD_LABELS[value] }));
+const PRESET_PERIOD_OPTIONS = PROFILE_PERIODS.filter(
+  (value) => value !== "custom",
+).map((value) => ({ value, label: PROFILE_PERIOD_LABELS[value] }));
 
 function buildProfilePeriodHref(
   username: string,
   period: ProfilePeriod,
+  customRange?: ReportDateRange | null,
 ): string {
-  const basePath = `/u/${encodeURIComponent(username)}`;
-  return period === "all" ? basePath : `${basePath}?period=${period}`;
+  return `/u/${encodeURIComponent(username)}${profilePeriodSearch(period, customRange)}`;
 }
 
-function ProfilePeriodSelector({
+export function ProfilePeriodSelector({
   username,
   current,
+  customRange,
 }: {
   username: string;
   current: ProfilePeriod;
+  customRange: ReportDateRange | null;
 }) {
+  const router = useRouter();
+  const customFormId = useId();
+  const customErrorId = useId();
+  const [isCustomOpen, setIsCustomOpen] = useState(current === "custom");
+  const [from, setFrom] = useState(customRange?.start ?? "");
+  const [to, setTo] = useState(customRange?.end ?? "");
+  const draft = parseProfileCustomRange(from, to);
+
   return (
-    <PeriodSelectorContainer aria-label="Usage range">
-      {PERIOD_OPTIONS.map((option) => {
-        const isActive = current === option.value;
-        return (
-          <PeriodLink
-            key={option.value}
-            href={buildProfilePeriodHref(username, option.value)}
-            prefetch={false}
-            $active={isActive}
-            aria-current={isActive ? "page" : undefined}
-          >
-            {option.label}
-          </PeriodLink>
-        );
-      })}
-    </PeriodSelectorContainer>
+    <PeriodControls>
+      <PeriodSelectorContainer aria-label="Usage range">
+        {PRESET_PERIOD_OPTIONS.map((option) => {
+          const isActive = current === option.value;
+          return (
+            <PeriodLink
+              key={option.value}
+              href={buildProfilePeriodHref(username, option.value)}
+              prefetch={false}
+              $active={isActive}
+              aria-current={isActive ? "page" : undefined}
+            >
+              {option.label}
+            </PeriodLink>
+          );
+        })}
+        <PeriodButton
+          type="button"
+          $active={current === "custom"}
+          aria-current={current === "custom" ? "page" : undefined}
+          aria-expanded={isCustomOpen}
+          aria-controls={isCustomOpen ? customFormId : undefined}
+          onClick={() => setIsCustomOpen((open) => !open)}
+        >
+          {PROFILE_PERIOD_LABELS.custom}
+        </PeriodButton>
+      </PeriodSelectorContainer>
+      {isCustomOpen && (
+        <CustomRangeForm
+          id={customFormId}
+          aria-label="Custom usage range"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (draft.range) {
+              router.push(
+                buildProfilePeriodHref(username, "custom", draft.range),
+              );
+            }
+          }}
+        >
+          <DateInput
+            type="date"
+            name="profile-from"
+            aria-label="Start date"
+            value={from}
+            max={to || undefined}
+            aria-invalid={draft.error ? true : undefined}
+            aria-describedby={draft.error ? customErrorId : undefined}
+            onChange={(event) => setFrom(event.target.value)}
+          />
+          <DateSeparator>~</DateSeparator>
+          <DateInput
+            type="date"
+            name="profile-to"
+            aria-label="End date"
+            value={to}
+            min={from || undefined}
+            aria-invalid={draft.error ? true : undefined}
+            aria-describedby={draft.error ? customErrorId : undefined}
+            onChange={(event) => setTo(event.target.value)}
+          />
+          <DateApplyButton type="submit" disabled={!draft.range}>
+            Apply
+          </DateApplyButton>
+          {draft.error && (
+            <CustomRangeError id={customErrorId} role="alert">
+              {draft.error}
+            </CustomRangeError>
+          )}
+        </CustomRangeForm>
+      )}
+    </PeriodControls>
   );
 }
 
@@ -672,7 +868,33 @@ const PeriodSelectorContainer = styled.nav`
   background: var(--service-surface-muted);
 `;
 
-const PeriodLink = styled(Link)<{ $active: boolean }>`
+const PeriodControls = styled.div`
+  display: flex;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+
+  @media (max-width: 560px) {
+    align-items: flex-start;
+  }
+`;
+
+const CustomRangeForm = styled.form`
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+`;
+
+const CustomRangeError = styled.p`
+  flex-basis: 100%;
+  margin: 0;
+  color: #ff8c85;
+  font-size: 13px;
+`;
+
+const periodOptionStyles = css<{ $active: boolean }>`
   position: relative;
   display: inline-flex;
   min-width: 44px;
@@ -709,6 +931,17 @@ const PeriodLink = styled(Link)<{ $active: boolean }>`
       transform: translate(-50%, -50%);
     }
   }
+`;
+
+const PeriodLink = styled(Link)<{ $active: boolean }>`
+  ${periodOptionStyles}
+`;
+
+const PeriodButton = styled.button<{ $active: boolean }>`
+  ${periodOptionStyles}
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
 `;
 
 const TabPanel = styled.section`
@@ -788,30 +1021,36 @@ const InsightsPanel = styled.section`
 
 const InsightsHeader = styled.div`
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 14px 16px;
+  gap: 12px 16px;
+  padding: 0.875rem 1rem;
   border-bottom: 1px solid var(--service-border);
 
   @container (max-width: 28rem) {
     align-items: flex-start;
     flex-direction: column;
-    gap: 4px;
+    gap: 10px;
   }
+`;
+
+const InsightsHeadingGroup = styled.div`
+  min-width: 0;
 `;
 
 const InsightsTitle = styled.h2`
   margin: 0;
   color: var(--service-text);
-  font-size: 16px;
-  font-weight: 500;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
 `;
 
 const InsightsDescription = styled.p`
-  margin: 0;
+  margin: 0.25rem 0 0;
   color: var(--service-text-muted);
-  font-size: 13px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
 `;
 
 const InsightsGrid = styled.dl`
@@ -821,7 +1060,7 @@ const InsightsGrid = styled.dl`
   padding: 0 16px;
 
   @container (min-width: 42rem) {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 `;
 
@@ -830,15 +1069,16 @@ const InsightItem = styled.div`
   padding: 14px 0;
   border-top: 1px solid var(--service-border);
 
-  &:nth-child(-n + 2) {
+  &:first-child {
+    grid-column: 1 / -1;
     border-top: 0;
   }
 
-  &:nth-child(odd) {
+  &:nth-child(2) {
     padding-right: 14px;
   }
 
-  &:nth-child(even) {
+  &:nth-child(3) {
     padding-left: 14px;
     border-left: 1px solid var(--service-border);
   }
@@ -849,11 +1089,17 @@ const InsightItem = styled.div`
     border-left: 1px solid var(--service-border);
 
     &:first-child {
+      grid-column: auto;
       padding-left: 0;
       border-left: 0;
     }
 
-    &:last-child {
+    &:nth-child(2) {
+      padding-right: 14px;
+    }
+
+    &:nth-child(3) {
+      padding-left: 14px;
       padding-right: 0;
     }
   }
@@ -880,6 +1126,20 @@ const InsightValue = styled.dd`
   @media (min-width: 640px) {
     font-size: 14px;
   }
+`;
+
+const FavoriteModelIdentity = styled(ModelIdentity)`
+  gap: 0.4375rem;
+`;
+
+const InsightMeta = styled.dd`
+  overflow: hidden;
+  margin: 2px 0 0;
+  color: var(--service-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 `;
 
 const MetadataRow = styled.div`

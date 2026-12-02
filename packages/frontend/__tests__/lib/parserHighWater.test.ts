@@ -3154,6 +3154,78 @@ describe("amp parser high-water", () => {
   });
 });
 
+describe("goose parser high-water", () => {
+  function contribution(date: string, tokens: number, messages: number) {
+    return {
+      date,
+      clients: [{
+        client: "goose",
+        modelId: "claude-sonnet-4-5",
+        tokens: { input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+        cost: 0,
+        messages,
+      }],
+    };
+  }
+
+  it("replaces a full re-attributed snapshot without changing lifetime tokens", () => {
+    // v1 dated a whole Goose session on `sessions.created_at`; v2 dates each
+    // recorded call by its usage-ledger timestamp. The per-day merge guard
+    // would keep 300 on Jul 1 and add another 150 on Jul 2.
+    const oldDays = foldParserClientSnapshot([contribution("2026-07-01", 300, 2)], "goose");
+    const newDays = foldParserClientSnapshot(
+      [contribution("2026-07-01", 150, 1), contribution("2026-07-02", 150, 1)],
+      "goose"
+    );
+    const plan = planParserHighWaterSubmission({
+      client: "goose",
+      incomingVersion: SUPPORTED_VERSIONED_PARSERS.goose,
+      fullHistory: true,
+      existingLegacyDays: oldDays,
+      incomingDays: newDays,
+    });
+
+    expect(SUPPORTED_VERSIONED_PARSERS.goose).toBe(2);
+    expect(plan.mode).toBe("replace");
+    expect(plan.increments).toEqual({});
+    expect(plan.layoutDays?.["2026-07-01"]?.tokens).toBe(150);
+    expect(plan.layoutDays?.["2026-07-02"]?.tokens).toBe(150);
+    expect(plan.nextState?.aggregate.tokens).toBe(300);
+  });
+
+  it("accepts v1 before transition and freezes it after a v2 baseline", () => {
+    const oldDays = foldParserClientSnapshot([contribution("2026-07-01", 300, 2)], "goose");
+    const v1 = planParserHighWaterSubmission({
+      client: "goose",
+      incomingVersion: 1,
+      fullHistory: true,
+      existingLegacyDays: oldDays,
+      incomingDays: oldDays,
+    });
+    expect(v1.mode).toBe("status-quo");
+
+    const v2 = planParserHighWaterSubmission({
+      client: "goose",
+      incomingVersion: 2,
+      fullHistory: true,
+      existingLegacyDays: oldDays,
+      incomingDays: foldParserClientSnapshot(
+        [contribution("2026-07-01", 150, 1), contribution("2026-07-02", 150, 1)],
+        "goose"
+      ),
+    });
+    const staleV1 = planParserHighWaterSubmission({
+      client: "goose",
+      incomingVersion: 1,
+      fullHistory: true,
+      existingLegacyDays: {},
+      incomingDays: oldDays,
+      state: v2.nextState,
+    });
+    expect(staleV1.mode).toBe("freeze");
+  });
+});
+
 describe("unverified retention floor", () => {
   function floored(
     state: ParserClientHighWaterState,

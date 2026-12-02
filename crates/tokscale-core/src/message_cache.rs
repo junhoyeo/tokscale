@@ -544,30 +544,196 @@ impl SourceFingerprint {
         )
     }
 
-    /// Fingerprint a Devin Desktop ACP stream together with every CLI database
-    /// that can resolve its title to a model/session id. A database or WAL
-    /// change can alter a cached Desktop message even when the NDJSON stream is
-    /// untouched, so the lookup inputs must be watched as related files.
-    pub(crate) fn check_devin_desktop_path_samples_only(
+    /// Build an exact full-content fingerprint for a Devin CLI per-session
+    /// `sessions/<id>/log.jsonl` alongside its sibling `meta.json` (which
+    /// supplies the authoritative session id, fallback model, and workspace
+    /// directory). Both files are hashed with SHA-256 so an in-place edit that
+    /// preserves size, mtime, and sampled bytes cannot go undetected.
+    pub(crate) fn from_devin_cli_log_path(path: &Path) -> Option<Self> {
+        let related_paths = std::iter::once((
+            "meta.json".to_string(),
+            crate::sessions::devin::devin_cli_session_meta_path(path),
+        ));
+        Self::from_path_with_related_mode(path, related_paths, ContentHashMode::Full)
+    }
+
+    /// Validate a Devin CLI `sessions/<id>/log.jsonl` and sibling `meta.json`
+    /// against an exact full-content snapshot. Unlike sample-only checks, every
+    /// warm hit and post-read verification compares full SHA-256 content hashes
+    /// for both files.
+    pub(crate) fn check_devin_cli_log_path(
         path: &Path,
-        devin_db_paths: &[PathBuf],
         cached: Option<&Self>,
     ) -> Option<FingerprintStatus> {
-        let related_paths = devin_db_paths
+        let current = Self::from_devin_cli_log_path(path)?;
+        if cached.is_some_and(|expected| *expected == current) {
+            Some(FingerprintStatus::Unchanged)
+        } else {
+            Some(FingerprintStatus::Changed(current))
+        }
+    }
+
+    /// Verify that a parsed Devin CLI session log/meta byte snapshot matches
+    /// the exact full-content fingerprint captured for this entry.
+    pub(crate) fn matches_devin_cli_log_snapshot(
+        &self,
+        snapshot: &crate::sessions::devin::DevinCliLogSnapshot,
+    ) -> bool {
+        if self.size != snapshot.log.size || self.content_hash != snapshot.log.hash {
+            return false;
+        }
+        let Some(meta_fp) = self
+            .related_files
             .iter()
-            .enumerate()
-            .flat_map(|(index, db_path)| {
-                let prefix = format!("devin-cli-db-{index}");
-                [
-                    (prefix.clone(), db_path.clone()),
-                    (format!("{prefix}-wal"), append_path_suffix(db_path, "-wal")),
-                ]
-            });
-        Self::check_path_with_related_mode(
+            .find(|related| related.suffix == "meta.json")
+        else {
+            return false;
+        };
+        match snapshot.meta {
+            Some(meta) => {
+                meta_fp.exists && meta_fp.size == meta.size && meta_fp.content_hash == meta.hash
+            }
+            None => !meta_fp.exists,
+        }
+    }
+
+    /// Fold every discovered Devin CLI `sessions/*/meta.json` into a single
+    /// virtual related-file fingerprint so Desktop ACP files can watch all CLI
+    /// session metadata without O(N_desktop * N_metas) per-file probing.
+    ///
+    /// Returns `Some(None)` when `meta_paths` is empty so legacy SQLite-only
+    /// Desktop cache entries keep an identical related-file shape, `Some(Some(_))`
+    /// when every metadata file was probed cleanly (including `NotFound`), and
+    /// `None` if probing a metadata file failed with a non-`NotFound` I/O error.
+    pub(crate) fn devin_cli_metas_fingerprint(
+        meta_paths: &[PathBuf],
+    ) -> Option<Option<RelatedFileFingerprint>> {
+        if meta_paths.is_empty() {
+            return Some(None);
+        }
+
+        let mut sorted_paths: Vec<&PathBuf> = meta_paths.iter().collect();
+        sorted_paths.sort();
+        sorted_paths.dedup();
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"devin-cli-metas-v2\0");
+        hasher.update((sorted_paths.len() as u64).to_le_bytes());
+        for meta_path in &sorted_paths {
+            let mut path_hasher = Sha256::new();
+            CachedPath::from_path(meta_path).update_digest(&mut path_hasher);
+            hasher.update(path_hasher.finalize());
+            match meta_path.metadata() {
+                Ok(metadata) => {
+                    let size = metadata.len();
+                    let modified_ns = metadata
+                        .modified()
+                        .ok()?
+                        .duration_since(UNIX_EPOCH)
+                        .ok()?
+                        .as_nanos() as u64;
+                    let content_hash = if metadata.is_dir() {
+                        [0_u8; 32]
+                    } else {
+                        hash_prefix(meta_path, size)?
+                    };
+                    hasher.update([1u8]);
+                    hasher.update(size.to_le_bytes());
+                    hasher.update(modified_ns.to_le_bytes());
+                    hasher.update(content_hash);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    hasher.update([0u8]);
+                }
+                Err(_) => return None,
+            }
+        }
+
+        Some(Some(RelatedFileFingerprint {
+            suffix: DEVIN_CLI_METAS_FINGERPRINT_SUFFIX.to_string(),
+            path: CachedPath::from_path(Path::new("")),
+            exists: true,
+            size: sorted_paths.len() as u64,
+            modified_ns: 0,
+            sample_hashes: Vec::new(),
+            content_hash: hasher.finalize().into(),
+        }))
+    }
+
+    /// Fingerprint a Devin Desktop ACP source (`acp-events/*.ndjson` or
+    /// `acp-messages/*.db`) together with its own `-wal` (for SQLite stores),
+    /// every CLI SQLite database, and an optional precomputed digest of CLI
+    /// `sessions/*/meta.json` files.
+    pub(crate) fn check_devin_desktop_path_with_meta_digest(
+        path: &Path,
+        devin_db_paths: &[PathBuf],
+        meta_digest: Option<&RelatedFileFingerprint>,
+        cached: Option<&Self>,
+    ) -> Option<FingerprintStatus> {
+        let mut related_paths: Vec<(String, PathBuf)> =
+            Vec::with_capacity(devin_db_paths.len() * 2 + 1);
+        if crate::sessions::devin::is_devin_desktop_sqlite_path(path) {
+            related_paths.push(("-wal".to_string(), append_path_suffix(path, "-wal")));
+        }
+        for (index, db_path) in devin_db_paths.iter().enumerate() {
+            let prefix = format!("devin-cli-db-{index}");
+            related_paths.push((prefix.clone(), db_path.clone()));
+            related_paths.push((format!("{prefix}-wal"), append_path_suffix(db_path, "-wal")));
+        }
+
+        let cache_hit = cached.is_some_and(|fingerprint| {
+            primary_fingerprint_matches(path, fingerprint).unwrap_or(false)
+                && related_fingerprint_metadata_matches_with_virtual(
+                    &related_paths,
+                    meta_digest,
+                    fingerprint,
+                )
+                .unwrap_or(false)
+        });
+        if cache_hit {
+            return Some(FingerprintStatus::Unchanged);
+        }
+
+        let mut fingerprint =
+            Self::from_path_with_related_mode(path, related_paths, ContentHashMode::SamplesOnly)?;
+        if let Some(meta_fp) = meta_digest {
+            fingerprint.related_files.push(meta_fp.clone());
+            fingerprint
+                .related_files
+                .sort_by(|left, right| left.suffix.cmp(&right.suffix));
+        }
+        Some(FingerprintStatus::Changed(fingerprint))
+    }
+
+    /// Fingerprint a Devin Desktop ACP source together with every CLI database
+    /// or `sessions/*/meta.json` that can resolve its session metadata. A lookup
+    /// source change can alter a cached Desktop message even when the Desktop
+    /// store is untouched, so lookup inputs must be watched as related files.
+    #[cfg(test)]
+    pub(crate) fn check_devin_desktop_path_samples_only(
+        path: &Path,
+        devin_lookup_paths: &[PathBuf],
+        cached: Option<&Self>,
+    ) -> Option<FingerprintStatus> {
+        let mut devin_db_paths = Vec::new();
+        let mut devin_meta_paths = Vec::new();
+        for lookup_path in devin_lookup_paths {
+            if crate::sessions::devin::is_devin_cli_meta_path(lookup_path) {
+                devin_meta_paths.push(lookup_path.clone());
+            } else if crate::sessions::devin::is_devin_cli_session_log_path(lookup_path) {
+                devin_meta_paths.push(crate::sessions::devin::devin_cli_session_meta_path(
+                    lookup_path,
+                ));
+            } else {
+                devin_db_paths.push(lookup_path.clone());
+            }
+        }
+        let meta_digest = Self::devin_cli_metas_fingerprint(&devin_meta_paths)?;
+        Self::check_devin_desktop_path_with_meta_digest(
             path,
-            related_paths,
+            &devin_db_paths,
+            meta_digest.as_ref(),
             cached,
-            ContentHashMode::SamplesOnly,
         )
     }
 
@@ -699,6 +865,31 @@ impl SourceFingerprint {
     ) -> Option<FingerprintStatus> {
         let related_paths = crate::sessions::grok::grok_related_paths(path);
         Self::check_path_with_related_mode(path, related_paths, cached, mode)
+    }
+
+    /// Fingerprint for a Vibe `meta.json` together with the recovery journal
+    /// segments its parse reads. Unified-layout usage lives in
+    /// `journal/*.jsonl`, so an append or a rotation that changes the retained
+    /// segment set changes the parse result without touching `meta.json`.
+    #[cfg(test)]
+    pub(crate) fn from_vibe_path(path: &Path) -> Option<Self> {
+        Self::from_path_with_related_mode(
+            path,
+            crate::sessions::vibe::vibe_journal_paths(path),
+            ContentHashMode::SamplesOnly,
+        )
+    }
+
+    pub(crate) fn check_vibe_path_samples_only(
+        path: &Path,
+        cached: Option<&Self>,
+    ) -> Option<FingerprintStatus> {
+        Self::check_path_with_related_mode(
+            path,
+            crate::sessions::vibe::vibe_journal_paths(path),
+            cached,
+            ContentHashMode::SamplesOnly,
+        )
     }
 
     pub(crate) fn check_kiro_path_samples_only(
@@ -871,6 +1062,7 @@ impl SourceFingerprint {
 }
 
 const CODEX_ARCHIVE_LIMIT_FINGERPRINT_SUFFIX: &str = "tokscale-config:codex-max-decoded-bytes";
+const DEVIN_CLI_METAS_FINGERPRINT_SUFFIX: &str = "devin-cli-metas";
 
 fn codex_archive_limit_fingerprint(path: &Path) -> RelatedFileFingerprint {
     // This is a virtual parser input, not a file probe. `size` is an existing
@@ -960,8 +1152,30 @@ fn related_fingerprint_metadata_matches(
     related_paths: &[(String, PathBuf)],
     cached: &SourceFingerprint,
 ) -> Option<bool> {
-    if cached.related_files.len() != related_paths.len() {
+    related_fingerprint_metadata_matches_with_virtual(related_paths, None, cached)
+}
+
+fn related_fingerprint_metadata_matches_with_virtual(
+    related_paths: &[(String, PathBuf)],
+    virtual_related: Option<&RelatedFileFingerprint>,
+    cached: &SourceFingerprint,
+) -> Option<bool> {
+    let expected_count = related_paths.len() + usize::from(virtual_related.is_some());
+    if cached.related_files.len() != expected_count {
         return Some(false);
+    }
+
+    if let Some(expected_virtual) = virtual_related {
+        let Some(actual) = cached
+            .related_files
+            .iter()
+            .find(|related| related.suffix == expected_virtual.suffix)
+        else {
+            return Some(false);
+        };
+        if actual != expected_virtual {
+            return Some(false);
+        }
     }
 
     for (suffix, related_path) in related_paths {
@@ -1044,6 +1258,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
         Self {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
+            saw_own_usage_event: false,
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1187,6 +1402,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
         Self {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
+            saw_own_usage_event: false,
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1332,6 +1548,7 @@ impl From<LegacyCodexStateV19> for CodexParseState {
         Self {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
+            saw_own_usage_event: false,
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             current_model: state.current_model,
             thread_service_tier: state.thread_service_tier,
@@ -1602,6 +1819,17 @@ impl CacheIdentity {
         }
     }
 
+    /// The identity a client's entries were cached under before a parser
+    /// version bump, so tests can seed a stale cache and assert the running
+    /// identity no longer serves it.
+    #[cfg(test)]
+    pub(crate) fn for_client_at_version(client: ClientId, version: u32) -> Self {
+        Self {
+            namespace: client.as_str(),
+            parser_version: version,
+        }
+    }
+
     pub(crate) const fn synthetic() -> Self {
         Self {
             namespace: "synthetic",
@@ -1750,7 +1978,10 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // assistant replies (`compaction`, `branch_summary`, `usage`,
             // `toolResult`), which version-6 caches omit entirely.
             // +1 more: use ordinary Pi session_info names as display titles.
-            (ClientId::Pi, 4),
+            // +1 more: capture provider-reported ChatGPT subscription reply costs.
+            // +1 more: also capture them under Pi's `openai-codex` provider id.
+            // +1 more: treat a zero subscription reply cost with billed tokens as missing.
+            (ClientId::Pi, 7),
             // +1: Kimchi's Pi-compatible messages now carry stable
             // namespaced deduplication keys.
             // +1 more: billed operations, as for Pi. The shared base did not
@@ -1763,7 +1994,10 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // +1 more: Omp requires verified stopReason completion before
             // emitting response dedup keys eligible for Magpie attribution (#1585).
             (ClientId::Omp, 3),
-            (ClientId::Senpi, 2),
+            // +1: capture provider-reported ChatGPT subscription reply costs.
+            // +1 more: also capture them under Pi's `openai-codex` provider id.
+            // +1 more: treat a zero subscription reply cost with billed tokens as missing.
+            (ClientId::Senpi, 5),
             (ClientId::Proma, 0),
             // +3 for Prime Agent's independent history. v1->v2 strips a
             // leading BOM and recovers records containing undecodable
@@ -1857,12 +2091,11 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
     SharedParserFamily {
         // CodeBuddy and WorkBuddy parse their detailed JSONL transcripts
         // and extension logs through the shared `tencent_buddy` module.
-        // Neither carries independent invalidation history. (WorkBuddy's
-        // aggregate-DB fallback lives in `workbuddy.rs` itself; a change
-        // scoped to it belongs in a WorkBuddy offset, not the base.)
+        // WorkBuddy's JSONL copy detection has its own cache version.
+        // v4 adds copy keys, v5 preserves keys from overlapped records.
         name: "tencent buddy",
         base: crate::sessions::tencent_buddy::TENCENT_BUDDY_PARSER_BASE_VERSION,
-        members: &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 0)],
+        members: &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 2)],
     },
     SharedParserFamily {
         // Codebuff and Freebuff read the same `chat-messages.json` shape;
@@ -2017,7 +2250,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v10->v11: also scope span-id-only OTEL records to their source file;
         // unchanged v10 sources must not replay the old globally shared keys.
         // v11->v12: retain missing-vs-populated attribution across rotations.
-        ClientId::Copilot => 12,
+        // v12->v13: attribute OTEL usage to workspaces.
+        ClientId::Copilot => 13,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -2030,10 +2264,15 @@ fn parser_version(client: ClientId) -> u32 {
         // Rebuild once using the DB+WAL fingerprint and full-snapshot parser.
         // v6->v7 also treats malformed assistant JSON as an incomplete read;
         // v6 could cache a valid prefix while silently skipping corrupt rows.
-        ClientId::DevinCli => 7,
+        // v7->v8 rejects composite Fusion routing profiles (`fusion-*`) as
+        // session-level fallback models and adds per-session `log.jsonl` stores.
+        ClientId::DevinCli => 8,
         // Desktop v1 parsed a non-ACP shape and did not track its CLI title
         // lookup; its timestamp handling is unaffected by the #890 follow-up.
-        ClientId::DevinDesktop => 2,
+        // v2->v3 rejects Fusion routing profiles as models, indexes CLI
+        // `sessions/*/meta.json` lookups, and parses SQLite `acp-messages/*.db`
+        // stores alongside legacy NDJSON streams.
+        ClientId::DevinDesktop => 3,
         // WARNING — bumping this discards data that is not recoverable by
         // re-parsing. Claude Code rewrites a transcript in place on
         // resume/compact, and since #994 a Claude entry deliberately carries
@@ -2076,7 +2315,9 @@ fn parser_version(client: ClientId) -> u32 {
         // v3 assigns CLI metering credits per turn instead of putting the
         // conversation sum on the first message. Reparse unchanged sources
         // so cached Unknown costs cannot be token-priced a second time.
-        ClientId::Kiro => 3,
+        // v4 also reads credits from the structured messages.jsonl turn summary.
+        // v5 retains structured turns billed in credits even without text.
+        ClientId::Kiro => 5,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -2155,7 +2396,8 @@ fn parser_version(client: ClientId) -> u32 {
         // message_count = 1 and no provider-reported cost (#1387).
         // v8->v9: unified inference durations are now measured and anchored
         // at request start, while overlap selection retains the source clock.
-        ClientId::Grok => 9,
+        // v9->v10: turn updates cap inclusive cache and reasoning subsets.
+        ClientId::Grok => 10,
         // Droid's cumulative session totals now anchor on the settings file's
         // mtime (floored at providerLockTimestamp) instead of the lock
         // timestamp alone, so a long-running session stops reporting every
@@ -2270,9 +2512,12 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Qwen => 3,
         ClientId::Mux => 1,
         ClientId::Crush => 1,
-        ClientId::Goose => 1,
+        // v1->v2: date recorded calls by the usage ledger.
+        ClientId::Goose => 2,
         // v1->v2: fall back to session_meta / file mtime when usage timestamp is null.
-        ClientId::Antigravity => 2,
+        // v2->v3: resolve Antigravity Gemini 4 orchestrator, worker, and placeholder
+        // aliases at parse time so v2 cached rows and derived totals invalidate.
+        ClientId::Antigravity => 3,
         // v1->v2: include native ChatGPT subscription threads and use their cumulative totals.
         ClientId::Zed => 2,
         ClientId::Trae => 1,
@@ -2291,7 +2536,18 @@ fn parser_version(client: ClientId) -> u32 {
         // v2 preserves actual provider identity; v3 clears stale provider
         // metadata when a persisted reset/sentinel snapshot removes it.
         ClientId::Muse => 3,
-        ClientId::Vibe => 1,
+        // v1->v2: usage comes from the unified session store's recovery
+        // journal when `meta.json` has no `stats` block, reconciled with the
+        // cumulative `tokenUsage` envelope so calls whose segments already
+        // rotated away still count, and every row is attributed to Mistral's
+        // hosted billing channel instead of the model name's publisher
+        // family.
+        // v2->v3: a model the session config assigns to a provider other than
+        // `mistral` keeps that provider and no Mistral billing identity.
+        // v3->v4: the current generation's folded `tokenUsage` snapshot seeds
+        // the journal envelope, so sessions whose retained segments carry no
+        // `set_envelope` keep the usage folded before them.
+        ClientId::Vibe => 4,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
@@ -2303,7 +2559,9 @@ fn parser_version(client: ClientId) -> u32 {
         // carried midnight hour does not suppress its residual daily row.
         ClientId::Capy => 2,
         // v2 retains calls with an explicit zero cost and no token counts.
-        ClientId::Raven => 2,
+        // v2->v3: delegated sub-agent rows that repeat another record are
+        // skipped, and rows written before `schema_version` are counted.
+        ClientId::Raven => 3,
         // Shared-family members are versioned by `SHARED_PARSER_FAMILIES`
         // through the roster lookup at the top of this function. Listing
         // them here keeps the match exhaustive at compile time; reaching
@@ -4877,11 +5135,12 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 ///
 /// Most warm validation uses size + mtime + samples
 /// ([`primary_fingerprint_matches`] and [`related_fingerprint_metadata_matches`]).
-/// Codex reads `content_hash` for incremental resume, while Prime hashes the
-/// complete transcript on every warm hit because its cached messages and
-/// reconciliation accounting must describe one exact byte snapshot. Generic
-/// parsers and SQLite sources store a zero sentinel so their changed or cold
-/// files do not pay for a whole-file hash that cannot affect parsing.
+/// Codex reads `content_hash` for incremental resume, while Prime and Devin
+/// CLI session logs hash the complete bytes on every warm hit because their
+/// cached messages and reconciliation/recount accounting must describe one
+/// exact byte snapshot. Generic parsers and SQLite sources store a zero
+/// sentinel so their changed or cold files do not pay for a whole-file hash
+/// that cannot affect parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContentHashMode {
     Full,
@@ -6384,8 +6643,438 @@ mod tests {
 
     #[test]
     fn test_devin_parser_versions_invalidate_v5_row_stats_entries() {
-        assert_eq!(parser_version(ClientId::DevinCli), 7);
-        assert_eq!(parser_version(ClientId::DevinDesktop), 2);
+        assert_eq!(parser_version(ClientId::DevinCli), 8);
+        assert_eq!(parser_version(ClientId::DevinDesktop), 3);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn devin_cli_rebuilds_predecessor_v7_cache_for_unchanged_sqlite() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let db_path = home.path().join(".local/share/devin/cli/sessions.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, working_directory TEXT, title TEXT);
+             CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT, chat_message TEXT, created_at INTEGER);
+             INSERT INTO sessions VALUES (
+                 'sess-fusion',
+                 'fusion-claude-opus-4-6-medium-sidekick-swe-2-medium',
+                 '/tmp/devin-project',
+                 'Fusion task'
+             );",
+        )
+        .unwrap();
+        // Row without generation_model: v7 fell back to the composite Fusion
+        // profile string, while v8 skips composite routing profiles.
+        conn.execute(
+            "INSERT INTO message_nodes (session_id, chat_message, created_at) VALUES ('sess-fusion', ?1, 1700000000)",
+            [serde_json::json!({
+                "role": "assistant",
+                "metadata": {
+                    "request_id": "req-fusion-only",
+                    "metrics": {"input_tokens": 120, "output_tokens": 30}
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+        // Row with concrete generation_model: kept by v8.
+        conn.execute(
+            "INSERT INTO message_nodes (session_id, chat_message, created_at) VALUES ('sess-fusion', ?1, 1700000010)",
+            [serde_json::json!({
+                "role": "assistant",
+                "metadata": {
+                    "request_id": "req-concrete",
+                    "generation_model": "claude-opus-4-6",
+                    "metrics": {"input_tokens": 80, "output_tokens": 15}
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+        let identity = CacheIdentity::for_client(ClientId::DevinCli);
+        assert_eq!(identity.parser_version, 8);
+        let predecessor = CacheIdentity {
+            namespace: identity.namespace,
+            parser_version: 7,
+        };
+        let current_messages = crate::sessions::devin::parse_devin_cli_sqlite(&db_path);
+        assert_eq!(current_messages.len(), 1);
+        let fingerprint = SourceFingerprint::from_sqlite_path(&db_path).unwrap();
+
+        let mut stale_v7_row = current_messages[0].clone();
+        stale_v7_row.model_id = "fusion-claude-opus-4-6-medium-sidekick-swe-2-medium".into();
+        stale_v7_row.tokens.input = 120;
+        stale_v7_row.tokens.output = 30;
+        stale_v7_row.dedup_key = Some("devin-cli:sess-fusion:request:req-fusion-only".to_string());
+        let legacy_messages = vec![stale_v7_row, current_messages[0].clone()];
+
+        let entry = CachedSourceEntry::new(
+            predecessor,
+            &db_path,
+            fingerprint.clone(),
+            legacy_messages,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(identity, &db_path);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, predecessor, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+        assert!(matches!(
+            read_shard(&shard, identity),
+            ShardReadStatus::Stale
+        ));
+
+        let scan = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["devin-cli".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+        let rebuilt = scan();
+        assert_eq!(
+            rebuilt.len(),
+            1,
+            "unchanged v7 shard must be reparsed so composite Fusion fallback rows are dropped"
+        );
+        assert_eq!(rebuilt[0].model_id, "claude-opus-4-6");
+        assert_eq!(rebuilt[0].tokens.input, 80);
+        assert_eq!(rebuilt[0].tokens.output, 15);
+        assert!(matches!(
+            SourceFingerprint::check_sqlite_path(&db_path, Some(&fingerprint)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        let cache = SourceMessageCache::load();
+        let persisted = cache.get(identity, &db_path).unwrap();
+        assert_eq!(persisted.parser_version, 8);
+        assert_eq!(persisted.messages, rebuilt);
+        assert_eq!(scan(), rebuilt);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn devin_desktop_rebuilds_predecessor_v2_cache_for_unchanged_ndjson() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+
+        let meta_path = home
+            .path()
+            .join(".local/share/devin/cli/sessions/cli-meta-1/meta.json");
+        fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        fs::write(
+            &meta_path,
+            r#"{"id":"cli-meta-1","title":"Build the release","model":"claude-opus-4-6","working_directory":"/tmp/devin-ws"}"#,
+        )
+        .unwrap();
+
+        let ndjson_path = home
+            .path()
+            .join("Library/Application Support/Devin/User/acp-events/desktop-session.ndjson");
+        fs::create_dir_all(ndjson_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ndjson_path,
+            concat!(
+                r#"{"notification":{"sessionUpdate":"session_info_update","title":"Build the release"}}"#,
+                "\n",
+                r#"{"notification":{"sessionUpdate":"usage_update","_meta":{"cognition.ai/inputTokens":100,"cognition.ai/outputTokens":20,"cognition.ai/cachedReadTokens":10}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let identity = CacheIdentity::for_client(ClientId::DevinDesktop);
+        assert_eq!(identity.parser_version, 3);
+        let predecessor = CacheIdentity {
+            namespace: identity.namespace,
+            parser_version: 2,
+        };
+        let lookup_paths = vec![meta_path.clone()];
+        let fingerprint = match SourceFingerprint::check_devin_desktop_path_samples_only(
+            &ndjson_path,
+            &lookup_paths,
+            None,
+        ) {
+            Some(FingerprintStatus::Changed(fp)) => fp,
+            other => panic!("expected initial desktop fingerprint, got {other:?}"),
+        };
+
+        let lookup = crate::sessions::devin::load_devin_desktop_session_lookup(&lookup_paths);
+        let mut legacy =
+            crate::sessions::devin::parse_devin_desktop_ndjson_with_lookup(&ndjson_path, &lookup);
+        assert_eq!(legacy.len(), 1);
+        // Simulate predecessor v2 output that did not resolve CLI meta.json
+        // lookups and could carry a composite Fusion routing profile.
+        legacy[0].session_id = "desktop-session".into();
+        legacy[0].model_id = "fusion-claude-opus-4-6-medium-sidekick-swe-2-medium".into();
+        legacy[0].workspace_key = None;
+
+        let entry = CachedSourceEntry::new(
+            predecessor,
+            &ndjson_path,
+            fingerprint.clone(),
+            legacy,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(identity, &ndjson_path);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, predecessor, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+        assert!(matches!(
+            read_shard(&shard, identity),
+            ShardReadStatus::Stale
+        ));
+
+        let scan = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["devin-desktop".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+        let rebuilt = scan();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(
+            rebuilt[0].session_id, "cli-meta-1",
+            "unchanged v2 desktop shard must reparse with CLI meta.json lookup"
+        );
+        assert_eq!(rebuilt[0].model_id, "claude-opus-4-6");
+        assert_eq!(rebuilt[0].workspace_key.as_deref(), Some("/tmp/devin-ws"));
+        assert!(matches!(
+            SourceFingerprint::check_devin_desktop_path_samples_only(
+                &ndjson_path,
+                &lookup_paths,
+                Some(&fingerprint),
+            ),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        let cache = SourceMessageCache::load();
+        let persisted = cache.get(identity, &ndjson_path).unwrap();
+        assert_eq!(persisted.parser_version, 3);
+        assert_eq!(persisted.messages, rebuilt);
+        assert_eq!(scan(), rebuilt);
+    }
+
+    #[test]
+    fn test_devin_cli_log_fingerprint_invalidates_when_sibling_meta_changes() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("sessions/sess-1");
+        fs::create_dir_all(&session_dir).unwrap();
+        let log_path = session_dir.join("log.jsonl");
+        let meta_path = session_dir.join("meta.json");
+        fs::write(&log_path, "{\"kind\":\"node\"}\n").unwrap();
+
+        // Initially absent meta.json produces a stable exact fingerprint.
+        let fp_no_meta = match SourceFingerprint::check_devin_cli_log_path(&log_path, None).unwrap()
+        {
+            FingerprintStatus::Changed(fp) => fp,
+            FingerprintStatus::Unchanged => panic!("initial check must report Changed"),
+        };
+        assert_ne!(
+            fp_no_meta.content_hash, [0_u8; 32],
+            "exact log fingerprint must carry full SHA-256 content_hash"
+        );
+        assert_eq!(
+            SourceFingerprint::check_devin_cli_log_path(&log_path, Some(&fp_no_meta)),
+            Some(FingerprintStatus::Unchanged)
+        );
+
+        // Creating sibling meta.json invalidates even though log.jsonl is untouched.
+        fs::write(&meta_path, r#"{"id":"sess-1","model":"gpt-5"}"#).unwrap();
+        let fp_with_meta = match SourceFingerprint::check_devin_cli_log_path(
+            &log_path,
+            Some(&fp_no_meta),
+        )
+        .unwrap()
+        {
+            FingerprintStatus::Changed(fp) => fp,
+            FingerprintStatus::Unchanged => {
+                panic!("creating meta.json must invalidate cache")
+            }
+        };
+        assert_eq!(
+            SourceFingerprint::check_devin_cli_log_path(&log_path, Some(&fp_with_meta)),
+            Some(FingerprintStatus::Unchanged)
+        );
+
+        // In-place edits in an unsampled byte window of log.jsonl or meta.json
+        // with preserved size, mtime, and sample hashes must still invalidate.
+        let head_pad = "a".repeat(5_000);
+        let tail_pad = "b".repeat(35_000);
+        let log_v1 = format!("{{\"kind\":\"event\",\"h\":\"{head_pad}\"}}\n{{\"kind\":\"node\",\"v\":1000}}\n{{\"kind\":\"event\",\"t\":\"{tail_pad}\"}}\n");
+        let log_v2 = format!("{{\"kind\":\"event\",\"h\":\"{head_pad}\"}}\n{{\"kind\":\"node\",\"v\":2000}}\n{{\"kind\":\"event\",\"t\":\"{tail_pad}\"}}\n");
+        let meta_v1 = format!("{{\"id\":\"sess-1\",\"h\":\"{head_pad}\",\"model\":\"claude-sonnet-4-5\",\"t\":\"{tail_pad}\"}}");
+        let meta_v2 = format!("{{\"id\":\"sess-1\",\"h\":\"{head_pad}\",\"model\":\"claude-sonnet-4-6\",\"t\":\"{tail_pad}\"}}");
+        assert_eq!(log_v1.len(), log_v2.len());
+        assert_eq!(meta_v1.len(), meta_v2.len());
+
+        fs::write(&log_path, &log_v1).unwrap();
+        fs::write(&meta_path, &meta_v1).unwrap();
+        let fp_large = match SourceFingerprint::check_devin_cli_log_path(&log_path, None).unwrap() {
+            FingerprintStatus::Changed(fp) => fp,
+            FingerprintStatus::Unchanged => panic!("expected Changed"),
+        };
+
+        // Rewrite log.jsonl in place while preserving mtime.
+        let log_mtime = fs::metadata(&log_path).unwrap().modified().unwrap();
+        fs::write(&log_path, &log_v2).unwrap();
+        File::options()
+            .write(true)
+            .open(&log_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(log_mtime))
+            .unwrap();
+        let fp_log_edited = match SourceFingerprint::check_devin_cli_log_path(
+            &log_path,
+            Some(&fp_large),
+        )
+        .unwrap()
+        {
+            FingerprintStatus::Changed(fp) => fp,
+            FingerprintStatus::Unchanged => {
+                panic!("unsampled in-place log.jsonl edit must invalidate exact fingerprint")
+            }
+        };
+        assert_eq!(fp_log_edited.size, fp_large.size);
+        assert_eq!(fp_log_edited.modified_ns, fp_large.modified_ns);
+        assert_eq!(fp_log_edited.sample_hashes, fp_large.sample_hashes);
+        assert_ne!(fp_log_edited.content_hash, fp_large.content_hash);
+
+        // Rewrite meta.json in place while preserving mtime.
+        let meta_mtime = fs::metadata(&meta_path).unwrap().modified().unwrap();
+        fs::write(&meta_path, &meta_v2).unwrap();
+        File::options()
+            .write(true)
+            .open(&meta_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(meta_mtime))
+            .unwrap();
+        let fp_meta_edited =
+            match SourceFingerprint::check_devin_cli_log_path(&log_path, Some(&fp_log_edited))
+                .unwrap()
+            {
+                FingerprintStatus::Changed(fp) => fp,
+                FingerprintStatus::Unchanged => {
+                    panic!("unsampled in-place meta.json edit must invalidate exact fingerprint")
+                }
+            };
+        assert_eq!(
+            fp_meta_edited.related_files[0].size,
+            fp_log_edited.related_files[0].size
+        );
+        assert_eq!(
+            fp_meta_edited.related_files[0].modified_ns,
+            fp_log_edited.related_files[0].modified_ns
+        );
+        assert_eq!(
+            fp_meta_edited.related_files[0].sample_hashes,
+            fp_log_edited.related_files[0].sample_hashes
+        );
+        assert_ne!(
+            fp_meta_edited.related_files[0].content_hash,
+            fp_log_edited.related_files[0].content_hash
+        );
+
+        // Removing meta.json invalidates back.
+        fs::remove_file(&meta_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_devin_cli_log_path(&log_path, Some(&fp_meta_edited)),
+            Some(FingerprintStatus::Changed(_))
+        ));
+    }
+
+    #[test]
+    fn test_devin_desktop_sqlite_fingerprint_watches_wal_and_cli_meta_digest() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("desktop.db");
+        let wal_path = dir.path().join("desktop.db-wal");
+        let meta_path = dir.path().join("sessions/sess-1/meta.json");
+        fs::create_dir_all(meta_path.parent().unwrap()).unwrap();
+        fs::write(&db_path, b"sqlite-placeholder").unwrap();
+        fs::write(
+            &meta_path,
+            r#"{"id":"sess-1","title":"Task A","model":"gpt-5"}"#,
+        )
+        .unwrap();
+
+        let lookup_paths = vec![meta_path.clone()];
+        let fp_initial = match SourceFingerprint::check_devin_desktop_path_samples_only(
+            &db_path,
+            &lookup_paths,
+            None,
+        )
+        .unwrap()
+        {
+            FingerprintStatus::Changed(fp) => fp,
+            FingerprintStatus::Unchanged => panic!("initial check must report Changed"),
+        };
+        assert_eq!(
+            SourceFingerprint::check_devin_desktop_path_samples_only(
+                &db_path,
+                &lookup_paths,
+                Some(&fp_initial),
+            ),
+            Some(FingerprintStatus::Unchanged)
+        );
+
+        // Appending/creating Desktop DB `-wal` invalidates even with DB untouched.
+        fs::write(&wal_path, b"wal-frame-1").unwrap();
+        let fp_wal = match SourceFingerprint::check_devin_desktop_path_samples_only(
+            &db_path,
+            &lookup_paths,
+            Some(&fp_initial),
+        )
+        .unwrap()
+        {
+            FingerprintStatus::Changed(fp) => fp,
+            FingerprintStatus::Unchanged => panic!("creating Desktop -wal must invalidate cache"),
+        };
+        assert_eq!(
+            SourceFingerprint::check_devin_desktop_path_samples_only(
+                &db_path,
+                &lookup_paths,
+                Some(&fp_wal),
+            ),
+            Some(FingerprintStatus::Unchanged)
+        );
+
+        // Editing CLI meta.json invalidates the virtual `devin-cli-metas` digest.
+        fs::write(
+            &meta_path,
+            r#"{"id":"sess-1","title":"Task A","model":"claude-opus-4-6"}"#,
+        )
+        .unwrap();
+        let fp_meta_edited = match SourceFingerprint::check_devin_desktop_path_samples_only(
+            &db_path,
+            &lookup_paths,
+            Some(&fp_wal),
+        )
+        .unwrap()
+        {
+            FingerprintStatus::Changed(fp) => fp,
+            FingerprintStatus::Unchanged => panic!("editing CLI meta.json must invalidate cache"),
+        };
+
+        // Transitioning to empty lookup paths invalidates too.
+        assert!(matches!(
+            SourceFingerprint::check_devin_desktop_path_samples_only(
+                &db_path,
+                &[],
+                Some(&fp_meta_edited),
+            ),
+            Some(FingerprintStatus::Changed(_))
+        ));
     }
 
     #[test]
@@ -6457,7 +7146,7 @@ mod tests {
         let cache = SourceMessageCache::load();
         for path in &paths {
             let entry = cache.get(identity, path).unwrap();
-            assert_eq!(entry.parser_version, 12);
+            assert_eq!(entry.parser_version, identity.parser_version);
             assert!(entry.messages[0]
                 .dedup_key
                 .as_ref()
@@ -6536,7 +7225,7 @@ mod tests {
             let cache = SourceMessageCache::load();
             for path in &paths {
                 let entry = cache.get(identity, path).unwrap();
-                assert_eq!(entry.parser_version, 12);
+                assert_eq!(entry.parser_version, identity.parser_version);
                 assert!(entry.messages[0]
                     .dedup_key
                     .as_ref()
@@ -6569,6 +7258,7 @@ mod tests {
             model: ContextOrigin::Missing,
             session: ContextOrigin::Trace,
             agent: ContextOrigin::Record,
+            workspace: None,
         });
         assert_eq!(bincode::options().serialize(&message).unwrap(), before);
         let restored: UnifiedMessage = bincode::options().deserialize(&before).unwrap();
@@ -6588,6 +7278,7 @@ mod tests {
             model: ContextOrigin::Missing,
             session: ContextOrigin::Trace,
             agent: ContextOrigin::Record,
+            workspace: None,
         });
         entry.messages[0].billing_identity = crate::sessions::BillingIdentity::from_explicit(
             Some("private-gateway"),
@@ -6666,8 +7357,68 @@ mod tests {
     }
 
     #[test]
-    fn test_copilot_context_parser_version_invalidates_pre_v12_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 12);
+    fn test_copilot_workspace_parser_version_invalidates_pre_v13_entries() {
+        assert_eq!(parser_version(ClientId::Copilot), 13);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_v12_shards_are_reparsed_with_workspace_attribution() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let otel = home.path().join(".copilot/otel");
+        fs::create_dir_all(&otel).unwrap();
+        let source = otel.join("copilot.jsonl");
+        fs::write(
+            &source,
+            r#"{"type":"span","traceId":"trace-workspace","spanId":"span-workspace","name":"chat gpt-4o","startTime":[1775934260,0],"resource":{"_rawAttributes":[["cwd","/workspaces/repo"]]},"attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"gpt-4o","gen_ai.conversation.id":"session","gen_ai.usage.input_tokens":10}}"#,
+        )
+        .unwrap();
+        let identity = CacheIdentity::for_client(ClientId::Copilot);
+        let predecessor = CacheIdentity {
+            namespace: identity.namespace,
+            parser_version: 12,
+        };
+        let fingerprint = SourceFingerprint::from_path(&source).unwrap();
+        let mut legacy = crate::sessions::copilot::parse_copilot_file(&source);
+        assert_eq!(legacy.len(), 1);
+        legacy[0].set_workspace(None::<String>, None::<String>);
+        let entry = CachedSourceEntry::new(
+            predecessor,
+            &source,
+            fingerprint.clone(),
+            legacy,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(identity, &source);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(&shard, predecessor, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+        let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
+            home.path().to_str().unwrap(),
+            &["copilot".to_string()],
+            None,
+            false,
+            &crate::scanner::ScannerSettings::default(),
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].workspace_key.as_deref(),
+            Some("/workspaces/repo")
+        );
+        assert_eq!(
+            SourceFingerprint::from_path(&source).unwrap(),
+            fingerprint,
+            "parser-version invalidation must not require a source rewrite"
+        );
+        let rebuilt = SourceMessageCache::load();
+        let rebuilt = rebuilt.get(identity, &source).unwrap();
+        assert_eq!(rebuilt.parser_version, identity.parser_version);
+        assert_eq!(
+            rebuilt.messages[0].workspace_key.as_deref(),
+            Some("/workspaces/repo")
+        );
     }
 
     #[test]
@@ -6686,10 +7437,10 @@ mod tests {
         // cache entries are also invalidated.
         assert_eq!(parser_version(ClientId::Junie), 3);
         assert_eq!(parser_version(ClientId::Jcode), 8);
-        assert_eq!(parser_version(ClientId::DevinCli), 7);
+        assert_eq!(parser_version(ClientId::DevinCli), 8);
         assert_eq!(parser_version(ClientId::Zcode), 3);
         assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 3);
+        assert_eq!(parser_version(ClientId::Kiro), 5);
     }
 
     #[test]
@@ -6868,6 +7619,86 @@ mod tests {
         assert_eq!(scan(), rebuilt, "the rebuilt v2 entry must be a warm hit");
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn workbuddy_rebuilds_cached_session_keys_before_deduping_copies() {
+        let cache_home = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_home.path());
+        let project = home.path().join(".workbuddy/projects/fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        let record = |session: &str, event: &str, input: i64| {
+            serde_json::json!({
+                "id": event,
+                "type": "function_call",
+                "sessionId": session,
+                "timestamp": 1782883200000_i64,
+                "providerData": {"messageId": "provider", "requestModelId": "glm-5.2",
+                    "rawUsage": {"prompt_tokens": input, "completion_tokens": 5}}
+            })
+        };
+        let source = project.join("original.jsonl");
+        std::fs::write(
+            &source,
+            format!(
+                "{}\n{}\n",
+                record("original", "event", 10),
+                record("original", "overlap", 20)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("copy.jsonl"),
+            record("copy", "event", 10).to_string(),
+        )
+        .unwrap();
+
+        let current = CacheIdentity::for_client(ClientId::WorkBuddy);
+        let shard = cache_shard_path(current, &source);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        let parsed = crate::sessions::workbuddy::parse_workbuddy_file(&source);
+        assert_eq!(parsed.len(), 1);
+        for (parser_version, stale_key) in [
+            (3, "workbuddy:original:provider"),
+            (
+                4,
+                "workbuddy-copy:1782883200000:\"provider\":\"overlap\"\0workbuddy:original:provider",
+            ),
+        ] {
+            let old = CacheIdentity {
+                parser_version,
+                ..current
+            };
+            let mut stale = parsed.clone();
+            stale[0].dedup_key = Some(stale_key.to_string());
+            let entry = CachedSourceEntry::new(
+                old,
+                &source,
+                SourceFingerprint::from_path(&source).unwrap(),
+                stale,
+                Vec::new(),
+                None,
+            );
+            write_shard_with_limit(&shard, old, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
+
+            for _ in 0..2 {
+                let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
+                    home.path().to_str().unwrap(),
+                    &["workbuddy".to_string()],
+                    None,
+                    false,
+                    &crate::scanner::ScannerSettings::default(),
+                );
+                assert_eq!(messages.len(), 1, "stale cache version {parser_version}");
+                assert_eq!(messages[0].tokens.total(), 25);
+            }
+            let cache = SourceMessageCache::load();
+            let rebuilt = cache.get(current, &source).unwrap();
+            assert_eq!(rebuilt.parser_version, 5);
+            assert_eq!(rebuilt.messages[0].dedup_key, parsed[0].dedup_key);
+        }
+    }
+
     /// Successive parser changes each need their own version. #1285 took v2
     /// for the compressed-archive decode. #1278 then needed v3, not a reuse of
     /// 2: a warm v2 cache carries neither the dedup keys nor the reasoning
@@ -6909,10 +7740,11 @@ mod tests {
             (ClientId::PrimeAgent, 6),
         ] {
             let current = CacheIdentity::for_client(client);
-            let expected_diff = if matches!(client, ClientId::Omp | ClientId::Pi) {
-                4
-            } else {
-                3
+            let expected_diff = match client {
+                ClientId::Pi => 7,
+                ClientId::Senpi => 6,
+                ClientId::Omp => 4,
+                _ => 3,
             };
             assert_eq!(
                 current.parser_version,
@@ -6959,10 +7791,11 @@ mod tests {
             (ClientId::PrimeAgent, 8),
         ] {
             let current = CacheIdentity::for_client(client);
-            let expected_diff = if matches!(client, ClientId::Omp | ClientId::Pi) {
-                2
-            } else {
-                1
+            let expected_diff = match client {
+                ClientId::Pi => 5,
+                ClientId::Senpi => 4,
+                ClientId::Omp => 2,
+                _ => 1,
             };
             assert_eq!(
                 current.parser_version,
@@ -7009,10 +7842,11 @@ mod tests {
             (ClientId::PrimeAgent, 7),
         ] {
             let current = CacheIdentity::for_client(client);
-            let expected_diff = if matches!(client, ClientId::Omp | ClientId::Pi) {
-                3
-            } else {
-                2
+            let expected_diff = match client {
+                ClientId::Pi => 6,
+                ClientId::Senpi => 5,
+                ClientId::Omp => 3,
+                _ => 2,
             };
             assert_eq!(
                 current.parser_version,
@@ -7328,7 +8162,7 @@ mod tests {
         // A closed Grok log keeps its fingerprint forever, so only the version
         // bump discards v8 rows (shipped in 4.20.0) that carry no inference
         // duration and still sit on the completion clock.
-        assert_eq!(parser_version(ClientId::Grok), 9);
+        assert_eq!(parser_version(ClientId::Grok), 10);
     }
 
     #[test]
@@ -7337,7 +8171,7 @@ mod tests {
         // fingerprints forever, so only the family version retires the v2 rows
         // that were cached before either duration source was read.
         assert_eq!(parser_version(ClientId::CodeBuddy), 3);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 3);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 5);
     }
 
     #[test]
@@ -7417,8 +8251,8 @@ mod tests {
         let cache = SourceMessageCache::load();
         let rebuilt = cache
             .get(current_identity, &source)
-            .expect("the v9 parse must replace the stale v7 row");
-        assert_eq!(rebuilt.parser_version, 9);
+            .expect("the current parser must replace the stale v7 row");
+        assert_eq!(rebuilt.parser_version, current_identity.parser_version);
         assert_eq!(rebuilt.messages[0].message_count, 8);
         assert_eq!(
             rebuilt.messages[0].cost_source,
@@ -9187,7 +10021,7 @@ mod tests {
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 1);
+        assert_eq!(parser_version(ClientId::Vibe), 4);
     }
 
     #[test]
@@ -9642,10 +10476,10 @@ mod tests {
             (
                 "pi-format",
                 &[
-                    (ClientId::Pi, 4),
+                    (ClientId::Pi, 7),
                     (ClientId::Kimchi, 2),
                     (ClientId::Omp, 3),
-                    (ClientId::Senpi, 2),
+                    (ClientId::Senpi, 5),
                     (ClientId::Proma, 0),
                     (ClientId::PrimeAgent, 4),
                 ],
@@ -9669,7 +10503,7 @@ mod tests {
             ),
             (
                 "tencent buddy",
-                &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 0)],
+                &[(ClientId::CodeBuddy, 0), (ClientId::WorkBuddy, 2)],
             ),
             (
                 "codebuff chat",
@@ -9963,6 +10797,134 @@ mod tests {
         std::fs::write(&messages_path, b"message-2\n").unwrap();
         let updated_messages = SourceFingerprint::from_kiro_path(&session_path).unwrap();
         assert_ne!(with_messages, updated_messages);
+    }
+
+    #[test]
+    fn test_vibe_fingerprint_tracks_journal_segment_changes() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("unified/sess-fingerprint");
+        std::fs::create_dir_all(session_dir.join("journal")).unwrap();
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(&meta_path, br#"{"session_id":"sess-fingerprint"}"#).unwrap();
+
+        let journal_path = session_dir.join("journal/0000000000000001.jsonl");
+        std::fs::write(&journal_path, b"event-one\n").unwrap();
+        let base = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_eq!(base.related_files.len(), 1);
+
+        // An append landing after the last meta.json write must invalidate.
+        std::fs::write(&journal_path, b"event-one\nevent-two\n").unwrap();
+        let appended = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(base, appended);
+
+        // A new segment appearing (rotation starts a fresh file) must
+        // invalidate even when the old segment is untouched.
+        std::fs::write(
+            session_dir.join("journal/0000000000000002.jsonl"),
+            b"event-three\n",
+        )
+        .unwrap();
+        let rotated_in = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(appended, rotated_in);
+
+        // The old segment falling out of the retained set must invalidate too.
+        std::fs::remove_file(&journal_path).unwrap();
+        let rotated_out = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(rotated_in, rotated_out);
+    }
+
+    #[test]
+    fn test_vibe_fingerprint_tracks_current_generation_projection_state() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("unified/sess-generation");
+        std::fs::create_dir_all(session_dir.join("journal")).unwrap();
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(&meta_path, br#"{"session_id":"sess-generation"}"#).unwrap();
+        let current_path = session_dir.join("CURRENT");
+        std::fs::write(&current_path, br#"{"generation":"0000000000000001"}"#).unwrap();
+        let first = session_dir.join("generations/0000000000000001");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("projection-state.json"), b"usage-one\n").unwrap();
+        let base = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+
+        // A fold publishes a new generation and repoints `CURRENT` at it.
+        let second = session_dir.join("generations/0000000000000002");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("projection-state.json"), b"usage-two\n").unwrap();
+        std::fs::write(&current_path, br#"{"generation":"0000000000000002"}"#).unwrap();
+        let refolded = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(base, refolded);
+
+        // The projection state `CURRENT` names must participate as well.
+        std::fs::write(second.join("projection-state.json"), b"usage-three\n").unwrap();
+        let rewritten = SourceFingerprint::from_vibe_path(&meta_path).unwrap();
+        assert_ne!(refolded, rewritten);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_vibe_parser_version_bump_reparses_stale_cached_rows() {
+        let temp_home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(temp_home.path());
+
+        // A unified-layout session whose journal carries billable usage.
+        let session_dir = temp_home.path().join("unified/sess-v2-migration");
+        std::fs::create_dir_all(session_dir.join("journal")).unwrap();
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(
+            &meta_path,
+            br#"{"session_id":"sess-v2-migration","config":{"active_model":"zai-glm-5-3"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            session_dir.join("journal/0000000000000001.jsonl"),
+            b"{\"type\":\"action_result\",\"payload\":{\"result\":{\"type\":\"completion_succeeded\",\"result\":{\"usage\":{\"input_tokens\":15000,\"output_tokens\":900,\"cached_input_tokens\":12000,\"total_tokens\":15900}}}}}\n",
+        )
+        .unwrap();
+
+        // Seed the cache the way a v1-era scan left it: an entry under the
+        // pre-bump identity holding the stale row shape (family-inferred
+        // provider, no billing identity, zero usage from a stats-less parse).
+        let stale_row = crate::sessions::UnifiedMessage::new_with_dedup(
+            "vibe",
+            "zai-glm-5-3",
+            "zai",
+            "sess-v2-migration",
+            0,
+            crate::TokenBreakdown::default(),
+            0.0,
+            Some("vibe:sess-v2-migration".to_string()),
+        );
+        let mut cache = SourceMessageCache::load();
+        cache.insert(CachedSourceEntry::new(
+            CacheIdentity::for_client_at_version(ClientId::Vibe, 1),
+            &meta_path,
+            SourceFingerprint::from_vibe_path(&meta_path).unwrap(),
+            vec![stale_row],
+            Vec::new(),
+            None,
+        ));
+        cache.save_if_dirty();
+        drop(cache);
+
+        // The running v2 identity must not serve the v1 entry: the lane
+        // re-parses instead of replaying the stale row.
+        assert!(
+            SourceMessageCache::load()
+                .get(CacheIdentity::for_client(ClientId::Vibe), &meta_path)
+                .is_none(),
+            "a v1-cached vibe entry must be invalidated by the v2 parser version"
+        );
+
+        // The re-parse produces the journal usage and the Mistral billing
+        // attribution the bump exists to deliver.
+        let messages = crate::sessions::vibe::parse_vibe_file(&meta_path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 3000); // 15000 - 12000
+        assert_eq!(messages[0].tokens.output, 900);
+        assert_eq!(messages[0].tokens.cache_read, 12000);
+        assert_eq!(messages[0].provider_id, "mistralai");
+        assert_eq!(messages[0].billing_identity.id(), Some("mistral"));
     }
 
     #[test]
@@ -10871,29 +11833,213 @@ mod tests {
 
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
-        assert_eq!(parser_version(ClientId::Antigravity), 2);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 2);
-        assert_eq!(parser_version(ClientId::AntigravityExtension), 2);
+        assert_eq!(parser_version(ClientId::Antigravity), 3);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 3);
+        assert_eq!(parser_version(ClientId::AntigravityExtension), 3);
 
-        let pre_bump_generation = parser_generation_for_versions(
-            ClientId::ALL.iter().copied().map(|c| {
-                if c == ClientId::Antigravity
-                    || c == ClientId::AntigravityCli
-                    || c == ClientId::AntigravityExtension
-                {
-                    1
-                } else {
-                    parser_version(c)
-                }
-            }),
-            CLAUDE_RETAINED_PARSE_GENERATION,
+        for stale_version in [1, 2] {
+            let stale_generation = parser_generation_for_versions(
+                ClientId::ALL.iter().copied().map(|c| {
+                    if c == ClientId::Antigravity
+                        || c == ClientId::AntigravityCli
+                        || c == ClientId::AntigravityExtension
+                    {
+                        stale_version
+                    } else {
+                        parser_version(c)
+                    }
+                }),
+                CLAUDE_RETAINED_PARSE_GENERATION,
+            );
+            assert_ne!(
+                parser_generation(),
+                stale_generation,
+                "bumping Antigravity family to v3 must invalidate v{stale_version} parser_generation(), \
+                 preventing stale warm caches from reusing pre-v3 totals"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_antigravity_v2_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
+        let cache_home = TempDir::new().unwrap();
+        let source_home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_home.path());
+        let source_home_str = source_home.path().to_str().unwrap();
+
+        let cli_dir = std::path::PathBuf::from(
+            ClientId::AntigravityCli
+                .data()
+                .resolve_path_with_env_strategy(source_home_str, false),
         );
-        assert_ne!(
-            parser_generation(),
-            pre_bump_generation,
-            "bumping Antigravity family to v2 must invalidate parser_generation(), \
-             preventing stale warm caches from reusing pre-v2 totals"
+        let ext_dir = std::path::PathBuf::from(
+            ClientId::AntigravityExtension
+                .data()
+                .resolve_path_with_env_strategy(source_home_str, false),
         );
+        let jsonl_dir = std::path::PathBuf::from(
+            ClientId::Antigravity
+                .data()
+                .resolve_path_with_env_strategy(source_home_str, false),
+        );
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&jsonl_dir).unwrap();
+
+        let cli_db = cli_dir.join("orchestrator-cli.db");
+        crate::sessions::antigravity_cli::write_test_conversation_for_cache(
+            &cli_db,
+            &[
+                (
+                    Some("gemini-flash-worker-agy"),
+                    Some("Gemini 4 Hydrogen (Orchestrator)"),
+                    "cli-resp-0",
+                ),
+                (
+                    Some("gemini-pro-orchestrator-neon"),
+                    Some("Orchestrator (Neon)"),
+                    "cli-resp-1",
+                ),
+                (
+                    Some("gemini-pro-orchestrator-g1-pro"),
+                    Some("Orchestrator (Argon)"),
+                    "cli-resp-2",
+                ),
+                (None, Some("Orchestrator (Argon)"), "cli-resp-3"),
+            ],
+        );
+
+        let ext_db = ext_dir.join("orchestrator-ext.db");
+        crate::sessions::antigravity_cli::write_test_conversation_for_cache(
+            &ext_db,
+            &[(
+                Some("gemini-pro-orchestrator-g1-pro"),
+                Some("Orchestrator (Argon)"),
+                "ext-resp-0",
+            )],
+        );
+
+        let jsonl_path = jsonl_dir.join("sess-orchestrator.jsonl");
+        std::fs::write(
+            &jsonl_path,
+            concat!(
+                r#"{"type":"usage","formatVersion":2,"sessionId":"sess-orch","modelId":"gemini-pro-orchestrator-neon","responseId":"jsonl-resp-0","timestamp":1776000000000,"input":500,"responseOutputTokens":300,"cacheRead":1000,"reasoning":40}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        for (client, path, stale_model) in [
+            (ClientId::AntigravityCli, &cli_db, "gemini-flash-worker-agy"),
+            (
+                ClientId::AntigravityExtension,
+                &ext_db,
+                "gemini-pro-orchestrator-g1-pro",
+            ),
+            (
+                ClientId::Antigravity,
+                &jsonl_path,
+                "gemini-pro-orchestrator-neon",
+            ),
+        ] {
+            let current_identity = CacheIdentity::for_client(client);
+            assert_eq!(current_identity.parser_version, 3);
+            let stale_identity = CacheIdentity {
+                namespace: current_identity.namespace,
+                parser_version: 2,
+            };
+            let fingerprint = SourceFingerprint::from_path(path).unwrap();
+            let stale_message = UnifiedMessage::new(
+                client.as_str(),
+                stale_model,
+                "antigravity",
+                "sess-orch",
+                1_776_000_000_000,
+                crate::TokenBreakdown {
+                    input: 500,
+                    output: 300,
+                    cache_read: 1000,
+                    reasoning: 40,
+                    ..Default::default()
+                },
+                0.0,
+            );
+            let stale_entry = CachedSourceEntry::new(
+                stale_identity,
+                path,
+                fingerprint,
+                vec![stale_message],
+                Vec::new(),
+                None,
+            );
+            let stale_path = cache_shard_path(current_identity, path);
+            ensure_cache_dir(stale_path.parent().unwrap()).unwrap();
+            write_shard_with_limit(
+                &stale_path,
+                stale_identity,
+                &[stale_entry],
+                MAX_CACHE_SHARD_BYTES,
+            )
+            .unwrap();
+            assert!(
+                SourceMessageCache::load()
+                    .get(current_identity, path)
+                    .is_none(),
+                "stale v2 entry for {client:?} must not match v3 lookup identity"
+            );
+        }
+
+        let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
+            source_home_str,
+            &[
+                "antigravity".to_string(),
+                "antigravity-cli".to_string(),
+                "antigravity-extension".to_string(),
+            ],
+            None,
+            false,
+            &crate::scanner::ScannerSettings::default(),
+        );
+        assert_eq!(messages.len(), 6);
+
+        let by_dedup_key: std::collections::HashMap<&str, &UnifiedMessage> = messages
+            .iter()
+            .filter_map(|msg| msg.dedup_key.as_deref().map(|key| (key, msg)))
+            .collect();
+        assert_eq!(by_dedup_key.len(), 6);
+        assert_eq!(
+            by_dedup_key["cli-resp-0"].model_id.as_str(),
+            "gemini-4-hydrogen"
+        );
+        assert_eq!(
+            by_dedup_key["cli-resp-1"].model_id.as_str(),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            by_dedup_key["cli-resp-2"].model_id.as_str(),
+            "gemini-4-argon"
+        );
+        assert_eq!(
+            by_dedup_key["cli-resp-3"].model_id.as_str(),
+            "gemini-4-argon"
+        );
+        assert_eq!(
+            by_dedup_key["ext-resp-0"].model_id.as_str(),
+            "gemini-4-argon"
+        );
+        assert_eq!(
+            by_dedup_key["jsonl-resp-0"].model_id.as_str(),
+            "gemini-4-neon"
+        );
+
+        for msg in &messages {
+            assert_eq!(msg.provider_id.as_str(), "google");
+            assert_ne!(msg.model_id.as_str(), "gemini-flash-worker-agy");
+            assert_ne!(msg.model_id.as_str(), "gemini-pro-orchestrator-neon");
+            assert_ne!(msg.model_id.as_str(), "gemini-pro-orchestrator-g1-pro");
+            assert_ne!(msg.model_id.as_str(), "unknown");
+        }
     }
 
     #[test]
@@ -11247,6 +12393,7 @@ mod tests {
             model: ContextOrigin::Missing,
             session: ContextOrigin::Trace,
             agent: ContextOrigin::Record,
+            workspace: None,
         });
         // Claude's v13 decoder still shares Copilot's current number.
         assert_eq!(
