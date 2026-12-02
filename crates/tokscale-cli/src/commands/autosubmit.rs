@@ -1350,11 +1350,7 @@ fn launchd_bootstrap_command(service: &LaunchdService, plist: &Path) -> (String,
 fn launchd_bootout_command(service: &LaunchdService) -> (String, Vec<String>) {
     (
         "launchctl".to_string(),
-        vec![
-            "bootout".to_string(),
-            "--wait".to_string(),
-            service.target.clone(),
-        ],
+        vec!["bootout".to_string(), service.target.clone()],
     )
 }
 
@@ -1865,7 +1861,6 @@ mod tests {
                 "launchctl".to_string(),
                 vec![
                     "bootout".to_string(),
-                    "--wait".to_string(),
                     "gui/501/ai.tokscale.autosubmit".to_string()
                 ]
             )
