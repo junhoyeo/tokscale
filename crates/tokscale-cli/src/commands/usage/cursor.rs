@@ -192,7 +192,7 @@ pub fn fetch() -> Result<UsageOutput> {
             Ok(metrics) => metrics,
             Err(err) => {
                 if let Some(status_err) = status_err {
-                    return Err(status_err);
+                    return Err(err.context(format!("{status_err:#}")));
                 }
                 return Err(err);
             }
@@ -396,7 +396,20 @@ fn parse_sand_usage(value: &Value) -> Result<Option<ParsedSandUsage>> {
 }
 
 fn sand_replaces_cursor_tracks(plan: &ParsedPlanInfo, sand: &ParsedSandUsage) -> bool {
-    plan.weekly_included || plan.is_merged || sand.is_unified
+    plan.weekly_included || sand.is_unified
+}
+
+fn tracks_are_zeroed(tracks: &ParsedPlanTracks) -> bool {
+    let mut windows = [
+        tracks.auto.as_ref(),
+        tracks.api.as_ref(),
+        tracks.total.as_ref(),
+    ]
+    .into_iter()
+    .flatten();
+    windows.next().is_some_and(|first| {
+        first.used_percent <= 0.0 && windows.all(|window| window.used_percent <= 0.0)
+    })
 }
 
 fn should_fetch_usage_status_v2(
@@ -423,15 +436,15 @@ fn should_fetch_usage_status_v2(
     let missing_reset = plan_info.included_reset_at.is_none()
         && billing_reset_iso(usage.get("billingCycleEnd")).is_none();
     if plan_info.is_merged {
-        let has_total = usage
+        let has_positive_total = usage
             .get("planUsage")
             .filter(|v| v.is_object())
             .and_then(|plan_usage| percent_field(plan_usage, "totalPercentUsed"))
-            .is_some();
-        return !has_total || missing_reset;
+            .is_some_and(|(used, _)| used > 0.0);
+        return !has_positive_total || missing_reset;
     }
     match parse_plan_tracks(usage, None) {
-        Ok(tracks) => missing_reset && tracks.reset_at.is_none(),
+        Ok(tracks) => tracks_are_zeroed(&tracks) || (missing_reset && tracks.reset_at.is_none()),
         Err(_) => true,
     }
 }
@@ -480,6 +493,14 @@ fn map_cursor_metrics_with_status(
 
         return match usage.map(|u| parse_plan_tracks(u, plan)) {
             Some(Ok(tracks)) => {
+                if tracks_are_zeroed(&tracks) {
+                    if let Some(metric) = status
+                        .and_then(|s| parse_weekly_status_metric(s, fallback_reset.clone()))
+                        .filter(|metric| metric.used_percent > 0.0)
+                    {
+                        return Ok(vec![metric]);
+                    }
+                }
                 if tracks.auto.is_none() && tracks.api.is_none() {
                     if let Some(total) = tracks.total.as_ref() {
                         return Ok(vec![metric_from_window("Weekly", total, fallback_reset)]);
@@ -526,20 +547,34 @@ fn map_merged_weekly_metrics(
         })
         .or_else(|| status.and_then(weekly_status_reset_iso));
 
-    if let Some(usage) = usage {
-        if let Some(plan_usage) = usage.get("planUsage").filter(|v| v.is_object()) {
-            if let Some((used_percent, remaining_percent)) =
-                percent_field(plan_usage, "totalPercentUsed")
-            {
-                return Ok(vec![UsageMetric {
-                    label: "Weekly".into(),
-                    used_percent,
-                    remaining_percent,
-                    remaining_label: None,
-                    resets_at: fallback_reset,
-                }]);
-            }
+    let total_percent = usage
+        .and_then(|u| u.get("planUsage"))
+        .filter(|v| v.is_object())
+        .and_then(|plan_usage| percent_field(plan_usage, "totalPercentUsed"));
+
+    if let Some((used_percent, remaining_percent)) = total_percent {
+        if used_percent > 0.0 {
+            return Ok(vec![UsageMetric {
+                label: "Weekly".into(),
+                used_percent,
+                remaining_percent,
+                remaining_label: None,
+                resets_at: fallback_reset,
+            }]);
         }
+        if let Some(metric) = status
+            .and_then(|s| parse_weekly_status_metric(s, fallback_reset.clone()))
+            .filter(|metric| metric.used_percent > 0.0)
+        {
+            return Ok(vec![metric]);
+        }
+        return Ok(vec![UsageMetric {
+            label: "Weekly".into(),
+            used_percent,
+            remaining_percent,
+            remaining_label: None,
+            resets_at: fallback_reset,
+        }]);
     }
 
     if let Some(metric) = status.and_then(|s| parse_weekly_status_metric(s, fallback_reset.clone()))
@@ -2237,5 +2272,107 @@ mod tests {
         assert!(requests[1]
             .to_ascii_lowercase()
             .contains("referer: https://cursor.com/dashboard"));
+    }
+
+    #[test]
+    fn merged_plan_with_non_unified_sand_keeps_grok_bot_separate() {
+        let usage = json!({
+            "planUsage": { "totalPercentUsed": 42.0 }
+        });
+        let plan = json!({
+            "isMerged": true,
+            "planInfo": {
+                "planName": "Premium",
+                "includedUsagePeriod": "INCLUDED_USAGE_PERIOD_MONTHLY"
+            }
+        });
+        let sand = json!({
+            "usagePercent": 18.5,
+            "hasNonZeroIncludedLimit": true,
+            "isUnified": false
+        });
+        let plan_info = parse_plan_info(Some(&plan));
+        let parsed_sand = parse_sand_usage(&sand).unwrap().unwrap();
+        assert!(!sand_replaces_cursor_tracks(&plan_info, &parsed_sand));
+
+        let metrics =
+            map_cursor_metrics_with_status(Some(&usage), Some(&plan), Some(&sand), None).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Weekly");
+        assert_eq!(metrics[0].used_percent, 42.0);
+    }
+
+    #[test]
+    fn zeroed_merged_period_falls_back_to_nonzero_usage_status() {
+        let usage = json!({
+            "billingCycleEnd": "2026-12-02T09:45:29.810Z",
+            "planUsage": { "totalPercentUsed": 0.0, "autoPercentUsed": 0.0 }
+        });
+        let plan = json!({
+            "isMerged": true,
+            "planInfo": {
+                "planName": "Plus",
+                "includedUsagePeriod": 2,
+                "includedUsageResetsAt": "2026-12-02T09:45:29.810Z"
+            }
+        });
+        let status = json!({
+            "weeklyIncludedUsage": {
+                "usedCents": 500,
+                "budgetCents": 1000,
+                "resetsAt": "2026-12-02T09:45:29.810Z"
+            }
+        });
+
+        assert!(should_fetch_usage_status_v2(
+            Some(&usage),
+            &parse_plan_info(Some(&plan)),
+            None
+        ));
+
+        let metrics =
+            map_cursor_metrics_with_status(Some(&usage), Some(&plan), None, Some(&status)).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Weekly");
+        assert_eq!(metrics[0].used_percent, 50.0);
+
+        let genuinely_zero =
+            map_cursor_metrics_with_status(Some(&usage), Some(&plan), None, None).unwrap();
+        assert_eq!(genuinely_zero.len(), 1);
+        assert_eq!(genuinely_zero[0].label, "Weekly");
+        assert_eq!(genuinely_zero[0].used_percent, 0.0);
+    }
+
+    #[test]
+    fn zeroed_weekly_tracks_fall_back_to_nonzero_usage_status() {
+        let usage = json!({
+            "planUsage": { "autoPercentUsed": 0.0, "apiPercentUsed": 0.0 }
+        });
+        let plan = json!({
+            "planInfo": {
+                "planName": "Plus",
+                "includedUsagePeriod": "INCLUDED_USAGE_PERIOD_WEEKLY",
+                "includedUsageResetsAt": "2026-12-02T09:45:29.810Z"
+            }
+        });
+        let status = json!({
+            "weeklyIncludedUsage": {
+                "usedCents": 250,
+                "budgetCents": 1000,
+                "resetsAt": "2026-12-02T09:45:29.810Z"
+            }
+        });
+
+        assert!(should_fetch_usage_status_v2(
+            Some(&usage),
+            &parse_plan_info(Some(&plan)),
+            None
+        ));
+
+        let metrics =
+            map_cursor_metrics_with_status(Some(&usage), Some(&plan), None, Some(&status)).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Weekly");
+        assert_eq!(metrics[0].used_percent, 25.0);
     }
 }
