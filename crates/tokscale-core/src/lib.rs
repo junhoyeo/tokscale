@@ -338,16 +338,18 @@ impl TokenBreakdown {
         self.reasoning = self.reasoning.saturating_add(other.reasoning);
     }
 
-    /// Clamp each bucket at `0` before accumulation so a negative bucket from a
-    /// parser or cache entry cannot invert totals or cancel out valid usage on
-    /// the same day or session.
+    /// Clamp each bucket at `0` (and bound `cache_write_1h` to `cache_write`)
+    /// before accumulation so a negative or inconsistent bucket from a parser
+    /// or cache entry cannot invert totals, violate subset invariants, or
+    /// cancel out valid usage on the same day or session.
     pub fn clamped_non_negative(&self) -> Self {
+        let cache_write = self.cache_write.max(0);
         Self {
             input: self.input.max(0),
             output: self.output.max(0),
             cache_read: self.cache_read.max(0),
-            cache_write: self.cache_write.max(0),
-            cache_write_1h: self.cache_write_1h.max(0),
+            cache_write,
+            cache_write_1h: self.cache_write_1h.clamp(0, cache_write),
             reasoning: self.reasoning.max(0),
         }
     }

@@ -2467,4 +2467,45 @@ mod tests {
             combined_sessions[0].totals.tokens
         );
     }
+
+    #[test]
+    fn test_cache_write_1h_capped_at_sanitized_cache_write_before_accumulation() {
+        let mut msg1 = mock_unified_message("2024-01-01", 0, 0.0, "model", "client");
+        msg1.session_id = "sess-cw1h".into();
+        msg1.tokens = TokenBreakdown {
+            input: 10,
+            output: 5,
+            cache_read: 0,
+            cache_write: -10,
+            cache_write_1h: 20,
+            reasoning: 0,
+        };
+
+        let mut msg2 = mock_unified_message("2024-01-01", 0, 0.0, "model", "client");
+        msg2.session_id = "sess-cw1h".into();
+        msg2.tokens = TokenBreakdown {
+            input: 10,
+            output: 5,
+            cache_read: 0,
+            cache_write: 12,
+            cache_write_1h: 30,
+            reasoning: 0,
+        };
+
+        let days = aggregate_by_date_v2(vec![msg1.clone(), msg2.clone()]);
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].token_breakdown.cache_write, 12);
+        assert_eq!(days[0].token_breakdown.cache_write_1h, 12);
+        assert_eq!(days[0].clients[0].tokens.cache_write, 12);
+        assert_eq!(days[0].clients[0].tokens.cache_write_1h, 12);
+        assert_eq!(days[0].totals.tokens, 42);
+
+        let sessions = aggregate_by_session_v2(vec![msg1, msg2]);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].token_breakdown.cache_write, 12);
+        assert_eq!(sessions[0].token_breakdown.cache_write_1h, 12);
+        assert_eq!(sessions[0].clients[0].tokens.cache_write, 12);
+        assert_eq!(sessions[0].clients[0].tokens.cache_write_1h, 12);
+        assert_eq!(sessions[0].totals.tokens, 42);
+    }
 }
