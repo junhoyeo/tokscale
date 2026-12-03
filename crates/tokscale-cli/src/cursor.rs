@@ -101,9 +101,12 @@ pub(crate) fn cursor_http_client_builder() -> reqwest::ClientBuilder {
     #[cfg(not(target_os = "android"))]
     let builder = builder.use_native_tls();
 
-    // Billing V2 unit tests bind ephemeral loopback mock servers. Prefer a
-    // client-local no-proxy setting over process-wide NO_PROXY mutations.
-    builder.no_proxy()
+    // Billing V2 unit tests bind ephemeral loopback mock servers. Keep
+    // `.no_proxy()` test-only so release login/legacy/V2 retain reqwest proxy
+    // discovery and platform client settings.
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder
 }
 
 fn build_cursor_http_client() -> Result<reqwest::Client> {

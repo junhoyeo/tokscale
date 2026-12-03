@@ -706,6 +706,9 @@ tokscale cursor sync --json
 # Give a slow or very large account more time (overall budget in seconds)
 tokscale cursor sync --timeout 600
 
+# Backfill older Billing V2 windows from a UTC midnight date (YYYY-MM-DD)
+tokscale cursor sync --billing-since 2025-01-01
+
 # Switch active account (controls which account syncs to cursor-cache/usage.json)
 tokscale cursor switch work
 
@@ -744,7 +747,11 @@ Cursor sync checks itemized Billing V2 usage first, including when the legacy en
 
 A fresh JSON cache also attempts to fetch older legacy history. Sibling `usage*.csv` files keep upstream scan/archive behavior: after a successful JSON write, the matching `usage*.csv` sibling is archived so reports do not double-count. Automatic CSV-to-ledger migration remains out of scope for this change. For accounts that stay on the legacy endpoint, the first sync still requests the full legacy history.
 
-After the first sync, each account fetches new usage plus the hour before the newest cached billing event to pick up recent corrections. History coverage (`cursorBillingV2.history`) is tracked separately from that incremental watermark: only fully paginated windows advance it, inspected empty windows record coverage, and unchecked gaps are never skipped. `tokscale cursor sync --billing-since YYYY-MM-DD` walks older windows; when a later window fails (HTTP error, bad cursor, or budget timeout), that failed window is not written, while previously completed windows in the same run remain persisted, and the sync warning reports checked coverage plus still-pending ranges so the next explicit backfill can resume. Background sync keeps the short default budget; long backfills use explicit sync. If Billing V2 is unavailable, empty, or fails before any V2 ledger rows exist (coverage-only empty windows do not count as a ledger), Tokscale keeps accepting legacy updates and records that V2 is incomplete. Once real Billing V2 ledger rows exist, a failed V2 page walk leaves the previous cache and coverage unchanged.
+After the first sync, each account fetches new usage plus the hour before the newest cached billing event to pick up recent corrections. History coverage (`cursorBillingV2.history`) is tracked separately from the incremental watermark. Only fully paginated windows advance it, including inspected empty windows. `tokscale cursor sync --billing-since YYYY-MM-DD` walks older windows from that date at UTC midnight. If a later window fails, previously completed windows in the same run remain saved.
+
+Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pendingBackfill`. A healthy sync clears older operational warnings and reports any still-unchecked portion of the stored range. Fully checking that range clears the pending status. Run the explicit sync again to resume unfinished older windows. Background sync keeps its short default budget.
+
+Before a Billing V2 ledger exists, Tokscale accepts legacy updates when V2 is unavailable, empty, or fails. An inspected empty window records coverage without establishing a ledger. Once a V2 ledger exists, a failure before any window completes leaves the existing cache and coverage unchanged.
 
 ### Antigravity Commands
 

@@ -77,6 +77,17 @@ struct HistoryCoverage {
     checked_to_ms: Option<i64>,
 }
 
+/// Explicit `--billing-since` target that has not been fully covered yet.
+/// Ordinary incremental sync never schedules these windows; it only recomputes
+/// whether history now covers the stored bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingBackfill {
+    /// Inclusive UTC midnight start from `--billing-since`.
+    from_ms: i64,
+    /// Exclusive end observed when the incomplete explicit walk was recorded.
+    to_ms: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct BillingMeta {
     alternate_owner: Option<String>,
@@ -85,6 +96,8 @@ struct BillingMeta {
     /// Legacy rows replaced by a proven V2 match; kept for audit/provenance only.
     matched_legacy: Vec<Value>,
     last_warning: Option<String>,
+    /// Optional structured remainder of a manual backfill request.
+    pending_backfill: Option<PendingBackfill>,
 }
 
 /// True once Billing V2 has committed reportable ledger rows (confirmed, pending,
@@ -197,9 +210,12 @@ pub(super) async fn sync_account(
 
     if billing.events.events.is_empty() && billing.completed_windows.is_empty() {
         return if coverage_established {
-            Ok(existing
-                .context("Missing Cursor Billing V2 cache")?
-                .to_owned())
+            // No new windows committed: drop stale operational text, but keep a
+            // structured unfinished manual backfill hint when history still gaps.
+            let existing = existing.context("Missing Cursor Billing V2 cache")?;
+            clear_pending_backfill_if_covered(&mut meta);
+            meta.last_warning = resolve_last_warning(None, None, &meta);
+            rewrite_billing_meta(existing, &meta)
         } else {
             let legacy = legacy_fetch().await?;
             Ok(with_billing_warning(
@@ -258,13 +274,14 @@ pub(super) async fn sync_account(
         .alternate_owner
         .clone()
         .or(meta.alternate_owner.take());
+    record_explicit_backfill_progress(&mut meta, fetch.billing_since, end);
     let walk_warning = billing.walk_error.as_ref().map(|error| {
         format_backfill_progress_warning(error, fetch.billing_since, end, &meta.history)
     });
-    meta.last_warning = [meta.last_warning.take(), legacy_warning, walk_warning]
-        .into_iter()
-        .flatten()
-        .reduce(|previous, next| format!("{previous}; {next}"));
+    // Current-round errors replace prior operational text (no concatenation).
+    // Unfinished manual backfill keeps a recomputed hint from structured bounds;
+    // old caches without pendingBackfill treat lastWarning as transient.
+    meta.last_warning = resolve_last_warning(legacy_warning, walk_warning, &meta);
     merge_billing(cached, billing.events, meta)
 }
 
@@ -277,6 +294,19 @@ fn format_backfill_progress_warning(
     let Some(since) = billing_since else {
         return error.to_owned();
     };
+    let remaining = backfill_windows(since, end, history);
+    format!(
+        "{error}; {}",
+        format_coverage_and_pending(since, end, history, &remaining)
+    )
+}
+
+fn format_coverage_and_pending(
+    since: DateTime<Utc>,
+    end: DateTime<Utc>,
+    history: &HistoryCoverage,
+    remaining: &[(DateTime<Utc>, DateTime<Utc>)],
+) -> String {
     let checked = match (history.checked_from_ms, history.checked_to_ms) {
         (Some(from), Some(to)) => format!(
             "checked coverage {}..{}",
@@ -289,9 +319,8 @@ fn format_backfill_progress_warning(
         ),
         _ => "no completed coverage yet".to_owned(),
     };
-    let remaining = backfill_windows(since, end, history);
     if remaining.is_empty() {
-        return format!("{error}; {checked}");
+        return checked;
     }
     let pending_start = remaining
         .iter()
@@ -305,7 +334,87 @@ fn format_backfill_progress_warning(
         .max()
         .unwrap_or(end)
         .to_rfc3339_opts(SecondsFormat::Secs, true);
-    format!("{error}; {checked}; still pending {pending_start}..{pending_end}")
+    format!("{checked}; still pending {pending_start}..{pending_end}")
+}
+
+fn pending_backfill_remaining(
+    pending: &PendingBackfill,
+    history: &HistoryCoverage,
+) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let Some(from) = DateTime::from_timestamp_millis(pending.from_ms) else {
+        return Vec::new();
+    };
+    let Some(to) = DateTime::from_timestamp_millis(pending.to_ms) else {
+        return Vec::new();
+    };
+    backfill_windows(from, to, history)
+}
+
+fn clear_pending_backfill_if_covered(meta: &mut BillingMeta) {
+    if meta
+        .pending_backfill
+        .as_ref()
+        .is_some_and(|pending| pending_backfill_remaining(pending, &meta.history).is_empty())
+    {
+        meta.pending_backfill = None;
+    }
+}
+
+/// Remember an incomplete explicit `--billing-since` target. Ordinary
+/// incremental sync never expands this into requests; it only recomputes
+/// coverage against the stored bounds.
+fn record_explicit_backfill_progress(
+    meta: &mut BillingMeta,
+    billing_since: Option<DateTime<Utc>>,
+    end: DateTime<Utc>,
+) {
+    if let Some(since) = billing_since {
+        let remaining = backfill_windows(since, end, &meta.history);
+        if !remaining.is_empty() {
+            let from_ms = since.timestamp_millis();
+            let to_ms = end.timestamp_millis();
+            meta.pending_backfill = Some(match meta.pending_backfill.take() {
+                Some(previous) => PendingBackfill {
+                    from_ms: previous.from_ms.min(from_ms),
+                    to_ms: previous.to_ms.max(to_ms),
+                },
+                None => PendingBackfill { from_ms, to_ms },
+            });
+        }
+    }
+    clear_pending_backfill_if_covered(meta);
+}
+
+fn resolve_last_warning(
+    legacy_warning: Option<String>,
+    walk_warning: Option<String>,
+    meta: &BillingMeta,
+) -> Option<String> {
+    let current = [legacy_warning, walk_warning]
+        .into_iter()
+        .flatten()
+        .reduce(|previous, next| format!("{previous}; {next}"));
+    if current.is_some() {
+        return current;
+    }
+    let pending = meta.pending_backfill.as_ref()?;
+    let remaining = pending_backfill_remaining(pending, &meta.history);
+    if remaining.is_empty() {
+        return None;
+    }
+    let since = DateTime::from_timestamp_millis(pending.from_ms)?;
+    let end = DateTime::from_timestamp_millis(pending.to_ms)?;
+    Some(format!(
+        "Cursor Billing V2 backfill incomplete; {}",
+        format_coverage_and_pending(since, end, &meta.history, &remaining)
+    ))
+}
+
+fn rewrite_billing_meta(existing: &str, meta: &BillingMeta) -> Result<String> {
+    let mut cache: Value =
+        serde_json::from_str(existing).context("Invalid Cursor Billing V2 cache")?;
+    cache[CACHE_KEY] = serialize_meta(meta);
+    serde_json::to_string(&cache).context("Failed to serialize Cursor Billing V2 cache")
 }
 
 #[derive(Debug)]
@@ -1058,11 +1167,17 @@ fn read_billing_meta(existing: Option<&str>) -> BillingMeta {
             .get("lastWarning")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        pending_backfill: meta.get("pendingBackfill").and_then(|value| {
+            Some(PendingBackfill {
+                from_ms: value.get("fromMs")?.as_i64()?,
+                to_ms: value.get("toMs")?.as_i64()?,
+            })
+        }),
     }
 }
 
 fn serialize_meta(meta: &BillingMeta) -> Value {
-    json!({
+    let mut value = json!({
         "alternateOwnerHash": meta.alternate_owner,
         "history": {
             "checkedFromMs": meta.history.checked_from_ms,
@@ -1071,7 +1186,14 @@ fn serialize_meta(meta: &BillingMeta) -> Value {
         "pendingEvents": meta.pending,
         "matchedLegacyEvents": meta.matched_legacy,
         "lastWarning": meta.last_warning,
-    })
+    });
+    if let Some(pending) = &meta.pending_backfill {
+        value["pendingBackfill"] = json!({
+            "fromMs": pending.from_ms,
+            "toMs": pending.to_ms,
+        });
+    }
+    value
 }
 
 fn extend_history_coverage(history: &mut HistoryCoverage, start_ms: i64, end_ms: i64) {
@@ -1969,10 +2091,245 @@ mod tests {
         );
         let meta = read_billing_meta(Some(&warned));
         assert!(meta.last_warning.is_some());
+        assert!(meta.pending_backfill.is_none());
         assert!(!billing_v2_committed(
             &cached_usage_events(Some(&warned)),
             &meta
         ));
+    }
+
+    #[test]
+    fn transient_last_warning_without_pending_backfill_clears_on_healthy_sync() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let legacy = json!({
+            "usageEventsDisplay": [legacy_row("legacy-1", AT - 10_000, "default", 1)],
+            "totalUsageEventsCount": 1
+        })
+        .to_string();
+        let (_fail_url, _fail_requests, _fail_guard) =
+            serve_billing_pages(vec![(500, b"boom".to_vec())]);
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(legacy.clone()));
+        let failed = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: None,
+                billing_since: None,
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        assert!(sync_warning_from_cache(&failed).is_some());
+        assert!(read_billing_meta(Some(&failed)).pending_backfill.is_none());
+
+        let item = event("recovered", "session", AT - 1_000, 4);
+        let (_ok_url, _ok_requests, _ok_guard) =
+            serve_billing_pages(vec![(200, billing_page(vec![item], false, None))]);
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(legacy));
+        let healthy = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(failed),
+                billing_since: None,
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert!(sync_warning_from_cache(&healthy).is_none());
+        assert!(read_billing_meta(Some(&healthy)).pending_backfill.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unfinished_manual_backfill_survives_ordinary_incremental_until_explicit_resume() -> Result<()>
+    {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let day0 = end - DateDuration::days(7);
+        let since = day0 - DateDuration::days(21);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        LEGACY_JSON_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(
+                json!({
+                    "usageEventsDisplay": [],
+                    "totalUsageEventsCount": 0
+                })
+                .to_string(),
+            );
+        });
+
+        let history = HistoryCoverage {
+            checked_from_ms: Some(day0.timestamp_millis()),
+            checked_to_ms: Some(end.timestamp_millis()),
+        };
+        let seed = merge_billing(
+            vec![json!({
+                "usageEventId": "billing-v2:anchor",
+                "timestamp": (end - DateDuration::hours(1)).timestamp_millis().to_string(),
+                "model": "default",
+                "tokenUsage": {
+                    "inputTokens": 1,
+                    "outputTokens": 0,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0
+                },
+                "billingMatchStatus": "confirmed",
+            })],
+            BillingEvents::default(),
+            BillingMeta {
+                history: history.clone(),
+                ..BillingMeta::default()
+            },
+        )?;
+
+        let planned = order_coverage_windows(
+            coalesce_windows({
+                let mut windows = incremental_windows(&cached_usage_events(Some(&seed)), end);
+                windows.extend(backfill_windows(since, end, &history));
+                windows
+            }),
+            &history,
+        );
+        let earlier: Vec<_> = planned
+            .iter()
+            .copied()
+            .filter(|(_, stop)| *stop <= day0)
+            .collect();
+        assert!(
+            earlier.len() >= 2,
+            "fixture needs adjacent success then older failure"
+        );
+
+        // Adjacent earlier window succeeds; the next older window fails.
+        let adjacent_mid = (earlier[0].0.timestamp_millis() + earlier[0].1.timestamp_millis()) / 2;
+        let mut pages = vec![(
+            200,
+            billing_page(
+                vec![event("adjacent", "session", adjacent_mid, 5)],
+                false,
+                None,
+            ),
+        )];
+        pages.push((500, b"boom".to_vec()));
+        // Incremental windows that may run in the same explicit walk get empty OK pages.
+        for _ in earlier.len()..planned.len() {
+            pages.push((200, billing_page(vec![], false, None)));
+        }
+        let (_url, requests, _guard) = serve_billing_pages(pages);
+        let partial = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(seed),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        let partial_warning = sync_warning_from_cache(&partial).expect("partial warning");
+        assert!(
+            partial_warning.contains("still pending"),
+            "{partial_warning}"
+        );
+        let partial_meta = read_billing_meta(Some(&partial));
+        assert_eq!(
+            partial_meta.pending_backfill,
+            Some(PendingBackfill {
+                from_ms: since.timestamp_millis(),
+                to_ms: end.timestamp_millis(),
+            })
+        );
+        assert_eq!(
+            partial_meta.history.checked_from_ms,
+            Some(earlier[0].0.timestamp_millis())
+        );
+        let after_partial = requests.lock().unwrap().len();
+
+        // Ordinary incremental revisits only the present; unfinished backfill remains.
+        let recent = event(
+            "recent",
+            "session",
+            (end - DateDuration::minutes(30)).timestamp_millis(),
+            2,
+        );
+        let incremental_plan = incremental_windows(&cached_usage_events(Some(&partial)), end);
+        let mut incremental_pages: Vec<(u16, Vec<u8>)> = incremental_plan
+            .iter()
+            .map(|_| (200, billing_page(vec![], false, None)))
+            .collect();
+        if let Some(first) = incremental_pages.first_mut() {
+            *first = (200, billing_page(vec![recent], false, None));
+        }
+        let (_inc_url, inc_requests, _inc_guard) = serve_billing_pages(incremental_pages);
+        let incremental = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(partial),
+                billing_since: None,
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        let incremental_meta = read_billing_meta(Some(&incremental));
+        assert_eq!(
+            incremental_meta.history.checked_from_ms,
+            Some(earlier[0].0.timestamp_millis()),
+            "ordinary incremental must not invent earlier coverage"
+        );
+        assert_eq!(
+            incremental_meta
+                .pending_backfill
+                .as_ref()
+                .map(|p| p.from_ms),
+            Some(since.timestamp_millis())
+        );
+        let incremental_warning =
+            sync_warning_from_cache(&incremental).expect("structured pending hint");
+        assert!(
+            incremental_warning.contains("still pending"),
+            "{incremental_warning}"
+        );
+        assert!(
+            !incremental_warning.contains("HTTP 500"),
+            "ordinary sync must not carry the prior operational error text: {incremental_warning}"
+        );
+        assert_eq!(
+            inc_requests.lock().unwrap().len(),
+            incremental_plan.len().max(1),
+            "ordinary sync must not auto-schedule the unfinished backfill windows"
+        );
+        let _ = after_partial;
+
+        // Explicit resume finishes the remaining windows and clears structured state.
+        let remaining = backfill_windows(since, end, &incremental_meta.history);
+        assert!(!remaining.is_empty());
+        let resume_pages: Vec<(u16, Vec<u8>)> = {
+            let mut planned = incremental_windows(&cached_usage_events(Some(&incremental)), end);
+            planned.extend(remaining.iter().copied());
+            order_coverage_windows(coalesce_windows(planned), &incremental_meta.history)
+                .into_iter()
+                .map(|_| (200, billing_page(vec![], false, None)))
+                .collect()
+        };
+        let (_resume_url, _resume_requests, _resume_guard) = serve_billing_pages(resume_pages);
+        let completed = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(incremental),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        let completed_meta = read_billing_meta(Some(&completed));
+        assert!(completed_meta.pending_backfill.is_none());
+        assert!(sync_warning_from_cache(&completed).is_none());
+        assert!(backfill_windows(since, end, &completed_meta.history).is_empty());
+        Ok(())
     }
 
     #[test]
