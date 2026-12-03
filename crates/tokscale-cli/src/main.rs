@@ -432,6 +432,20 @@ enum Commands {
         #[arg(long, help = "Disable spinner")]
         no_spinner: bool,
     },
+    #[command(about = "List sessions with project, models, tokens, cost and activity window")]
+    Sessions {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+        #[command(flatten)]
+        clients: ClientFlags,
+        #[command(flatten)]
+        date: DateRangeFlags,
+        #[arg(
+            long,
+            help = "Accepted for compatibility; this command never shows a spinner"
+        )]
+        no_spinner: bool,
+    },
     #[command(about = "Warm TUI cache in background (internal)", hide = true)]
     WarmTuiCache,
     #[command(about = "Read and write persistent tokscale settings")]
@@ -723,7 +737,8 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
     match command {
         None | Some(Commands::Models { .. } | Commands::Monthly { .. }
             | Commands::Hourly { .. } | Commands::Clients { .. } | Commands::Graph { .. }
-            | Commands::Tui { .. } | Commands::TimeMetrics { .. } | Commands::WarmTuiCache
+            | Commands::Tui { .. } | Commands::TimeMetrics { .. } | Commands::Sessions { .. }
+            | Commands::WarmTuiCache
             | Commands::Wrapped { .. } | Commands::Config { .. }) => Ok(()),
         Some(Commands::Pricing { model_id, .. }) if !model_id.eq_ignore_ascii_case("refresh") => Ok(()),
         Some(Commands::Import { submit: false, .. }) => Ok(()),
@@ -737,6 +752,9 @@ fn main() -> Result<()> {
     use std::io::IsTerminal;
 
     let cli = Cli::parse();
+    if cli.debug {
+        tokscale_core::enable_codex_usage_debug();
+    }
     if cli.offline {
         validate_offline_command(cli.command.as_ref())?;
         tokscale_core::network::go_offline();
@@ -1091,6 +1109,18 @@ fn main() -> Result<()> {
             let clients = build_client_filter(clients, &cli.home);
             run_time_metrics_report(json, cli.home.clone(), clients, &date, no_spinner)
         }
+        Some(Commands::Sessions {
+            json,
+            clients,
+            date,
+            no_spinner: _,
+        }) => {
+            // DataLoader resolves the scan root from this machine's home, so a
+            // --home override would silently report the wrong profile.
+            reject_unsupported_home_override(&cli.home, "sessions")?;
+            let clients = build_client_filter(clients, &cli.home);
+            run_sessions_report(json, clients, &date, &cli.home)
+        }
         Some(Commands::WarmTuiCache) => run_warm_tui_cache(),
         Some(Commands::Config { subcommand }) => {
             // Writes to this machine's config path, which `--home` does not
@@ -1286,6 +1316,8 @@ pub enum ClientFilter {
     Bb,
     Qoder,
     Capy,
+    Raven,
+    Empryo,
     Synthetic,
 }
 
@@ -1358,6 +1390,8 @@ impl ClientFilter {
             Self::Bb => "bb",
             Self::Qoder => "qoder",
             Self::Capy => "capy",
+            Self::Raven => "raven",
+            Self::Empryo => "empryo",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1433,6 +1467,8 @@ impl ClientFilter {
             Self::Bb => Some(ClientId::Bb),
             Self::Qoder => Some(ClientId::Qoder),
             Self::Capy => Some(ClientId::Capy),
+            Self::Raven => Some(ClientId::Raven),
+            Self::Empryo => Some(ClientId::Empryo),
             Self::Synthetic => None,
         }
     }
@@ -1504,6 +1540,8 @@ impl ClientFilter {
             ClientId::Bb => Self::Bb,
             ClientId::Qoder => Self::Qoder,
             ClientId::Capy => Self::Capy,
+            ClientId::Raven => Self::Raven,
+            ClientId::Empryo => Self::Empryo,
         }
     }
 
@@ -3319,6 +3357,11 @@ fn run_models_report(
             Some(range) => format!("Token Usage Report by Model ({})", range),
             None => "Token Usage Report by Model".to_string(),
         };
+        append_report_message_counts(
+            &mut table,
+            report.entries.iter().map(|e| e.message_count),
+            i64::from(report.total_messages),
+        );
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
@@ -3384,6 +3427,11 @@ fn run_monthly_report(
         .block_on(async { get_monthly_report_v2(context.report_options(GroupBy::default())).await })
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut report = report;
+    let total_messages: i64 = report
+        .entries
+        .iter()
+        .map(|entry| i64::from(entry.message_count))
+        .sum();
     if hide_zero {
         // Display-only filter: totals still include the hidden rows.
         report.entries.retain(|e| {
@@ -3653,6 +3701,11 @@ fn run_monthly_report(
             Some(range) => format!("Monthly Token Usage Report ({})", range),
             None => "Monthly Token Usage Report".to_string(),
         };
+        append_report_message_counts(
+            &mut table,
+            report.entries.iter().map(|e| e.message_count),
+            total_messages,
+        );
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
@@ -3671,6 +3724,34 @@ fn run_monthly_report(
     }
 
     Ok(())
+}
+
+fn append_report_message_counts(
+    table: &mut comfy_table::Table,
+    counts: impl Iterator<Item = i32>,
+    total: i64,
+) {
+    use comfy_table::{Cell, CellAlignment, Color};
+
+    let Some(mut header) = table.header().cloned() else {
+        return;
+    };
+    header.add_cell(Cell::new("Msgs").fg(Color::Cyan));
+    table.set_header(header);
+
+    // Both tables render one row per entry, followed by the total row.
+    let mut rows = table.row_iter_mut();
+    let Some(total_row) = rows.next_back() else {
+        return;
+    };
+    for (row, count) in rows.zip(counts) {
+        row.add_cell(Cell::new(count).set_alignment(CellAlignment::Right));
+    }
+    total_row.add_cell(
+        Cell::new(total)
+            .fg(Color::Yellow)
+            .set_alignment(CellAlignment::Right),
+    );
 }
 
 fn run_hourly_report(
@@ -4918,13 +4999,38 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     }
                 }
             }
+            if client == ClientId::DevinCli {
+                let mut devin_cli_candidates = Vec::new();
+                if let Some(cli_dir) = Path::new(&sessions_path).parent() {
+                    devin_cli_candidates.push(cli_dir.join("sessions"));
+                }
+                for root in
+                    tokscale_core::scanner::devin_cli_additional_roots(&home_dir_str, use_env_roots)
+                {
+                    devin_cli_candidates.push(root.join("sessions"));
+                    devin_cli_candidates.push(root.join("sessions.db"));
+                }
+                for candidate in devin_cli_candidates {
+                    let path_str = candidate.to_string_lossy().to_string();
+                    if path_str != sessions_path
+                        && !additional_paths.iter().any(|p| p.path == path_str)
+                    {
+                        additional_paths.push(AdditionalPath {
+                            path: path_str,
+                            exists: candidate.exists(),
+                        });
+                    }
+                }
+            }
             if client == ClientId::DevinDesktop {
                 for root in tokscale_core::scanner::devin_desktop_additional_roots(
                     &home_dir_str,
                     use_env_roots,
                 ) {
                     let path_str = root.to_string_lossy().to_string();
-                    if !additional_paths.iter().any(|p| p.path == path_str) {
+                    if path_str != sessions_path
+                        && !additional_paths.iter().any(|p| p.path == path_str)
+                    {
                         additional_paths.push(AdditionalPath {
                             path: path_str,
                             exists: root.exists(),
@@ -5372,6 +5478,10 @@ const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 2;
 // to the server-provided usage timestamp. The receiver replaces the complete
 // Amp daily layout at this generation, preserving lifetime totals.
 const AMP_SUBMISSION_PARSER_VERSION: u32 = 2;
+// Goose v2 dates each recorded call by its usage-ledger timestamp instead of
+// the session's creation day. Tokens only move between days, so the receiver
+// replaces the complete Goose daily layout at this generation.
+const GOOSE_SUBMISSION_PARSER_VERSION: u32 = 2;
 // The receiver admits the MiMo CLI/desktop split atomically only when both
 // selected surfaces declare this generation and cover the credited history.
 // This is a submission contract, independent of the on-disk parser cache version.
@@ -5808,6 +5918,7 @@ fn submit_scan_scope(
                 "copilot" => COPILOT_SUBMISSION_PARSER_VERSION,
                 "cursor" => CURSOR_SUBMISSION_PARSER_VERSION,
                 "devin-cli" => DEVIN_CLI_SUBMISSION_PARSER_VERSION,
+                "goose" => GOOSE_SUBMISSION_PARSER_VERSION,
                 "micode" | "micode-desktop" => MICODE_SUBMISSION_PARSER_VERSION,
                 _ => SUBMISSION_PARSER_VERSION,
             };
@@ -6283,6 +6394,127 @@ fn run_time_metrics_report(
         println!("Max concurrent sessions: {}", m.max_concurrent_sessions);
         println!("Total sessions:          {}", m.session_count);
         println!("Processing time:         {}ms", report.processing_time_ms);
+    }
+
+    Ok(())
+}
+
+/// One row of `tokscale sessions --json`. Subagent sessions are rolled into
+/// their parent, matching the TUI Sessions tab.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionReportRow<'a> {
+    client: &'a str,
+    session_id: &'a str,
+    title: Option<&'a str>,
+    workspace: Option<&'a str>,
+    workspace_path: Option<&'a str>,
+    models: Vec<&'a str>,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: u64,
+    cost: f64,
+    message_count: u32,
+    turn_count: u32,
+    subagent_count: u32,
+    first_active_ms: i64,
+    last_active_ms: i64,
+}
+
+impl<'a> SessionReportRow<'a> {
+    fn new(s: &'a tui::data::SessionUsage, project: Option<&'a tui::data::ProjectUsage>) -> Self {
+        let (workspace, workspace_path) = match project {
+            Some(project) => (Some(project.label.as_str()), project.path.as_deref()),
+            None => (s.workspace_label.as_deref(), None),
+        };
+        Self {
+            client: &s.client,
+            session_id: &s.session_id,
+            title: s.title.as_deref(),
+            workspace,
+            workspace_path,
+            models: s.models.iter().map(|m| m.display_name.as_str()).collect(),
+            input: s.tokens.input,
+            output: s.tokens.output,
+            cache_read: s.tokens.cache_read,
+            cache_write: s.tokens.cache_write,
+            reasoning: s.tokens.reasoning,
+            cost: s.cost,
+            message_count: s.message_count,
+            turn_count: s.turn_count,
+            subagent_count: s.subagent_count,
+            first_active_ms: s.first_active_ms,
+            last_active_ms: s.last_active_ms,
+        }
+    }
+}
+
+fn run_sessions_report(
+    json: bool,
+    clients: Option<Vec<String>>,
+    date: &DateRangeFlags,
+    home_dir: &Option<String>,
+) -> Result<()> {
+    use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
+
+    let (since, until) = build_date_filter(date, home_dir);
+    let sources = clients.unwrap_or_else(|| {
+        ClientFilter::default_set()
+            .into_iter()
+            .map(|filter| filter.as_filter_str().to_string())
+            .collect()
+    });
+
+    let started = std::time::Instant::now();
+    let data = DataLoader::with_filters(None, since, until, date.year.clone())
+        .with_projects_enabled(true)
+        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY)?;
+
+    let projects: std::collections::HashMap<_, _> = data
+        .projects
+        .iter()
+        .map(|project| (project.group_key.as_str(), project))
+        .collect();
+    let mut sessions: Vec<_> = data.sessions_rolled.iter().collect();
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_ms));
+    let rows: Vec<_> = sessions
+        .into_iter()
+        .map(|s| {
+            let project = s
+                .project_group_key
+                .as_deref()
+                .and_then(|key| projects.get(key).copied());
+            SessionReportRow::new(s, project)
+        })
+        .collect();
+
+    if json {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SessionsReportJson<'a> {
+            sessions: Vec<SessionReportRow<'a>>,
+            total_cost: f64,
+            processing_time_ms: u128,
+        }
+        let output = SessionsReportJson {
+            total_cost: rows.iter().map(|r| r.cost).sum(),
+            sessions: rows,
+            processing_time_ms: started.elapsed().as_millis(),
+        };
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        for r in &rows {
+            let label = r.title.or(r.workspace).unwrap_or(r.session_id);
+            let model = r.models.first().copied().unwrap_or("-");
+            let span = format_duration_ms(r.last_active_ms - r.first_active_ms);
+            println!(
+                "{:<10} {:<32} {:<20} {:>9} ${:.2}",
+                r.client, label, model, span, r.cost
+            );
+        }
+        println!("{} sessions", rows.len());
     }
 
     Ok(())
@@ -7739,6 +7971,15 @@ fn post_submission(
                 }
                 if let Some(days) = metrics.active_days {
                     println!("{}", format!("    Active days: {}", days).bright_black());
+                }
+            }
+            if auth_token.source == auth::ApiTokenSource::StoredCredentials {
+                if let Some(server_username) = body.username.as_deref() {
+                    let _ = auth::sync_stored_credentials_profile(
+                        &auth_token.token,
+                        server_username,
+                        None,
+                    );
                 }
             }
             if let Some(username) = body
@@ -10731,6 +10972,24 @@ mod tests {
         assert_eq!(scope.parser_versions.get("droid"), Some(&1));
     }
 
+    /// Goose generation 2 moves recorded calls from the session's creation day
+    /// to their usage-ledger day. The receiver replaces the Goose daily layout
+    /// only from a full snapshot at that generation, so even a date-bounded
+    /// submit must declare it and ship Goose complete.
+    #[test]
+    fn submit_scan_scope_declares_goose_generation_and_full_history() {
+        let clients = vec!["codex".to_string(), "goose".to_string()];
+        for full_history in [true, false] {
+            let scope = submit_scan_scope(Some(&clients), full_history, true).expect("scope");
+            assert_eq!(
+                scope.parser_versions.get("goose"),
+                Some(&GOOSE_SUBMISSION_PARSER_VERSION)
+            );
+            assert!(scope.full_history_clients.contains(&"goose".to_string()));
+        }
+        assert_eq!(GOOSE_SUBMISSION_PARSER_VERSION, 2);
+    }
+
     /// The receiver registers generation 2 for the whole Antigravity family
     /// (`SUPPORTED_VERSIONED_PARSERS`) and freezes a family that declares two
     /// generations at once, so all three sources must move together.
@@ -11662,6 +11921,23 @@ mod tests {
     }
 
     #[test]
+    fn client_filter_round_trips_empryo() {
+        assert_eq!(
+            ClientFilter::from_filter_str("empryo"),
+            Some(ClientFilter::Empryo)
+        );
+        assert_eq!(ClientFilter::Empryo.as_filter_str(), "empryo");
+        assert_eq!(
+            ClientFilter::Empryo.to_client_id(),
+            Some(tokscale_core::ClientId::Empryo)
+        );
+        assert_eq!(
+            ClientFilter::from_client_id(tokscale_core::ClientId::Empryo),
+            ClientFilter::Empryo
+        );
+    }
+
+    #[test]
     fn client_filter_round_trips_hindsight() {
         assert_eq!(
             ClientFilter::from_filter_str("hindsight"),
@@ -11816,6 +12092,25 @@ mod tests {
             ),
             tui::CacheResult::Miss
         ));
+    }
+
+    #[test]
+    fn sessions_json_row_uses_camel_case_and_keeps_activity_window() {
+        let mut usage = tui::data::SessionUsage::new("claude", "abc");
+        usage.tokens.input = 10;
+        usage.tokens.output = 20;
+        usage.cost = 1.5;
+        usage.first_active_ms = 1_000;
+        usage.last_active_ms = 61_000;
+        let row = SessionReportRow::new(&usage, None);
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["sessionId"], "abc");
+        assert_eq!(json["client"], "claude");
+        assert_eq!(json["input"], 10);
+        assert_eq!(json["output"], 20);
+        assert_eq!(json["firstActiveMs"], 1_000);
+        assert_eq!(json["lastActiveMs"], 61_000);
+        assert!(json["workspace"].is_null());
     }
 
     #[test]

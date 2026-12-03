@@ -115,6 +115,14 @@ const SectionTitle = styled.h2`
   margin-bottom: 16px;
 `;
 
+const ProfileRow = styled.div`
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+`;
+
 const ProfileWrapper = styled.div`
   display: flex;
   align-items: center;
@@ -235,6 +243,11 @@ const SecondaryButton = styled.button`
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
 `;
 
 const ErrorText = styled.p`
@@ -733,6 +746,9 @@ export default function SettingsClient() {
   const [editingDeviceName, setEditingDeviceName] = useState("");
   const [isSavingDeviceName, setIsSavingDeviceName] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [isSyncingProfile, setIsSyncingProfile] = useState(false);
+  const [profileSyncMessage, setProfileSyncMessage] = useState<string | null>(null);
+  const [profileSyncError, setProfileSyncError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -904,6 +920,53 @@ export default function SettingsClient() {
     setCreatedToken(null);
   };
 
+  const handleSyncGitHubProfile = async () => {
+    setIsSyncingProfile(true);
+    setProfileSyncMessage(null);
+    setProfileSyncError(null);
+
+    try {
+      const response = await fetch("/api/settings/profile/sync", {
+        method: "POST",
+      });
+      const data = await response.json();
+
+      if (
+        !response.ok &&
+        typeof data.fallbackAuthUrl === "string" &&
+        data.fallbackAuthUrl.startsWith("/")
+      ) {
+        router.push(data.fallbackAuthUrl);
+        return;
+      }
+
+      if (!response.ok || !data.user) {
+        throw new Error(data.error || "Failed to sync profile from GitHub");
+      }
+
+      setUser({
+        id: data.user.id,
+        username: data.user.username,
+        displayName: data.user.displayName,
+        avatarUrl: data.user.avatarUrl,
+        email: data.user.email,
+      });
+      setProfileSyncMessage(
+        data.usernameChanged
+          ? `Synced from GitHub — updated username to @${data.user.username}.`
+          : "Profile is up to date with GitHub."
+      );
+    } catch (error) {
+      setProfileSyncError(
+        error instanceof Error
+          ? error.message
+          : "Failed to sync profile from GitHub"
+      );
+    } finally {
+      setIsSyncingProfile(false);
+    }
+  };
+
   if (isLoading) {
     return (
       <PageWrapper>
@@ -935,27 +998,52 @@ export default function SettingsClient() {
           <SectionTitle style={{ color: "var(--service-text)" }}>
             Profile
           </SectionTitle>
-          <ProfileWrapper>
-            <AvatarImg
-              src={avatarSrc(user.avatarUrl, user.username, 64)}
-              alt={user.username}
-              width={64}
-              height={64}
-            />
-            <div>
-              <ProfileText style={{ color: "var(--service-text)" }}>
-                {user.displayName || user.username}
-              </ProfileText>
-              <SmallText style={{ color: "var(--service-text-muted)" }}>
-                @{user.username}
-              </SmallText>
-              {user.email && (
+          <ProfileRow>
+            <ProfileWrapper>
+              <AvatarImg
+                src={avatarSrc(user.avatarUrl, user.username, 64)}
+                alt={user.username}
+                width={64}
+                height={64}
+              />
+              <div>
+                <ProfileText style={{ color: "var(--service-text)" }}>
+                  {user.displayName || user.username}
+                </ProfileText>
                 <SmallText style={{ color: "var(--service-text-muted)" }}>
-                  {user.email}
+                  @{user.username}
                 </SmallText>
-              )}
-            </div>
-          </ProfileWrapper>
+                {user.email && (
+                  <SmallText style={{ color: "var(--service-text-muted)" }}>
+                    {user.email}
+                  </SmallText>
+                )}
+              </div>
+            </ProfileWrapper>
+            <SecondaryButton
+              type="button"
+              onClick={handleSyncGitHubProfile}
+              disabled={isSyncingProfile}
+            >
+              {isSyncingProfile ? "Syncing..." : "Sync from GitHub"}
+            </SecondaryButton>
+          </ProfileRow>
+          {profileSyncMessage && (
+            <SmallText
+              role="status"
+              style={{ color: "var(--color-success-fg)", marginTop: 12 }}
+            >
+              {profileSyncMessage}
+            </SmallText>
+          )}
+          {profileSyncError && (
+            <ErrorText
+              role="alert"
+              style={{ marginTop: 12, marginBottom: 0 }}
+            >
+              {profileSyncError}
+            </ErrorText>
+          )}
           <InfoBanner style={{ marginTop: 16 }}>
             Profile information is synced from GitHub and cannot be edited here.
           </InfoBanner>

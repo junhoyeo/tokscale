@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { clearSession } from "@/lib/auth/session";
 import { getSessionFromRequest } from "@/lib/auth/requestSession";
 import { db, users } from "@/lib/db";
+import { listPreviousUsernamesForUser } from "@/lib/db/previousUsernames";
 import {
   normalizeUsernameCacheKey,
   revalidateUsernamePaths,
@@ -28,6 +29,15 @@ export async function DELETE(request: Request) {
 
     const username = session.username;
     const usernameCacheKey = normalizeUsernameCacheKey(username);
+    let previousUsernames: string[] = [];
+    try {
+      previousUsernames = await listPreviousUsernamesForUser(db, session.id);
+    } catch (lookupError) {
+      console.error(
+        "Previous username lookup failed before account deletion:",
+        lookupError
+      );
+    }
 
     // Group leaderboard invalidation must run BEFORE the user row delete:
     // the helper resolves the user's group membership rows, and the delete
@@ -84,6 +94,15 @@ export async function DELETE(request: Request) {
       revalidatePath("/leaderboard");
       revalidatePath("/profile");
       revalidateUsernamePaths(username);
+      for (const prev of previousUsernames) {
+        const prevKey = normalizeUsernameCacheKey(prev);
+        revalidateTag(`user:${prevKey}`, "max");
+        revalidateTag(`user-rank:${prevKey}`, "max");
+        revalidateTag(`embed-user:${prevKey}`, "max");
+        revalidateTag(`embed-user:${prevKey}:tokens`, "max");
+        revalidateTag(`embed-user:${prevKey}:cost`, "max");
+        revalidateUsernamePaths(prev);
+      }
     } catch {
       // Cache invalidation is best-effort.
     }

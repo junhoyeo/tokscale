@@ -1,4 +1,5 @@
 import { SOURCE_COLORS, SOURCE_DISPLAY_NAMES } from "@/lib/constants";
+import { MAX_PROFILE_RANGE_DAYS } from "@/lib/profileCustomRange";
 import type {
   ClientType,
   DailyContribution,
@@ -406,7 +407,6 @@ export function aggregateDailyUsage(
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const MAX_CHART_DAYS = 370;
 
 /** Keep the time axis honest by representing missing UTC calendar days as zero. */
 export function fillMissingUsageDays(
@@ -447,7 +447,7 @@ export function fillMissingUsageDays(
   if (start == null || end == null || end < start) return [...observedDays];
 
   const dayCount = Math.floor((end - start) / DAY_MS) + 1;
-  if (dayCount > MAX_CHART_DAYS) return [...observedDays];
+  if (dayCount > MAX_PROFILE_RANGE_DAYS) return [...observedDays];
 
   const byObservedDate = new Map(
     validObservedDays

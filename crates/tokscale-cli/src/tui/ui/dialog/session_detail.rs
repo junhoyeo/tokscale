@@ -654,6 +654,7 @@ mod tests {
             title: Some("Implement hotkey inspector".to_string()),
             workspace_key: Some("/Users/user/workspace/tokscale".to_string()),
             workspace_label: Some("tokscale".to_string()),
+            project_group_key: None,
             agents: vec!["primary".to_string(), "coder".to_string()],
             models: vec![
                 SessionModel {

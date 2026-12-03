@@ -13,7 +13,9 @@ use super::pi::{
     pre_header_line_is_skippable, raw_json_has_damaged_lineage_header_key, rlm_entry_emits_message,
     PiFormatObserver, PiSessionEntry, PiSessionHeader, PRE_SESSION_METADATA_TYPES,
 };
-use super::utils::{for_each_json_line_with_bytes, parse_json_line, parse_timestamp_str};
+use super::utils::{
+    disjoint_set_root, for_each_json_line_with_bytes, parse_json_line, parse_timestamp_str,
+};
 use super::UnifiedMessage;
 use crate::TokenBreakdown;
 use serde::{Deserialize, Serialize};
@@ -545,20 +547,6 @@ struct MatchingComponent {
     /// Local attribution index -> its eligible (local child index, cost) pairs.
     edges: Vec<Vec<(usize, MatchCost)>>,
     children: usize,
-}
-
-fn disjoint_set_root(parents: &mut [usize], node: usize) -> usize {
-    let mut root = node;
-    while parents[root] != root {
-        root = parents[root];
-    }
-    let mut walk = node;
-    while parents[walk] != root {
-        let next = parents[walk];
-        parents[walk] = root;
-        walk = next;
-    }
-    root
 }
 
 /// Split the attribution/child graph into connected components, so the

@@ -61,10 +61,12 @@ import {
 } from "@/lib/db/antigravityTransition";
 import { SOURCE_DISPLAY_NAMES } from "@/lib/constants";
 import { normalizeUsernameCacheKey, revalidateUsernamePaths } from "@/lib/db/usernameLookup";
+import { maybeRefreshStaleGitHubUserById } from "@/lib/auth/syncGitHubUser";
 import { getLeaderboardData } from "@/lib/leaderboard/getLeaderboard";
 import { revalidateUserGroupLeaderboards } from "@/lib/groups/cache";
 import { expireExploreCache } from "@/lib/explore/cache";
 import { advanceExploreCacheRevision } from "@/lib/explore/revision";
+import { recordDailySubmissionCount } from "@/lib/db/submissionDailyCounts";
 import { LEGACY_DEVICE_KEY } from "@/lib/devices/shared";
 import { createSafeRecord, ownValue } from "@/lib/safeRecord";
 
@@ -1804,6 +1806,8 @@ export async function POST(request: Request) {
         })
         .where(eq(submissions.id, submissionId));
 
+      await recordDailySubmissionCount(tx, submissionId, submittedAt);
+
       // Only final ledger volume can change account state.
       const withholdingUsage = getWithholdingUsageTotals(allDays);
       const withholdingResult = evaluateSubmissionForWithholding(withholdingUsage);
@@ -1954,9 +1958,14 @@ export async function POST(request: Request) {
     // multi-second cold aggregation query.
     try {
       after(() =>
-        getLeaderboardData().catch((e) => {
-          console.error("Leaderboard cache warmup failed:", e);
-        }),
+        Promise.all([
+          getLeaderboardData().catch((e) => {
+            console.error("Leaderboard cache warmup failed:", e);
+          }),
+          maybeRefreshStaleGitHubUserById(tokenRecord.userId).catch((e) => {
+            console.error("GitHub profile refresh failed:", e);
+          }),
+        ]),
       );
     } catch {
       // `after` throws outside a request scope (e.g. direct handler calls in

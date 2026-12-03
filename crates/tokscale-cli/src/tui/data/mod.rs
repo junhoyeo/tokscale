@@ -183,6 +183,8 @@ pub struct SessionUsage {
     pub workspace_key: Option<String>,
     /// Friendly workspace / project name when available.
     pub workspace_label: Option<String>,
+    /// Projects tab bucket for the message that supplied `workspace_key`.
+    pub(crate) project_group_key: Option<String>,
     /// Distinct agent roles observed in this session in first-seen order.
     pub agents: Vec<String>,
     /// Distinct models used across messages in this session, in first-seen
@@ -211,6 +213,7 @@ impl SessionUsage {
             title: None,
             workspace_key: None,
             workspace_label: None,
+            project_group_key: None,
             agents: Vec::new(),
             models: Vec::new(),
             tokens: TokenBreakdown::default(),
@@ -257,6 +260,7 @@ impl SessionUsage {
         }
         if self.workspace_key.is_none() {
             self.workspace_key = branch.workspace_key.clone();
+            self.project_group_key = branch.project_group_key.clone();
         }
         if self.workspace_label.is_none() {
             self.workspace_label = branch.workspace_label.clone();
@@ -292,6 +296,7 @@ fn accumulate_session_entry(
     normalized_model: &str,
     model_key: &str,
     owner_msg: bool,
+    project_group_key: Option<&str>,
 ) {
     entry.tokens.input = entry
         .tokens
@@ -347,6 +352,9 @@ fn accumulate_session_entry(
         let trimmed = wk.trim();
         if !trimmed.is_empty() && (owner_msg || entry.workspace_key.is_none()) {
             entry.workspace_key = Some(trimmed.to_string());
+            if entry.project_group_key.as_deref() != project_group_key {
+                entry.project_group_key = project_group_key.map(str::to_string);
+            }
         }
     }
     if let Some(ref wl) = msg.workspace_label {
@@ -646,11 +654,6 @@ impl DataLoader {
         group_by: &GroupBy,
         include_synthetic: bool,
     ) -> Result<UsageData> {
-        let home = crate::paths::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?
-            .to_string_lossy()
-            .to_string();
-
         let mut sources: Vec<String> = enabled_clients
             .iter()
             .map(|client| client.as_str().to_string())
@@ -658,6 +661,20 @@ impl DataLoader {
         if include_synthetic {
             sources.push("synthetic".to_string());
         }
+        self.load_for_sources(sources, group_by)
+    }
+
+    /// Keep filter IDs verbatim: `9router` shares a parser with `gjc` but
+    /// intentionally matches a narrower set of messages.
+    pub(crate) fn load_for_sources(
+        &self,
+        sources: Vec<String>,
+        group_by: &GroupBy,
+    ) -> Result<UsageData> {
+        let home = crate::paths::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?
+            .to_string_lossy()
+            .to_string();
 
         let opts = LocalParseOptions {
             home_dir: Some(home),
@@ -1466,6 +1483,8 @@ impl DataLoader {
             // views are built in the same pass because messages are dropped
             // after aggregation.
             if !is_recovery_floor && !msg.session_id.is_empty() {
+                let session_project_key =
+                    self.projects_enabled.then_some(project_group_key.as_str());
                 let session_key = format!("{}:{}", msg.client, msg.session_id);
                 let session_entry = session_map
                     .entry(session_key)
@@ -1477,6 +1496,7 @@ impl DataLoader {
                     &normalized_model,
                     &model_key,
                     true,
+                    session_project_key,
                 );
 
                 let (rolled_session_id, is_subagent_msg) = match msg.parent_session_id.as_deref() {
@@ -1507,6 +1527,7 @@ impl DataLoader {
                     &normalized_model,
                     &model_key,
                     !is_subagent_msg,
+                    session_project_key,
                 );
             }
 
@@ -2156,15 +2177,32 @@ mod tests {
             estimate_status: tokscale_core::sessions::EstimateStatus::Unpriced,
             copilot_context: None,
             claude_entry_uuid: Default::default(),
+            gemini_stats_aggregate: false,
             machine_label: None,
         };
 
-        accumulate_session_entry(&mut entry, &msg, 0.0, "test-model", "test-model", true);
+        accumulate_session_entry(
+            &mut entry,
+            &msg,
+            0.0,
+            "test-model",
+            "test-model",
+            true,
+            None,
+        );
         assert_eq!(entry.agents, vec!["Hephaestus".to_string()]);
 
         // Duplicate with variant formatting doesn't add duplicate
         msg.agent = Some(" Hephaestus ".to_string().into());
-        accumulate_session_entry(&mut entry, &msg, 0.0, "test-model", "test-model", true);
+        accumulate_session_entry(
+            &mut entry,
+            &msg,
+            0.0,
+            "test-model",
+            "test-model",
+            true,
+            None,
+        );
         assert_eq!(entry.agents, vec!["Hephaestus".to_string()]);
     }
 
@@ -2431,6 +2469,8 @@ mod tests {
         assert_eq!(clients[59], ClientId::Bb);
         assert_eq!(clients[60], ClientId::Qoder);
         assert_eq!(clients[61], ClientId::Capy);
+        assert_eq!(clients[62], ClientId::Raven);
+        assert_eq!(clients[63], ClientId::Empryo);
     }
 
     #[test]
@@ -2498,6 +2538,8 @@ mod tests {
             "BB",
             "Qoder",
             "Capy",
+            "Raven",
+            "Empryo",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);
@@ -2699,6 +2741,10 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('!'),
             Some(ClientId::Capy)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('"'),
+            Some(ClientId::Empryo)
         );
     }
 
