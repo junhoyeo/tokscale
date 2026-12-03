@@ -184,10 +184,12 @@ pub(super) async fn sync_account(
                 "Cursor Billing V2 is no longer available for this account"
             );
             let legacy = legacy_fetch().await?;
-            return Ok(with_billing_warning(
+            return Ok(finish_legacy_fallback(
                 legacy,
                 meta,
-                "Cursor Billing V2 is unavailable; kept legacy usage",
+                fetch.billing_since,
+                end,
+                "Cursor Billing V2 is unavailable; kept legacy usage".to_owned(),
             ));
         }
         Err(error) => {
@@ -196,14 +198,17 @@ pub(super) async fn sync_account(
                 return Err(error);
             }
             let legacy = legacy_fetch().await?;
-            return Ok(with_billing_warning(
+            let operational = if timed_out {
+                "Cursor Billing V2 incomplete (timed out); kept legacy usage".to_owned()
+            } else {
+                format!("Cursor Billing V2 incomplete ({error}); kept legacy usage")
+            };
+            return Ok(finish_legacy_fallback(
                 legacy,
                 meta,
-                &if timed_out {
-                    "Cursor Billing V2 incomplete (timed out); kept legacy usage".to_owned()
-                } else {
-                    format!("Cursor Billing V2 incomplete ({error}); kept legacy usage")
-                },
+                fetch.billing_since,
+                end,
+                operational,
             ));
         }
     };
@@ -218,10 +223,12 @@ pub(super) async fn sync_account(
             rewrite_billing_meta(existing, &meta)
         } else {
             let legacy = legacy_fetch().await?;
-            Ok(with_billing_warning(
+            Ok(finish_legacy_fallback(
                 legacy,
                 meta,
-                "Cursor Billing V2 returned no usage events; kept legacy usage",
+                fetch.billing_since,
+                end,
+                "Cursor Billing V2 returned no usage events; kept legacy usage".to_owned(),
             ))
         };
     }
@@ -1235,6 +1242,22 @@ fn with_billing_warning(legacy_json: String, mut meta: BillingMeta, warning: &st
         (CACHE_KEY): serialize_meta(&meta),
     }))
     .unwrap_or(legacy_json)
+}
+
+/// Persist unfinished explicit `--billing-since` bounds on every successful
+/// legacy-fallback cache write, and regenerate this round's warning from the
+/// operational text plus current coverage/pending helpers (no copied prior
+/// operational errors, no duplicated range prose).
+fn finish_legacy_fallback(
+    legacy_json: String,
+    mut meta: BillingMeta,
+    billing_since: Option<DateTime<Utc>>,
+    end: DateTime<Utc>,
+    operational: String,
+) -> String {
+    record_explicit_backfill_progress(&mut meta, billing_since, end);
+    let warning = format_backfill_progress_warning(&operational, billing_since, end, &meta.history);
+    with_billing_warning(legacy_json, meta, &warning)
 }
 
 /// Parse `usageEventsDisplay` only when the payload is well-formed JSON with that
@@ -2329,6 +2352,349 @@ mod tests {
         assert!(completed_meta.pending_backfill.is_none());
         assert!(sync_warning_from_cache(&completed).is_none());
         assert!(backfill_windows(since, end, &completed_meta.history).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_first_window_http_error_fallback_records_pending_and_survives_ordinary_sync(
+    ) -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let since = end - DateDuration::days(21);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let legacy = json!({
+            "usageEventsDisplay": [legacy_row("legacy-keep", AT - 10_000, "default", 1)],
+            "totalUsageEventsCount": 1
+        })
+        .to_string();
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(legacy.clone()));
+
+        let (_fail_url, fail_requests, _fail_guard) =
+            serve_billing_pages(vec![(500, b"boom".to_vec())]);
+        let failed = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(legacy.clone()),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        assert_eq!(fail_requests.lock().unwrap().len(), 1);
+        let failed_rows = cached_usage_events(Some(&failed));
+        assert_eq!(failed_rows.len(), 1);
+        assert_eq!(failed_rows[0]["usageEventId"], "legacy-keep");
+        let failed_meta = read_billing_meta(Some(&failed));
+        assert!(
+            failed_meta.history.checked_from_ms.is_none(),
+            "failed first window must not advance coverage"
+        );
+        assert_eq!(
+            failed_meta.pending_backfill,
+            Some(PendingBackfill {
+                from_ms: since.timestamp_millis(),
+                to_ms: end.timestamp_millis(),
+            })
+        );
+        let failed_warning = sync_warning_from_cache(&failed).expect("fallback warning");
+        assert!(failed_warning.contains("HTTP 500"), "{failed_warning}");
+        assert!(failed_warning.contains("still pending"), "{failed_warning}");
+
+        // Reload + ordinary healthy sync: keep pending, do not schedule older windows.
+        let incremental_plan = incremental_windows(&cached_usage_events(Some(&failed)), end);
+        let incremental_pages: Vec<(u16, Vec<u8>)> = incremental_plan
+            .iter()
+            .map(|_| (200, billing_page(vec![], false, None)))
+            .collect();
+        let (_inc_url, inc_requests, _inc_guard) = serve_billing_pages(incremental_pages);
+        let incremental = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(failed.clone()),
+                billing_since: None,
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        assert_eq!(
+            inc_requests.lock().unwrap().len(),
+            incremental_plan.len().max(1),
+            "ordinary sync must not auto-schedule unfinished explicit windows"
+        );
+        let incremental_meta = read_billing_meta(Some(&incremental));
+        assert_eq!(
+            incremental_meta
+                .pending_backfill
+                .as_ref()
+                .map(|p| p.from_ms),
+            Some(since.timestamp_millis())
+        );
+        let incremental_warning =
+            sync_warning_from_cache(&incremental).expect("structured pending hint");
+        assert!(
+            incremental_warning.contains("still pending"),
+            "{incremental_warning}"
+        );
+        assert!(
+            !incremental_warning.contains("HTTP 500"),
+            "ordinary sync must regenerate pending hint without prior operational text: {incremental_warning}"
+        );
+
+        let remaining = backfill_windows(since, end, &incremental_meta.history);
+        assert!(!remaining.is_empty());
+        let resume_pages: Vec<(u16, Vec<u8>)> = {
+            let mut planned = incremental_windows(&cached_usage_events(Some(&incremental)), end);
+            planned.extend(remaining.iter().copied());
+            order_coverage_windows(coalesce_windows(planned), &incremental_meta.history)
+                .into_iter()
+                .map(|_| (200, billing_page(vec![], false, None)))
+                .collect()
+        };
+        let (_resume_url, _resume_requests, _resume_guard) = serve_billing_pages(resume_pages);
+        let completed = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(incremental),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        let completed_meta = read_billing_meta(Some(&completed));
+        assert!(completed_meta.pending_backfill.is_none());
+        assert!(sync_warning_from_cache(&completed).is_none());
+        assert!(backfill_windows(since, end, &completed_meta.history).is_empty());
+        assert!(cached_usage_events(Some(&completed))
+            .iter()
+            .any(|row| row["usageEventId"] == "legacy-keep"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_first_window_timeout_fallback_records_pending_backfill() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let since = end - DateDuration::days(14);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let legacy = json!({
+            "usageEventsDisplay": [legacy_row("legacy-timeout", AT - 10_000, "default", 1)],
+            "totalUsageEventsCount": 1
+        })
+        .to_string();
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(legacy.clone()));
+        let (_url, requests, _guard) = serve_billing_pages_delayed(vec![(
+            200,
+            billing_page(vec![], false, None),
+            Duration::from_millis(300),
+        )]);
+        let timed_out = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(legacy),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_millis(50)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let meta = read_billing_meta(Some(&timed_out));
+        assert!(meta.history.checked_from_ms.is_none());
+        assert_eq!(
+            meta.pending_backfill,
+            Some(PendingBackfill {
+                from_ms: since.timestamp_millis(),
+                to_ms: end.timestamp_millis(),
+            })
+        );
+        let warning = sync_warning_from_cache(&timed_out).expect("timeout warning");
+        assert!(warning.contains("timed out"), "{warning}");
+        assert!(warning.contains("still pending"), "{warning}");
+        assert!(cached_usage_events(Some(&timed_out))
+            .iter()
+            .any(|row| row["usageEventId"] == "legacy-timeout"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_unavailable_v2_fallback_records_pending_and_survives_ordinary_sync() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let since = end - DateDuration::days(21);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let legacy = json!({
+            "usageEventsDisplay": [legacy_row("legacy-404", AT - 10_000, "default", 1)],
+            "totalUsageEventsCount": 1
+        })
+        .to_string();
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(legacy.clone()));
+
+        let (_fail_url, fail_requests, _fail_guard) =
+            serve_billing_pages(vec![(404, b"missing".to_vec())]);
+        let failed = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(legacy.clone()),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        assert_eq!(fail_requests.lock().unwrap().len(), 1);
+        let failed_meta = read_billing_meta(Some(&failed));
+        assert!(failed_meta.history.checked_from_ms.is_none());
+        assert_eq!(
+            failed_meta.pending_backfill,
+            Some(PendingBackfill {
+                from_ms: since.timestamp_millis(),
+                to_ms: end.timestamp_millis(),
+            })
+        );
+        let failed_warning = sync_warning_from_cache(&failed).expect("unavailable warning");
+        assert!(failed_warning.contains("unavailable"), "{failed_warning}");
+        assert!(failed_warning.contains("still pending"), "{failed_warning}");
+        assert!(cached_usage_events(Some(&failed))
+            .iter()
+            .any(|row| row["usageEventId"] == "legacy-404"));
+
+        let incremental_plan = incremental_windows(&cached_usage_events(Some(&failed)), end);
+        let incremental_pages: Vec<(u16, Vec<u8>)> = incremental_plan
+            .iter()
+            .map(|_| (200, billing_page(vec![], false, None)))
+            .collect();
+        let (_inc_url, inc_requests, _inc_guard) = serve_billing_pages(incremental_pages);
+        let incremental = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(failed),
+                billing_since: None,
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        assert_eq!(
+            inc_requests.lock().unwrap().len(),
+            incremental_plan.len().max(1)
+        );
+        let incremental_meta = read_billing_meta(Some(&incremental));
+        assert_eq!(
+            incremental_meta
+                .pending_backfill
+                .as_ref()
+                .map(|p| p.from_ms),
+            Some(since.timestamp_millis())
+        );
+        let incremental_warning =
+            sync_warning_from_cache(&incremental).expect("structured pending hint");
+        assert!(
+            incremental_warning.contains("still pending"),
+            "{incremental_warning}"
+        );
+        assert!(
+            !incremental_warning.contains("unavailable"),
+            "ordinary sync must not copy the prior unavailable operational text: {incremental_warning}"
+        );
+
+        let remaining = backfill_windows(since, end, &incremental_meta.history);
+        assert!(!remaining.is_empty());
+        let resume_pages: Vec<(u16, Vec<u8>)> = {
+            let mut planned = incremental_windows(&cached_usage_events(Some(&incremental)), end);
+            planned.extend(remaining.iter().copied());
+            order_coverage_windows(coalesce_windows(planned), &incremental_meta.history)
+                .into_iter()
+                .map(|_| (200, billing_page(vec![], false, None)))
+                .collect()
+        };
+        let (_resume_url, _resume_requests, _resume_guard) = serve_billing_pages(resume_pages);
+        let completed = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(incremental),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert!(read_billing_meta(Some(&completed))
+            .pending_backfill
+            .is_none());
+        assert!(sync_warning_from_cache(&completed).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn established_v2_ledger_first_window_failure_returns_err_without_cache_rewrite() -> Result<()>
+    {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let since = end - DateDuration::days(14);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let seed = merge_billing(
+            Vec::new(),
+            {
+                let mut events = BillingEvents::default();
+                collect_event(
+                    &mut events,
+                    &event("anchor", "session", AT - 1_000, 4),
+                    Some("session"),
+                    AT - 9_000,
+                    AT + 9_000,
+                )?;
+                events
+            },
+            BillingMeta {
+                history: HistoryCoverage {
+                    checked_from_ms: Some((end - DateDuration::days(7)).timestamp_millis()),
+                    checked_to_ms: Some(end.timestamp_millis()),
+                },
+                ..BillingMeta::default()
+            },
+        )?;
+        let seed_meta = read_billing_meta(Some(&seed));
+        assert!(billing_v2_ledger_present(
+            &cached_usage_events(Some(&seed)),
+            &seed_meta
+        ));
+
+        let (_url, requests, _guard) = serve_billing_pages(vec![(500, b"boom".to_vec())]);
+        LEGACY_JSON_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(
+                json!({
+                    "usageEventsDisplay": [legacy_row("should-not-apply", AT - 5_000, "default", 2)],
+                    "totalUsageEventsCount": 1
+                })
+                .to_string(),
+            );
+        });
+        let failed = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(seed.clone()),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(5)),
+            true,
+        ));
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        let err =
+            failed.expect_err("active V2 ledger must not legacy-fallback on first-window Err");
+        assert!(err.to_string().contains("500"), "{err}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        // Caller keeps the previous cache blob; sync_account returned Err so no rewrite.
+        assert_eq!(
+            read_billing_meta(Some(&seed)).history.checked_from_ms,
+            seed_meta.history.checked_from_ms
+        );
+        assert!(read_billing_meta(Some(&seed)).pending_backfill.is_none());
+        assert!(cached_usage_events(Some(&seed))
+            .iter()
+            .any(|row| row["usageEventId"] == "billing-v2:anchor"));
         Ok(())
     }
 
