@@ -2435,6 +2435,10 @@ fn scan_all_clients_with_env_strategy_inner(
                     // discovers files under gjc scan roots.
                     if s.eq_ignore_ascii_case("9router") {
                         Some(ClientId::Gjc)
+                    } else if s == crate::sessions::claudecode::FIDARYN_CODE_CLIENT_ID {
+                        // FIDARYN Code's sessions live in Claude Code's projects
+                        // directory and are told apart per line by the parser.
+                        Some(ClientId::Claude)
                     } else {
                         None
                     }
@@ -8694,6 +8698,20 @@ mod tests {
         assert_eq!(result.get(ClientId::Claude).len(), 2);
 
         restore_env("TOKSCALE_EXTRA_DIRS", previous);
+    }
+
+    #[test]
+    #[serial]
+    fn test_scan_all_clients_fidaryn_code_scans_only_claude_roots() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        setup_mock_claude_dir(home);
+        setup_mock_codex_dir(home);
+
+        let result = scan_all_clients(home.to_str().unwrap(), &["fidaryn-code".to_string()]);
+
+        assert_eq!(result.get(ClientId::Claude).len(), 1);
+        assert!(result.get(ClientId::Codex).is_empty());
     }
 
     fn setup_mock_codebuff_chat(base: &Path, channel: &str, chat_id: &str) -> PathBuf {

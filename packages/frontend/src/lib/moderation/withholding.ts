@@ -27,7 +27,7 @@ export const WITHHOLDING_MAX_TOKENS_PER_MESSAGE = 100_000_000;
  * message when only total usage is available, and Trae exports session totals.
  * BB falls back to the cumulative `tokenUsage.total` when `last` is absent or
  * zero, so its first such snapshot is one message carrying accumulated tokens.
- * Claude and cc-mirror variants merge count-neutral advisor/tool-result tokens
+ * Claude, FIDARYN Code, and cc-mirror variants merge count-neutral advisor/tool-result tokens
  * into model buckets that can also contain counted assistant messages. Once
  * aggregated, those supplementary tokens cannot be subtracted reliably.
  *
@@ -45,6 +45,7 @@ export const NON_PER_INFERENCE_MESSAGE_CLIENTS = [
   "crush",
   "devin-desktop",
   "droid",
+  "fidaryn-code",
   "fx",
   "goose",
   "grok",
