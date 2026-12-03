@@ -2628,8 +2628,8 @@ mod tests {
     }
 
     #[test]
-    fn established_v2_ledger_first_window_failure_returns_err_without_cache_rewrite() -> Result<()>
-    {
+    fn established_v2_ledger_first_window_http_500_returns_err_without_legacy_fallback(
+    ) -> Result<()> {
         let runtime = tokio::runtime::Runtime::new()?;
         let end = DateTime::from_timestamp_millis(AT).unwrap();
         let since = end - DateDuration::days(14);
@@ -2655,46 +2655,39 @@ mod tests {
                 ..BillingMeta::default()
             },
         )?;
-        let seed_meta = read_billing_meta(Some(&seed));
         assert!(billing_v2_ledger_present(
             &cached_usage_events(Some(&seed)),
-            &seed_meta
+            &read_billing_meta(Some(&seed))
         ));
 
+        // Sentinel surfaces only if sync_account incorrectly takes the legacy
+        // fallback path; the HTTP 500 Err path must never call legacy_fetch.
+        const LEGACY_SENTINEL: &str = "legacy-fallback-must-not-run";
         let (_url, requests, _guard) = serve_billing_pages(vec![(500, b"boom".to_vec())]);
-        LEGACY_JSON_OVERRIDE.with(|cell| {
-            *cell.borrow_mut() = Some(
-                json!({
-                    "usageEventsDisplay": [legacy_row("should-not-apply", AT - 5_000, "default", 2)],
-                    "totalUsageEventsCount": 1
-                })
-                .to_string(),
-            );
+        LEGACY_FETCH_FORCE_ERR.with(|cell| {
+            *cell.borrow_mut() = Some(LEGACY_SENTINEL.to_owned());
         });
         let failed = runtime.block_on(sync_account(
             CursorUsageFetch {
                 session_token: "user_test::token".to_owned(),
-                existing_cache: Some(seed.clone()),
+                existing_cache: Some(seed),
                 billing_since: Some(since),
             },
             Some(Duration::from_secs(5)),
             true,
         ));
-        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        LEGACY_FETCH_FORCE_ERR.with(|cell| *cell.borrow_mut() = None);
         SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
-        let err =
-            failed.expect_err("active V2 ledger must not legacy-fallback on first-window Err");
-        assert!(err.to_string().contains("500"), "{err}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
-        // Caller keeps the previous cache blob; sync_account returned Err so no rewrite.
-        assert_eq!(
-            read_billing_meta(Some(&seed)).history.checked_from_ms,
-            seed_meta.history.checked_from_ms
+        let err = failed.expect_err(
+            "active V2 ledger must return first-window HTTP 500 without legacy fallback",
         );
-        assert!(read_billing_meta(Some(&seed)).pending_backfill.is_none());
-        assert!(cached_usage_events(Some(&seed))
-            .iter()
-            .any(|row| row["usageEventId"] == "billing-v2:anchor"));
+        let text = err.to_string();
+        assert!(text.contains("500"), "{text}");
+        assert!(
+            !text.contains(LEGACY_SENTINEL),
+            "must not invoke legacy fallback on established V2 ledger: {text}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
         Ok(())
     }
 
