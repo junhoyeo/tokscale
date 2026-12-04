@@ -240,6 +240,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         is_very_narrow,
         has_turn_data,
     );
+    let widths = header_widths(month_col_width, is_narrow, is_very_narrow, has_turn_data);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -336,8 +341,12 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                         .style(metric_cache_read_style),
                     Cell::from(format_tokens(month.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(app.settings.cache_metric.format(&month.tokens, app.glyphs))
-                        .style(app.theme.count_style()),
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &month.tokens,
+                        app.glyphs,
+                        cache_width,
+                    ))
+                    .style(app.theme.count_style()),
                     total_tokens_cell(month.tokens.total(), &app.theme),
                     Cell::from(format_cost(month.cost)).style(Style::default().fg(Color::Green)),
                     Cell::from(format_cost_per_million(
@@ -361,8 +370,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = header_widths(month_col_width, is_narrow, is_very_narrow, has_turn_data);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -461,6 +468,11 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         is_very_narrow,
         has_turn_data,
     );
+    let widths = detail_header_widths(date_col_width, is_narrow, is_very_narrow, has_turn_data);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -556,8 +568,12 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_tokens(day.tokens.cache_read)).style(metric_cache_read_style),
                     Cell::from(format_tokens(day.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(app.settings.cache_metric.format(&day.tokens, app.glyphs))
-                        .style(app.theme.count_style()),
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &day.tokens,
+                        app.glyphs,
+                        cache_width,
+                    ))
+                    .style(app.theme.count_style()),
                     total_tokens_cell(day.tokens.total(), &app.theme),
                     Cell::from(format_cost(day.cost)).style(Style::default().fg(Color::Green)),
                     Cell::from(format_cost_per_million(
@@ -581,8 +597,6 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = detail_header_widths(date_col_width, is_narrow, is_very_narrow, has_turn_data);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -623,10 +637,7 @@ mod tests {
             month: month.to_string(),
             tokens: TokenBreakdown {
                 input,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                reasoning: 0,
+                ..TokenBreakdown::default()
             },
             cost,
             message_count: 1,
@@ -639,10 +650,7 @@ mod tests {
             date: NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
             tokens: TokenBreakdown {
                 input,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                reasoning: 0,
+                ..TokenBreakdown::default()
             },
             cost,
             source_breakdown: BTreeMap::new(),

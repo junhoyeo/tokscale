@@ -108,6 +108,8 @@ pub fn parse_hindsight_file(path: &Path) -> Vec<UnifiedMessage> {
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| record.id.clone());
 
+            let cache_hit_rate_incomplete = !record.input_tokens.is_some_and(|n| n >= 0)
+                || !record.cached_tokens.is_some_and(|n| n >= 0);
             let input = record.input_tokens.unwrap_or(0).max(0);
             let output = record.output_tokens.unwrap_or(0).max(0);
             if input == 0 && output == 0 {
@@ -180,6 +182,7 @@ pub fn parse_hindsight_file(path: &Path) -> Vec<UnifiedMessage> {
                 super::BillingIdentityOrigin::ExplicitRecord,
             );
 
+            message.cache_hit_rate_incomplete = cache_hit_rate_incomplete;
             let bank = record.bank.filter(|b| !b.trim().is_empty());
             message.workspace_key = bank.clone().map(crate::sessions::SharedStr::from);
             message.workspace_label = bank.map(crate::sessions::SharedStr::from);
@@ -314,10 +317,12 @@ mod tests {
         // A failed Hindsight call: every token field null.
         file.write_all(br#"{"id":"test-failed-call","provider":"ollama-cloud","model":"deepseek-v4-flash:0731","started_at":"2026-09-01T08:16:51.357104+00:00","input_tokens":null,"output_tokens":null,"cached_tokens":null,"total_tokens":null,"bank":"omp"}"#).unwrap();
         file.write_all(b"\n").unwrap();
+        file.write_all(br#"{"id":"test-zero-cache","provider":"ollama-cloud","model":"deepseek-v4-flash:0731","started_at":"2026-09-01T08:16:51.357104+00:00","input_tokens":100,"output_tokens":50,"cached_tokens":0}"#).unwrap();
+        file.write_all(b"\n").unwrap();
         file.flush().unwrap();
 
         let messages = parse_hindsight_file(file.path());
-        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.len(), 3);
 
         assert_eq!(messages[0].tokens.cache_read, 0);
         assert_eq!(messages[0].tokens.input, 100);
@@ -326,6 +331,10 @@ mod tests {
         assert_eq!(messages[1].tokens.cache_read, 0);
         assert_eq!(messages[1].tokens.input, 200);
         assert_eq!(messages[1].tokens.output, 75);
+        assert!(messages[0].cache_hit_rate_incomplete);
+        assert!(messages[1].cache_hit_rate_incomplete);
+        assert_eq!(messages[2].tokens.cache_read, 0);
+        assert!(!messages[2].cache_hit_rate_incomplete);
     }
 
     #[test]

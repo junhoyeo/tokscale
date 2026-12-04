@@ -306,6 +306,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         is_very_narrow,
         &group_by,
     );
+    let widths = header_widths(is_narrow, is_very_narrow, &group_by, inner.width);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -459,8 +464,12 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                         .style(metric_cache_read_style),
                     Cell::from(format_tokens(model.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(app.settings.cache_metric.format(&model.tokens, app.glyphs))
-                        .style(app.theme.count_style()),
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &model.tokens,
+                        app.glyphs,
+                        cache_width,
+                    ))
+                    .style(app.theme.count_style()),
                     total_tokens_cell(model.tokens.total(), &app.theme),
                     Cell::from(format_ms_per_1k(
                         model.performance.ms_per_1k_tokens,
@@ -488,8 +497,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = header_widths(is_narrow, is_very_narrow, &group_by, inner.width);
 
     let table = Table::new(rows, widths)
         .header(header)

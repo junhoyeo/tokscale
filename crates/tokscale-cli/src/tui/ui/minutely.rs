@@ -169,6 +169,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         is_very_narrow,
         has_turn_data,
     );
+    let widths = header_widths(is_narrow, is_very_narrow, has_turn_data);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -296,8 +301,12 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                         .style(metric_cache_read_style),
                     Cell::from(format_tokens(minute.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(app.settings.cache_metric.format(&minute.tokens, app.glyphs))
-                        .style(app.theme.count_style()),
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &minute.tokens,
+                        app.glyphs,
+                        cache_width,
+                    ))
+                    .style(app.theme.count_style()),
                     total_tokens_cell(minute.tokens.total(), &app.theme),
                     Cell::from(format_cost(minute.cost)).style(Style::default().fg(Color::Green)),
                 ]);
@@ -317,8 +326,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = header_widths(is_narrow, is_very_narrow, has_turn_data);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -518,14 +525,7 @@ mod tests {
                             &format!("minutely(width={width},turn={has_turn},group={group_by:?})"),
                             lang,
                             &header_for(lang, cache_metric, group_by, width, has_turn),
-                            &header_labels(
-                                lang,
-                                cache_metric,
-                                group_by,
-                                false,
-                                false,
-                                has_turn,
-                            ),
+                            &header_labels(lang, cache_metric, group_by, false, false, has_turn),
                         );
                     }
                 }

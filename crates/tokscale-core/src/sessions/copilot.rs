@@ -179,6 +179,7 @@ struct CopilotUsageCandidate {
     start_timestamp_ms: Option<i64>,
     end_timestamp_ms: Option<i64>,
     inclusive_input_tokens: i64,
+    cache_hit_rate_incomplete: bool,
     tokens: TokenBreakdown,
     dedup_key: String,
     agent: Option<String>,
@@ -209,6 +210,7 @@ struct PendingUsageCandidate {
     start_timestamp_ms: Option<i64>,
     end_timestamp_ms: Option<i64>,
     inclusive_input_tokens: i64,
+    cache_hit_rate_incomplete: bool,
     tokens: TokenBreakdown,
     /// Position among successfully parsed records, the dedup-key fallback for
     /// a record with no stable identity of its own.
@@ -323,6 +325,7 @@ impl PendingUsageCandidate {
             start_timestamp_ms: self.start_timestamp_ms,
             end_timestamp_ms: self.end_timestamp_ms,
             inclusive_input_tokens: self.inclusive_input_tokens,
+            cache_hit_rate_incomplete: self.cache_hit_rate_incomplete,
             tokens: self.tokens,
             dedup_key,
             agent,
@@ -360,10 +363,12 @@ impl CopilotUsageCandidate {
             message.set_workspace(Some(workspace.key), workspace.label);
         }
         message.copilot_context = Some(context);
+        message.cache_hit_rate_incomplete = self.cache_hit_rate_incomplete;
         message
     }
 
     fn merge_duplicate(&mut self, duplicate: Self) {
+        self.cache_hit_rate_incomplete |= duplicate.cache_hit_rate_incomplete;
         self.inclusive_input_tokens = self
             .inclusive_input_tokens
             .max(duplicate.inclusive_input_tokens);
@@ -684,15 +689,21 @@ fn candidate_from_attributes(
     index: usize,
     fallback_timestamp: i64,
 ) -> Option<PendingUsageCandidate> {
-    let input = attr_i64_first(attributes, &["gen_ai.usage.input_tokens"]);
+    let reported_input = attributes
+        .get("gen_ai.usage.input_tokens")
+        .and_then(value_as_i64)
+        .filter(|value| *value >= 0);
+    let input = reported_input.unwrap_or(0);
     let output = attr_i64_first(attributes, &["gen_ai.usage.output_tokens"]);
-    let cache_read = attr_i64_first(
-        attributes,
-        &[
-            "gen_ai.usage.cache_read.input_tokens",
-            "gen_ai.usage.cache_read_input_tokens",
-        ],
-    );
+    let cache_read_keys = [
+        "gen_ai.usage.cache_read.input_tokens",
+        "gen_ai.usage.cache_read_input_tokens",
+    ];
+    let cache_read = attr_i64_first(attributes, &cache_read_keys);
+    let has_cache_read = cache_read > 0
+        || cache_read_keys
+            .iter()
+            .any(|key| attributes.get(*key).and_then(value_as_i64) == Some(0));
     let cache_write = attr_i64_first(
         attributes,
         &[
@@ -758,7 +769,10 @@ fn candidate_from_attributes(
         duration_ms,
         start_timestamp_ms,
         end_timestamp_ms,
-        inclusive_input_tokens: input.max(0),
+        inclusive_input_tokens: input,
+        cache_hit_rate_incomplete: reported_input.is_none()
+            || !has_cache_read
+            || cache_read > input,
         tokens,
         index,
         agent,
@@ -1319,6 +1333,7 @@ pub(crate) fn merge_copilot_messages(mut messages: Vec<UnifiedMessage>) -> Vec<U
                 existing.tokens.cache_write.max(message.tokens.cache_write),
                 existing.tokens.reasoning.max(message.tokens.reasoning),
             );
+            existing.cache_hit_rate_incomplete |= message.cache_hit_rate_incomplete;
             existing.duration_ms = existing.duration_ms.max(message.duration_ms);
             merge_message_workspace(existing, &message);
             // These OTEL rows have no provider-reported cost. The cached
@@ -2178,6 +2193,7 @@ mod tests {
         assert_eq!(messages[0].tokens.output, 20);
         assert_eq!(messages[0].tokens.cache_read, 200);
         assert_eq!(messages[0].tokens.cache_write, 50);
+        assert!(!messages[0].cache_hit_rate_incomplete);
     }
 
     #[test]
@@ -2217,6 +2233,7 @@ mod tests {
         assert_eq!(messages[0].tokens.input, 0);
         assert_eq!(messages[0].tokens.cache_read, 50);
         assert_eq!(messages[0].tokens.cache_write, 0);
+        assert!(messages[0].cache_hit_rate_incomplete);
     }
 
     #[test]
@@ -2957,6 +2974,7 @@ mod tests {
             start_timestamp_ms: Some(100),
             end_timestamp_ms: Some(120),
             inclusive_input_tokens: 40,
+            cache_hit_rate_incomplete: false,
             tokens: TokenBreakdown {
                 input: 10,
                 output: 2,
@@ -2988,6 +3006,7 @@ mod tests {
             start_timestamp_ms: Some(90),
             end_timestamp_ms: Some(120),
             inclusive_input_tokens: 60,
+            cache_hit_rate_incomplete: false,
             tokens: TokenBreakdown {
                 input: 20,
                 output: 1,

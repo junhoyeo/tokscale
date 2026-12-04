@@ -590,6 +590,7 @@ mod tests {
                 cache_read: 45_678_901,
                 cache_write: 2_345_678,
                 reasoning: 0,
+                cache_hit_rate_incomplete: false,
             },
             cost,
             message_count: 428,

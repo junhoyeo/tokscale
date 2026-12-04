@@ -34,9 +34,31 @@ pub struct TokenBreakdown {
     pub cache_read: u64,
     pub cache_write: u64,
     pub reasoning: u64,
+    pub cache_hit_rate_incomplete: bool,
 }
 
 impl TokenBreakdown {
+    fn add_message(&mut self, message: &UnifiedMessage) {
+        let tokens = &message.tokens;
+        self.merge(&Self {
+            input: tokens.input.max(0) as u64,
+            output: tokens.output.max(0) as u64,
+            cache_read: tokens.cache_read.max(0) as u64,
+            cache_write: tokens.cache_write.max(0) as u64,
+            reasoning: tokens.reasoning.max(0) as u64,
+            cache_hit_rate_incomplete: message.cache_hit_rate_incomplete,
+        });
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
+        self.cache_hit_rate_incomplete |= other.cache_hit_rate_incomplete;
+    }
+
     pub fn total(&self) -> u64 {
         self.input
             .saturating_add(self.output)
@@ -232,20 +254,7 @@ impl SessionUsage {
     /// sub-sub-agent chains into the root session. `subagent_count` is
     /// assigned from the merged child sets afterwards, not here.
     fn merge_subagent_branch(&mut self, branch: &SessionUsage) {
-        self.tokens.input = self.tokens.input.saturating_add(branch.tokens.input);
-        self.tokens.output = self.tokens.output.saturating_add(branch.tokens.output);
-        self.tokens.cache_read = self
-            .tokens
-            .cache_read
-            .saturating_add(branch.tokens.cache_read);
-        self.tokens.cache_write = self
-            .tokens
-            .cache_write
-            .saturating_add(branch.tokens.cache_write);
-        self.tokens.reasoning = self
-            .tokens
-            .reasoning
-            .saturating_add(branch.tokens.reasoning);
+        self.tokens.merge(&branch.tokens);
         self.cost += branch.cost;
         self.message_count = self.message_count.saturating_add(branch.message_count);
         self.turn_count = self.turn_count.saturating_add(branch.turn_count);
@@ -298,26 +307,7 @@ fn accumulate_session_entry(
     owner_msg: bool,
     project_group_key: Option<&str>,
 ) {
-    entry.tokens.input = entry
-        .tokens
-        .input
-        .saturating_add(msg.tokens.input.max(0) as u64);
-    entry.tokens.output = entry
-        .tokens
-        .output
-        .saturating_add(msg.tokens.output.max(0) as u64);
-    entry.tokens.cache_read = entry
-        .tokens
-        .cache_read
-        .saturating_add(msg.tokens.cache_read.max(0) as u64);
-    entry.tokens.cache_write = entry
-        .tokens
-        .cache_write
-        .saturating_add(msg.tokens.cache_write.max(0) as u64);
-    entry.tokens.reasoning = entry
-        .tokens
-        .reasoning
-        .saturating_add(msg.tokens.reasoning.max(0) as u64);
+    entry.tokens.add_message(msg);
     entry.cost += msg_cost;
     entry.message_count = entry
         .message_count
@@ -1028,26 +1018,7 @@ impl DataLoader {
                 model_entry.provider = format!("{}, {}", model_entry.provider, msg.provider_id);
             }
 
-            model_entry.tokens.input = model_entry
-                .tokens
-                .input
-                .saturating_add(msg.tokens.input.max(0) as u64);
-            model_entry.tokens.output = model_entry
-                .tokens
-                .output
-                .saturating_add(msg.tokens.output.max(0) as u64);
-            model_entry.tokens.cache_read = model_entry
-                .tokens
-                .cache_read
-                .saturating_add(msg.tokens.cache_read.max(0) as u64);
-            model_entry.tokens.cache_write = model_entry
-                .tokens
-                .cache_write
-                .saturating_add(msg.tokens.cache_write.max(0) as u64);
-            model_entry.tokens.reasoning = model_entry
-                .tokens
-                .reasoning
-                .saturating_add(msg.tokens.reasoning.max(0) as u64);
+            model_entry.tokens.add_message(msg);
             let msg_cost = if msg.cost.is_finite() && msg.cost >= 0.0 {
                 msg.cost
             } else {
@@ -1070,26 +1041,7 @@ impl DataLoader {
                         messages: 0,
                         performance: ModelPerformance::default(),
                     });
-                model_day.tokens.input = model_day
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                model_day.tokens.output = model_day
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                model_day.tokens.cache_read = model_day
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                model_day.tokens.cache_write = model_day
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                model_day.tokens.reasoning = model_day
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                model_day.tokens.add_message(msg);
                 model_day.cost += msg_cost;
                 model_day.messages = model_day
                     .messages
@@ -1129,26 +1081,7 @@ impl DataLoader {
                                 message_count: 0,
                             });
 
-                    agent_entry.tokens.input = agent_entry
-                        .tokens
-                        .input
-                        .saturating_add(msg.tokens.input.max(0) as u64);
-                    agent_entry.tokens.output = agent_entry
-                        .tokens
-                        .output
-                        .saturating_add(msg.tokens.output.max(0) as u64);
-                    agent_entry.tokens.cache_read = agent_entry
-                        .tokens
-                        .cache_read
-                        .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                    agent_entry.tokens.cache_write = agent_entry
-                        .tokens
-                        .cache_write
-                        .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                    agent_entry.tokens.reasoning = agent_entry
-                        .tokens
-                        .reasoning
-                        .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                    agent_entry.tokens.add_message(msg);
                     agent_entry.cost += msg_cost;
                     agent_entry.message_count = agent_entry
                         .message_count
@@ -1171,26 +1104,7 @@ impl DataLoader {
                     turn_count: 0,
                 });
 
-                daily_entry.tokens.input = daily_entry
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                daily_entry.tokens.output = daily_entry
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                daily_entry.tokens.cache_read = daily_entry
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                daily_entry.tokens.cache_write = daily_entry
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                daily_entry.tokens.reasoning = daily_entry
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                daily_entry.tokens.add_message(msg);
                 let msg_cost = if msg.cost.is_finite() && msg.cost >= 0.0 {
                     msg.cost
                 } else {
@@ -1211,26 +1125,7 @@ impl DataLoader {
                         models: BTreeMap::new(),
                     });
 
-                source_entry.tokens.input = source_entry
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                source_entry.tokens.output = source_entry
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                source_entry.tokens.cache_read = source_entry
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                source_entry.tokens.cache_write = source_entry
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                source_entry.tokens.reasoning = source_entry
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                source_entry.tokens.add_message(msg);
                 source_entry.cost += msg_cost;
 
                 let daily_model_key = daily_source_model_key(
@@ -1258,26 +1153,7 @@ impl DataLoader {
                         performance: ModelPerformance::default(),
                     });
 
-                model_info.tokens.input = model_info
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                model_info.tokens.output = model_info
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                model_info.tokens.cache_read = model_info
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                model_info.tokens.cache_write = model_info
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                model_info.tokens.reasoning = model_info
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                model_info.tokens.add_message(msg);
                 model_info.cost += msg_cost;
                 model_info.messages = model_info
                     .messages
@@ -1303,26 +1179,7 @@ impl DataLoader {
                     turn_count: 0,
                 });
 
-                hourly_entry.tokens.input = hourly_entry
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                hourly_entry.tokens.output = hourly_entry
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                hourly_entry.tokens.cache_read = hourly_entry
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                hourly_entry.tokens.cache_write = hourly_entry
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                hourly_entry.tokens.reasoning = hourly_entry
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                hourly_entry.tokens.add_message(msg);
                 let h_cost = if msg.cost.is_finite() && msg.cost >= 0.0 {
                     msg.cost
                 } else {
@@ -1351,26 +1208,7 @@ impl DataLoader {
                         tokens: TokenBreakdown::default(),
                         cost: 0.0,
                     });
-                h_model.tokens.input = h_model
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                h_model.tokens.output = h_model
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                h_model.tokens.cache_read = h_model
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                h_model.tokens.cache_write = h_model
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                h_model.tokens.reasoning = h_model
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                h_model.tokens.add_message(msg);
                 h_model.cost += h_cost;
             }
 
@@ -1398,26 +1236,7 @@ impl DataLoader {
                             turn_count: 0,
                         });
 
-                minutely_entry.tokens.input = minutely_entry
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                minutely_entry.tokens.output = minutely_entry
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                minutely_entry.tokens.cache_read = minutely_entry
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                minutely_entry.tokens.cache_write = minutely_entry
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                minutely_entry.tokens.reasoning = minutely_entry
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                minutely_entry.tokens.add_message(msg);
                 let m_cost = if msg.cost.is_finite() && msg.cost >= 0.0 {
                     msg.cost
                 } else {
@@ -1446,26 +1265,7 @@ impl DataLoader {
                             tokens: TokenBreakdown::default(),
                             cost: 0.0,
                         });
-                m_model.tokens.input = m_model
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                m_model.tokens.output = m_model
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                m_model.tokens.cache_read = m_model
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                m_model.tokens.cache_write = m_model
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                m_model.tokens.reasoning = m_model
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                m_model.tokens.add_message(msg);
                 m_model.cost += m_cost;
             }
 
@@ -1555,26 +1355,7 @@ impl DataLoader {
                             last_active_ms: 0,
                         });
 
-                project_entry.tokens.input = project_entry
-                    .tokens
-                    .input
-                    .saturating_add(msg.tokens.input.max(0) as u64);
-                project_entry.tokens.output = project_entry
-                    .tokens
-                    .output
-                    .saturating_add(msg.tokens.output.max(0) as u64);
-                project_entry.tokens.cache_read = project_entry
-                    .tokens
-                    .cache_read
-                    .saturating_add(msg.tokens.cache_read.max(0) as u64);
-                project_entry.tokens.cache_write = project_entry
-                    .tokens
-                    .cache_write
-                    .saturating_add(msg.tokens.cache_write.max(0) as u64);
-                project_entry.tokens.reasoning = project_entry
-                    .tokens
-                    .reasoning
-                    .saturating_add(msg.tokens.reasoning.max(0) as u64);
+                project_entry.tokens.add_message(msg);
                 project_entry.cost += msg_cost;
                 project_entry.message_count = project_entry
                     .message_count
@@ -1966,17 +1747,7 @@ pub fn aggregate_monthly_from_daily(daily: &[DailyUsage]) -> Vec<MonthlyUsage> {
                 turn_count: 0,
             });
 
-        entry.tokens.input = entry.tokens.input.saturating_add(day.tokens.input);
-        entry.tokens.output = entry.tokens.output.saturating_add(day.tokens.output);
-        entry.tokens.cache_read = entry
-            .tokens
-            .cache_read
-            .saturating_add(day.tokens.cache_read);
-        entry.tokens.cache_write = entry
-            .tokens
-            .cache_write
-            .saturating_add(day.tokens.cache_write);
-        entry.tokens.reasoning = entry.tokens.reasoning.saturating_add(day.tokens.reasoning);
+        entry.tokens.merge(&day.tokens);
         entry.cost += day.cost;
         entry.message_count = entry.message_count.saturating_add(day.message_count);
         entry.turn_count = entry.turn_count.saturating_add(day.turn_count);
@@ -2178,6 +1949,7 @@ mod tests {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
         };
 
@@ -2756,6 +2528,7 @@ mod tests {
             cache_read: 50,
             cache_write: 25,
             reasoning: 10,
+            cache_hit_rate_incomplete: false,
         };
         assert_eq!(breakdown.total(), 385);
     }
@@ -2768,6 +2541,7 @@ mod tests {
             cache_read: 0,
             cache_write: 0,
             reasoning: 0,
+            cache_hit_rate_incomplete: false,
         };
         // saturating_add should prevent overflow
         assert_eq!(breakdown.total(), u64::MAX);
@@ -2920,6 +2694,59 @@ mod tests {
         assert_eq!(usage.agents[0].message_count, 2);
         assert!((usage.agents[0].cost - 4.0).abs() < f64::EPSILON);
         assert_eq!(usage.agents[0].tokens.total(), 45);
+    }
+
+    #[test]
+    fn incomplete_cache_metrics_propagate_to_mixed_usage_rows() {
+        use crate::tui::settings::CacheMetric;
+        use crate::ui_glyphs::Glyphs;
+
+        let message = |input, cache_read, incomplete| {
+            let mut message = make_workspace_message(
+                "copilot",
+                "model",
+                "github",
+                "session",
+                1.0,
+                Some("/workspace"),
+                Some("workspace"),
+            );
+            message.tokens.input = input;
+            message.tokens.cache_read = cache_read;
+            message.cache_hit_rate_incomplete = incomplete;
+            message
+        };
+        let complete = message(100, 0, false);
+        let incomplete = message(0, 50, true);
+        let loader = DataLoader::new(None)
+            .with_minutely_enabled(true)
+            .with_projects_enabled(true);
+        let glyphs = Glyphs::ascii_safe();
+        let known = loader
+            .aggregate_messages(vec![complete.clone()], &GroupBy::Model)
+            .unwrap();
+        assert_eq!(
+            CacheMetric::HitRate.format(&known.models[0].tokens, glyphs),
+            "0.00%"
+        );
+
+        let data = loader
+            .aggregate_messages(vec![incomplete, complete], &GroupBy::Model)
+            .unwrap();
+        for tokens in [
+            &data.models[0].tokens,
+            &data.daily[0].tokens,
+            &data.daily[0].source_breakdown["copilot"].tokens,
+            &data.hourly[0].tokens,
+            &data.minutely[0].tokens,
+            &data.monthly[0].tokens,
+            &data.projects[0].tokens,
+            &data.sessions[0].tokens,
+            &data.sessions_rolled[0].tokens,
+        ] {
+            assert_eq!(CacheMetric::HitRate.format(tokens, glyphs), "-");
+            assert_eq!(CacheMetric::Multiplier.format(tokens, glyphs), "0.5x");
+        }
     }
 
     #[test]
@@ -4832,9 +4659,7 @@ after"#,
             tokens: TokenBreakdown {
                 input,
                 output,
-                cache_read: 0,
-                cache_write: 0,
-                reasoning: 0,
+                ..TokenBreakdown::default()
             },
             cost,
             source_breakdown: BTreeMap::new(),

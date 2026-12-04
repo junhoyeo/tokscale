@@ -239,6 +239,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         is_very_narrow,
         has_turn_data,
     );
+    let widths = header_widths(date_col_width, is_narrow, is_very_narrow, has_turn_data);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -353,8 +358,12 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_tokens(day.tokens.cache_read)).style(metric_cache_read_style),
                     Cell::from(format_tokens(day.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(app.settings.cache_metric.format(&day.tokens, app.glyphs))
-                        .style(app.theme.count_style()),
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &day.tokens,
+                        app.glyphs,
+                        cache_width,
+                    ))
+                    .style(app.theme.count_style()),
                     total_tokens_cell(day.tokens.total(), &app.theme),
                     Cell::from(format_cost(day.cost)).style(Style::default().fg(Color::Green)),
                     Cell::from(format_cost_per_million(
@@ -380,8 +389,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = header_widths(date_col_width, is_narrow, is_very_narrow, has_turn_data);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -506,6 +513,11 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         is_very_narrow,
         with_speed,
     );
+    let widths = detail_header_widths(is_narrow, is_very_narrow, with_speed);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
     let cost_column = if with_speed { 12 } else { 11 };
 
     let sort_indicator = |field: SortField| -> &'static str {
@@ -599,8 +611,12 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_tokens(row.tokens.cache_read)).style(metric_cache_read_style),
                     Cell::from(format_tokens(row.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(app.settings.cache_metric.format(row.tokens, app.glyphs))
-                        .style(app.theme.count_style()),
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        row.tokens,
+                        app.glyphs,
+                        cache_width,
+                    ))
+                    .style(app.theme.count_style()),
                     total_tokens_cell(row.tokens.total(), &app.theme),
                 ];
                 if with_speed {
@@ -636,8 +652,6 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
             Row::new(cells).style(row_style).height(1)
         })
         .collect();
-
-    let widths = detail_header_widths(is_narrow, is_very_narrow, with_speed);
 
     let table = Table::new(rows, widths)
         .header(header)

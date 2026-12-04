@@ -202,6 +202,10 @@ pub struct UnifiedMessage {
     /// Stored separately in the Gemini source cache.
     #[serde(skip)]
     pub gemini_stats_aggregate: bool,
+    /// The source did not report enough input usage to calculate a hit rate.
+    /// Stored separately in source caches for the parsers that set it.
+    #[serde(skip)]
+    pub cache_hit_rate_incomplete: bool,
     /// Machine whose session file this message was read from: the
     /// `scanner.machineLabels` label of the folder holding the file, else
     /// `scanner.localMachineLabel` when set. `None` is the default local
@@ -563,6 +567,7 @@ impl UnifiedMessage {
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             billing_identity: BillingIdentity::Unknown,
             pricing_model_id: None,
             estimate_status: EstimateStatus::Unpriced,

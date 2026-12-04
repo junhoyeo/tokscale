@@ -676,6 +676,7 @@ mod tests {
                 cache_read: 80_000,
                 cache_write: 10_000,
                 reasoning: 5_000,
+                cache_hit_rate_incomplete: false,
             },
             cost: 1.2345,
             message_count: 52,

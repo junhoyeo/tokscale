@@ -83,16 +83,52 @@ impl CacheMetric {
         )
     }
 
+    // These tables use Ratatui's default column spacing and no highlight symbol.
+    // Measure once for the current layout, since a Length constraint can shrink.
+    pub fn table_column_width(
+        self,
+        lang: TuiLanguage,
+        headers: &[&str],
+        widths: &[Constraint],
+        table_width: u16,
+    ) -> usize {
+        if self != Self::HitRate {
+            return usize::MAX;
+        }
+        let Some(index) = headers.iter().position(|&label| label == self.label(lang)) else {
+            return 0;
+        };
+        usize::from(
+            Layout::horizontal(widths.iter().copied())
+                .spacing(1)
+                .split(Rect::new(0, 0, table_width, 1))[index]
+                .width,
+        )
+    }
+
     pub fn format(self, tokens: &TokenBreakdown, glyphs: Glyphs) -> String {
+        self.format_for_width(tokens, glyphs, usize::MAX)
+    }
+
+    pub fn format_for_width(self, tokens: &TokenBreakdown, glyphs: Glyphs, width: usize) -> String {
         let read = u128::from(tokens.cache_read);
         let fresh = u128::from(tokens.input) + u128::from(tokens.cache_write);
-        if fresh + read == 0 {
+        if fresh + read == 0 || (self == Self::HitRate && tokens.cache_hit_rate_incomplete) {
             return glyphs.missing.to_string();
         }
         match self {
             Self::Multiplier if fresh == 0 => glyphs.infinity.to_string(),
             Self::Multiplier => format!("{:.1}x", read as f64 / fresh as f64),
-            Self::HitRate => format!("{:.2}%", 100.0 * read as f64 / (read + fresh) as f64),
+            Self::HitRate => {
+                let rate = 100.0 * read as f64 / (read + fresh) as f64;
+                for precision in (0..=2).rev() {
+                    let value = format!("{rate:.precision$}%");
+                    if value.len() <= width {
+                        return value;
+                    }
+                }
+                glyphs.missing.to_string()
+            }
         }
     }
 }
@@ -1067,10 +1103,34 @@ mod tests {
                 cache_write: write,
                 output: 42,
                 reasoning: 7,
+                cache_hit_rate_incomplete: false,
             };
             assert_eq!(CacheMetric::Multiplier.format(&tokens, glyphs), multiplier);
             assert_eq!(CacheMetric::HitRate.format(&tokens, glyphs), rate);
         }
+    }
+
+    #[test]
+    fn cache_hit_rate_uses_the_most_precision_that_fits() {
+        let glyphs = Glyphs::ascii_safe();
+        let full_hit = TokenBreakdown {
+            cache_read: 1_000,
+            ..TokenBreakdown::default()
+        };
+        for (width, expected) in [(7, "100.00%"), (6, "100.0%"), (4, "100%"), (3, "-")] {
+            assert_eq!(
+                CacheMetric::HitRate.format_for_width(&full_hit, glyphs, width),
+                expected
+            );
+        }
+        let near_full_hit = TokenBreakdown {
+            input: 1,
+            ..full_hit
+        };
+        assert_eq!(
+            CacheMetric::HitRate.format_for_width(&near_full_hit, glyphs, 6),
+            "99.90%"
+        );
     }
 
     #[test]

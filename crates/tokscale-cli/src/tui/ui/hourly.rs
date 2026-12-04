@@ -179,6 +179,11 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         is_very_narrow,
         has_turn_data,
     );
+    let widths = header_widths(is_narrow, is_very_narrow, has_turn_data);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -336,8 +341,12 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(format_tokens(hour.tokens.output)).style(metric_output_style),
                 Cell::from(format_tokens(hour.tokens.cache_read)).style(metric_cache_read_style),
                 Cell::from(format_tokens(hour.tokens.cache_write)).style(metric_cache_write_style),
-                Cell::from(app.settings.cache_metric.format(&hour.tokens, app.glyphs))
-                    .style(app.theme.count_style()),
+                Cell::from(app.settings.cache_metric.format_for_width(
+                    &hour.tokens,
+                    app.glyphs,
+                    cache_width,
+                ))
+                .style(app.theme.count_style()),
                 total_tokens_cell(hour.tokens.total(), &app.theme),
                 Cell::from(format_cost(hour.cost)).style(Style::default().fg(Color::Green)),
                 Cell::from(format_cost_per_million(
@@ -370,8 +379,6 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     // mutable field write is sound.
     let data_rows_shown = data_idx - start;
     app.set_max_visible_items(data_rows_shown.max(1));
-
-    let widths = header_widths(is_narrow, is_very_narrow, has_turn_data);
 
     let table = Table::new(rows, widths)
         .header(header)
@@ -475,6 +482,22 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn cache_percentage_keeps_its_suffix_when_the_table_shrinks() {
+        let mut app = make_app(200);
+        app.settings.cache_metric = CacheMetric::HitRate;
+        app.data.hourly.truncate(1);
+        let hour = &mut app.data.hourly[0];
+        hour.turn_count = 0;
+        hour.tokens.cache_read = 50;
+
+        for (width, expected) in [(200, "100.00%"), (85, "100.0%"), (80, "100.0%")] {
+            app.terminal_width = width;
+            let body = render_lines(&mut app, width, 10).join("\n");
+            assert!(body.contains(expected), "{width} columns\n{body}");
+        }
     }
 
     #[test]
@@ -638,14 +661,7 @@ mod tests {
                             &format!("hourly(width={width},turn={has_turn},group={group_by:?})"),
                             lang,
                             &header_for(lang, cache_metric, group_by, width, has_turn),
-                            &header_labels(
-                                lang,
-                                cache_metric,
-                                group_by,
-                                false,
-                                false,
-                                has_turn,
-                            ),
+                            &header_labels(lang, cache_metric, group_by, false, false, has_turn),
                         );
                     }
                 }
