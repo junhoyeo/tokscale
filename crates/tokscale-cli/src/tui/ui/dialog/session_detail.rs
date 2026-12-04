@@ -382,6 +382,11 @@ impl DialogContent for SessionDetailDialog {
         }
 
         let hint = tr_with_glyphs(self.lang, MessageKey::SessionDetailDialogHint, glyphs);
+        let hint = if hint.width() <= usize::from(footer_area.width) {
+            hint
+        } else {
+            format!("Esc j/k %:{}", self.cache_metric.label(self.lang))
+        };
         let footer_para = Paragraph::new(Line::from(vec![Span::styled(
             hint,
             Style::default().fg(theme.muted),
@@ -877,6 +882,7 @@ mod tests {
         assert!(rendered_text.contains("coder"));
         assert!(rendered_text.contains("Reasoning"));
         assert!(rendered_text.contains("Esc/q/Enter/i close"));
+        assert!(rendered_text.contains("% cache metric"));
     }
 
     #[test]
@@ -923,6 +929,33 @@ mod tests {
         let rendered_text: String = buffer.content().iter().map(|c| c.symbol()).collect();
         assert!(rendered_text.contains("Directory"));
         assert!(rendered_text.contains("/very/long"));
+    }
+
+    #[test]
+    fn minimum_width_footer_shows_the_cache_shortcut_in_every_language() {
+        for lang in TuiLanguage::ALL {
+            for metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+                let dialog = SessionDetailDialog::new(test_session(), lang, metric);
+                let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+                terminal
+                    .draw(|f| dialog.render(f, f.area(), &test_theme(), Glyphs::unicode()))
+                    .unwrap();
+                let footer = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .rchunks_exact(20)
+                    .nth(1)
+                    .unwrap();
+                let hint: String = footer.iter().map(|c| c.symbol()).collect();
+                // Wide glyphs occupy a trailing blank cell in TestBackend.
+                assert!(
+                    hint.replace(' ', "")
+                        .contains(&format!("Escj/k%:{}", metric.label(lang))),
+                    "{lang:?}: {hint}"
+                );
+            }
+        }
     }
 
     #[test]

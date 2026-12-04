@@ -677,7 +677,7 @@ const fn tr_en(key: MessageKey) -> &'static str {
 
         MessageKey::HelpSessionDetails => "[enter/i:details]",
         MessageKey::SessionDetailDialogTitle => " Session Details ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i close {separator} {vertical}/j/k scroll",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i close {separator} {vertical}/j/k scroll {separator} % cache metric",
         MessageKey::SessionDetailId => "Session ID",
         MessageKey::SessionDetailTitle => "Title",
         MessageKey::SessionDetailDirectory => "Directory",
@@ -1101,7 +1101,7 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::HelpSessionDetails => "[enter/i:상세]",
         MessageKey::SessionDetailDialogTitle => " 세션 상세 ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 닫기 {separator} {vertical}/j/k 스크롤",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 닫기 {separator} {vertical}/j/k 스크롤 {separator} % 캐시 지표",
         MessageKey::SessionDetailId => "세션 ID",
         MessageKey::SessionDetailTitle => "제목",
         MessageKey::SessionDetailDirectory => "디렉터리",
@@ -1532,7 +1532,7 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::HelpSessionDetails => "[enter/i:詳細]",
         MessageKey::SessionDetailDialogTitle => " セッション詳細 ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 閉じる {separator} {vertical}/j/k スクロール",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 閉じる {separator} {vertical}/j/k スクロール {separator} % キャッシュ指標",
         MessageKey::SessionDetailId => "セッションID",
         MessageKey::SessionDetailTitle => "タイトル",
         MessageKey::SessionDetailDirectory => "ディレクトリ",
@@ -1954,7 +1954,7 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::HelpSessionDetails => "[enter/i:详情]",
         MessageKey::SessionDetailDialogTitle => " 会话详情 ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 关闭 {separator} {vertical}/j/k 滚动",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 关闭 {separator} {vertical}/j/k 滚动 {separator} % 缓存指标",
         MessageKey::SessionDetailId => "会话 ID",
         MessageKey::SessionDetailTitle => "标题",
         MessageKey::SessionDetailDirectory => "目录",
@@ -2368,7 +2368,7 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::HelpSessionDetails => "[enter/i:détails]",
         MessageKey::SessionDetailDialogTitle => " Détails de la session ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i fermer {separator} {vertical}/j/k défiler",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i fermer {separator} {vertical}/j/k défiler {separator} % métrique de cache",
         MessageKey::SessionDetailId => "ID de session",
         MessageKey::SessionDetailTitle => "Titre",
         MessageKey::SessionDetailDirectory => "Répertoire",
