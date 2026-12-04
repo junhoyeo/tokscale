@@ -108,8 +108,6 @@ pub fn parse_hindsight_file(path: &Path) -> Vec<UnifiedMessage> {
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| record.id.clone());
 
-            let cache_hit_rate_incomplete = !record.input_tokens.is_some_and(|n| n >= 0)
-                || !record.cached_tokens.is_some_and(|n| n >= 0);
             let input = record.input_tokens.unwrap_or(0).max(0);
             let output = record.output_tokens.unwrap_or(0).max(0);
             if input == 0 && output == 0 {
@@ -121,8 +119,7 @@ pub fn parse_hindsight_file(path: &Path) -> Vec<UnifiedMessage> {
             // Responses API, or Gemini usage with cache-inclusive input.
             // Anthropic and unknown adapters keep their existing semantics;
             // a cache count above input is not a valid subset to subtract.
-            let input = if cache_read > 0
-                && cache_read <= input
+            let cache_inclusive = cache_read > 0
                 && matches!(
                     record.provider.to_ascii_lowercase().as_str(),
                     "openai"
@@ -142,7 +139,11 @@ pub fn parse_hindsight_file(path: &Path) -> Vec<UnifiedMessage> {
                         | "openai-responses"
                         | "gemini"
                         | "vertexai"
-                ) {
+                );
+            let cache_hit_rate_incomplete = !record.input_tokens.is_some_and(|n| n >= 0)
+                || !record.cached_tokens.is_some_and(|n| n >= 0)
+                || (cache_inclusive && cache_read > input);
+            let input = if cache_inclusive && cache_read <= input {
                 input - cache_read
             } else {
                 input
@@ -452,11 +453,16 @@ mod cache_token_tests {
         assert_eq!(message.tokens.input, 0);
         assert_eq!(message.tokens.cache_read, 100);
         assert_eq!(message.tokens.total(), 100);
+        assert!(!message.cache_hit_rate_incomplete);
     }
 
     #[test]
     fn preserves_inconsistent_cache_counts_and_clamps_negative_counts() {
         let inconsistent = parse_usage("openai", 10, 20, 40);
+        assert!(inconsistent.cache_hit_rate_incomplete);
+        assert!(parse_usage("openai", 0, 20, 40).cache_hit_rate_incomplete);
+        assert!(!parse_usage("anthropic", 10, 20, 40).cache_hit_rate_incomplete);
+        assert!(!parse_usage("unknown", 10, 20, 40).cache_hit_rate_incomplete);
         assert_eq!(inconsistent.tokens.input, 10);
         assert_eq!(inconsistent.tokens.cache_read, 40);
         let negative_cache = parse_usage("openai", 100, 20, -40);

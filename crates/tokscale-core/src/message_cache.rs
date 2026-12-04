@@ -2542,7 +2542,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v1->v2: split cache-inclusive Hindsight input before pricing. Unchanged
         // monthly ledgers must not replay the old double-counted buckets.
         // v2->v3: distinguish missing cache/input counts from explicit zero.
-        ClientId::Hindsight => 3,
+        // v3->v4: flag impossible cache subsets for cache-inclusive providers.
+        ClientId::Hindsight => 4,
         // v2 preserves actual provider identity; v3 clears stale provider
         // metadata when a persisted reset/sentinel snapshot removes it.
         ClientId::Muse => 3,
