@@ -7,7 +7,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::tui::client_ui;
 use crate::tui::config::TokscaleConfig;
+use crate::tui::data::TokenBreakdown;
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 use crate::tui::themes::Theme;
 use crate::ui_glyphs::Glyphs;
 
@@ -70,25 +72,29 @@ pub fn format_cost_per_million(cost: f64, total_tokens: u64, glyphs: Glyphs) -> 
     }
 }
 
-/// Cache reuse multiplier: cached reads per full-price input token.
-/// `cache_read / (input + cache_write)` — how many low-cost reads you
-/// got for every token you paid full price (fresh input or cache write).
-pub fn format_cache_hit_rate(
-    cache_read: u64,
-    input: u64,
-    cache_write: u64,
-    glyphs: Glyphs,
-) -> String {
-    let paid = input.saturating_add(cache_write);
-    if paid == 0 {
-        return if cache_read > 0 {
-            glyphs.infinity.to_string()
-        } else {
-            glyphs.missing.to_string()
-        };
+impl CacheMetric {
+    pub fn label(self, lang: TuiLanguage) -> &'static str {
+        tr(
+            lang,
+            match self {
+                Self::Multiplier => MessageKey::ColCacheHit,
+                Self::HitRate => MessageKey::ColCachePercent,
+            },
+        )
     }
-    let ratio = cache_read as f64 / paid as f64;
-    format!("{:.1}x", ratio)
+
+    pub fn format(self, tokens: &TokenBreakdown, glyphs: Glyphs) -> String {
+        let read = u128::from(tokens.cache_read);
+        let fresh = u128::from(tokens.input) + u128::from(tokens.cache_write);
+        if fresh + read == 0 {
+            return glyphs.missing.to_string();
+        }
+        match self {
+            Self::Multiplier if fresh == 0 => glyphs.infinity.to_string(),
+            Self::Multiplier => format!("{:.1}x", read as f64 / fresh as f64),
+            Self::HitRate => format!("{:.1}%", 100.0 * read as f64 / (read + fresh) as f64),
+        }
+    }
 }
 
 pub fn format_ms_per_1k(ms_per_1k_tokens: Option<f64>, glyphs: Glyphs) -> String {
@@ -1044,6 +1050,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_metrics_use_input_token_buckets() {
+        let glyphs = Glyphs::ascii_safe();
+        for (input, read, write, multiplier, rate) in [
+            (1, 18, 1, "9.0x", "90.0%"),
+            (0, 1, 0, "inf", "100.0%"),
+            (0, 0, 1, "0.0x", "0.0%"),
+            (0, 0, 0, "-", "-"),
+            (u64::MAX, u64::MAX, u64::MAX, "0.5x", "33.3%"),
+        ] {
+            let tokens = TokenBreakdown {
+                input,
+                cache_read: read,
+                cache_write: write,
+                output: 42,
+                reasoning: 7,
+            };
+            assert_eq!(CacheMetric::Multiplier.format(&tokens, glyphs), multiplier);
+            assert_eq!(CacheMetric::HitRate.format(&tokens, glyphs), rate);
+        }
+    }
+
+    #[test]
     fn format_tokens_compact_promotes_to_billions_at_the_rounding_boundary() {
         assert_eq!(format_tokens_compact(999_949_999), "999.9M");
         assert_eq!(format_tokens_compact(999_950_000), "1.0B");
@@ -1095,8 +1123,14 @@ mod tests {
         let glyphs = Glyphs::ascii_safe();
         let values = [
             format_cost_per_million(1.0, 0, glyphs),
-            format_cache_hit_rate(0, 0, 0, glyphs),
-            format_cache_hit_rate(1, 0, 0, glyphs),
+            CacheMetric::Multiplier.format(&TokenBreakdown::default(), glyphs),
+            CacheMetric::Multiplier.format(
+                &TokenBreakdown {
+                    cache_read: 1,
+                    ..Default::default()
+                },
+                glyphs,
+            ),
             format_ms_per_1k(None, glyphs),
         ];
         assert_eq!(values, ["-", "-", "inf", "-"]);

@@ -13,10 +13,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::data::SessionUsage;
 use crate::tui::i18n::{tr, tr_with_glyphs, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 use crate::tui::themes::Theme;
 use crate::tui::ui::widgets::{
-    format_cache_hit_rate, format_cost, format_cost_per_million, format_tokens_with_commas,
-    get_client_display_name, viewport_scrollbar_state,
+    format_cost, format_cost_per_million, format_tokens_with_commas, get_client_display_name,
+    viewport_scrollbar_state,
 };
 use crate::ui_glyphs::Glyphs;
 
@@ -26,16 +27,18 @@ use super::{DialogContent, DialogResult};
 pub struct SessionDetailDialog {
     session: SessionUsage,
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     scroll_offset: Cell<usize>,
     total_lines: Cell<usize>,
     visible_height: Cell<usize>,
 }
 
 impl SessionDetailDialog {
-    pub fn new(session: SessionUsage, lang: TuiLanguage) -> Self {
+    pub fn new(session: SessionUsage, lang: TuiLanguage, cache_metric: CacheMetric) -> Self {
         Self {
             session,
             lang,
+            cache_metric,
             scroll_offset: Cell::new(0),
             total_lines: Cell::new(0),
             visible_height: Cell::new(0),
@@ -316,14 +319,9 @@ impl SessionDetailDialog {
         ));
 
         lines.push(kv_line(
-            tr(self.lang, MessageKey::ColCacheHit),
+            self.cache_metric.label(self.lang),
             Span::styled(
-                format_cache_hit_rate(
-                    self.session.tokens.cache_read,
-                    self.session.tokens.input,
-                    self.session.tokens.cache_write,
-                    glyphs,
-                ),
+                self.cache_metric.format(&self.session.tokens, glyphs),
                 theme.count_style(),
             ),
             theme,
@@ -394,6 +392,10 @@ impl DialogContent for SessionDetailDialog {
 
     fn handle_key(&mut self, key: KeyCode) -> DialogResult {
         match key {
+            KeyCode::Char('%') => {
+                self.cache_metric = self.cache_metric.toggled();
+                DialogResult::SetCacheMetric(self.cache_metric)
+            }
             KeyCode::Esc
             | KeyCode::Enter
             | KeyCode::Char('q')
@@ -686,7 +688,7 @@ mod tests {
 
     #[test]
     fn test_session_detail_dialog_desired_size() {
-        let dialog = SessionDetailDialog::new(test_session(), TuiLanguage::En);
+        let dialog = SessionDetailDialog::new(test_session(), TuiLanguage::En, Default::default());
         let (w, h) = dialog.desired_size(Rect::new(0, 0, 100, 40));
         assert_eq!(w, 78);
         assert_eq!(h, 28);
@@ -700,7 +702,7 @@ mod tests {
     fn test_session_detail_dialog_zero_turns_match_session_list() {
         let mut session = test_session();
         session.turn_count = 0;
-        let dialog = SessionDetailDialog::new(session, TuiLanguage::En);
+        let dialog = SessionDetailDialog::new(session, TuiLanguage::En, Default::default());
         let lines = dialog.build_lines(&test_theme(), 76, Glyphs::unicode());
         let turn_line = lines
             .iter()
@@ -723,7 +725,8 @@ mod tests {
 
     #[test]
     fn test_session_detail_dialog_dismiss_keys() {
-        let mut dialog = SessionDetailDialog::new(test_session(), TuiLanguage::En);
+        let mut dialog =
+            SessionDetailDialog::new(test_session(), TuiLanguage::En, Default::default());
 
         assert!(matches!(
             dialog.handle_key(KeyCode::Esc),
@@ -757,7 +760,8 @@ mod tests {
 
     #[test]
     fn test_session_detail_dialog_scrolling() {
-        let mut dialog = SessionDetailDialog::new(test_session(), TuiLanguage::En);
+        let mut dialog =
+            SessionDetailDialog::new(test_session(), TuiLanguage::En, Default::default());
         dialog.total_lines.set(30);
         dialog.visible_height.set(10);
 
@@ -810,7 +814,8 @@ mod tests {
 
     #[test]
     fn test_session_detail_dialog_mouse_scroll() {
-        let mut dialog = SessionDetailDialog::new(test_session(), TuiLanguage::En);
+        let mut dialog =
+            SessionDetailDialog::new(test_session(), TuiLanguage::En, Default::default());
         dialog.total_lines.set(25);
         dialog.visible_height.set(10);
 
@@ -847,7 +852,7 @@ mod tests {
     #[test]
     fn test_session_detail_dialog_renders_all_fields() {
         let session = test_session();
-        let dialog = SessionDetailDialog::new(session, TuiLanguage::En);
+        let dialog = SessionDetailDialog::new(session, TuiLanguage::En, Default::default());
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         let theme = test_theme();
@@ -876,7 +881,7 @@ mod tests {
     #[test]
     fn test_session_detail_dialog_scroll_clamped_on_render() {
         let session = test_session();
-        let dialog = SessionDetailDialog::new(session, TuiLanguage::En);
+        let dialog = SessionDetailDialog::new(session, TuiLanguage::En, Default::default());
         dialog.scroll_offset.set(100);
 
         let backend = TestBackend::new(80, 20);
@@ -901,7 +906,7 @@ mod tests {
     fn test_session_detail_dialog_narrow_terminal_directory_wrapping() {
         let mut session = test_session();
         session.workspace_key = Some("/very/long/nested/path/to/project/workspace".to_string());
-        let dialog = SessionDetailDialog::new(session, TuiLanguage::En);
+        let dialog = SessionDetailDialog::new(session, TuiLanguage::En, Default::default());
 
         let backend = TestBackend::new(25, 20);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -923,7 +928,7 @@ mod tests {
     fn test_session_detail_dialog_languages() {
         for lang in TuiLanguage::ALL {
             let session = test_session();
-            let dialog = SessionDetailDialog::new(session, lang);
+            let dialog = SessionDetailDialog::new(session, lang, Default::default());
             let backend = TestBackend::new(80, 30);
             let mut terminal = Terminal::new(backend).unwrap();
             let theme = test_theme();

@@ -25,6 +25,8 @@ pub enum DialogResult {
     None,
     /// Close the current dialog
     Close,
+    /// Persist the display preference selected in the session inspector.
+    SetCacheMetric(crate::tui::settings::CacheMetric),
     /// Replace the current dialog with a new one
     #[allow(dead_code)]
     Replace(Box<dyn DialogContent>),

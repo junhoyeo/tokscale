@@ -25,7 +25,7 @@ use super::data::{
 use super::glyph_probe::AmbientWidth;
 use super::i18n::{format_count, tr, MessageKey, TuiLanguage};
 use super::privacy::looks_like_email;
-use super::settings::Settings;
+use super::settings::{CacheMetric, Settings};
 use super::themes::{terminal_prefers_light, Theme, ThemeName};
 use super::ui::dialog::{ClientPickerDialog, ConfirmDialog, DialogStack, LanguagePickerDialog};
 use super::ui::widgets::{get_model_color, get_provider_from_model, get_provider_shade};
@@ -901,7 +901,9 @@ impl App {
         }
 
         if self.dialog_stack.is_active() {
-            self.dialog_stack.handle_key(key.code);
+            if let Some(metric) = self.dialog_stack.handle_key(key.code) {
+                self.set_cache_metric(metric);
+            }
             self.consume_confirmed_codex_account_action();
             self.apply_pending_language_change();
             return false;
@@ -970,6 +972,9 @@ impl App {
             }
             KeyCode::Char('j') => {
                 self.jump_to_today();
+            }
+            KeyCode::Char('%') => {
+                self.set_cache_metric(self.settings.cache_metric.toggled());
             }
             KeyCode::Char('p') => {
                 self.cycle_theme();
@@ -2099,6 +2104,17 @@ impl App {
             self.set_status(&format!("Theme: {}", new_theme.as_str()));
         }
     }
+
+    fn set_cache_metric(&mut self, metric: CacheMetric) {
+        self.settings.cache_metric = metric;
+        let label = metric.label(self.settings.tui_language);
+        if let Err(e) = Settings::update_and_save("cacheMetric", metric) {
+            self.set_status(&format!("{label} (save failed: {e})"));
+        } else {
+            self.set_status(label);
+        }
+    }
+
     fn toggle_light_mode(&mut self) {
         let light_mode = !self.theme.is_light();
         self.settings.tui_light_mode = Some(light_mode);
@@ -2344,7 +2360,11 @@ impl App {
         };
 
         if let Some(session) = selected_session {
-            let dialog = SessionDetailDialog::new(session, self.settings.tui_language);
+            let dialog = SessionDetailDialog::new(
+                session,
+                self.settings.tui_language,
+                self.settings.cache_metric,
+            );
             self.dialog_stack.show(Box::new(dialog));
         }
     }
@@ -4921,6 +4941,11 @@ mod tests {
         };
         let cases = [
             (
+                key(KeyCode::Char('%')),
+                "cacheMetric",
+                serde_json::json!("hitRate"),
+            ),
+            (
                 key(KeyCode::Char('p')),
                 "colorPalette",
                 serde_json::json!(initial.theme_name().next().as_str()),
@@ -5012,6 +5037,34 @@ mod tests {
                 .unwrap()
                 .contains("save failed"));
         }
+    }
+
+    #[test]
+    fn percent_switches_cache_metric_in_tables_and_session_details() {
+        if !settings_test_runs_in_child(
+            "percent_switches_cache_metric_in_tables_and_session_details",
+        ) {
+            return;
+        }
+        let mut app = make_app();
+        app.current_tab = Tab::Sessions;
+        app.data
+            .sessions
+            .push(SessionUsage::new("codex", "cached-session"));
+        app.handle_key_event(key_with_mod(KeyCode::Char('%'), KeyModifiers::SHIFT));
+        assert_eq!(make_app().settings.cache_metric, CacheMetric::HitRate);
+
+        app.handle_key_event(key(KeyCode::Char('s')));
+        app.handle_key_event(key(KeyCode::Char('%')));
+        assert_eq!(app.settings.cache_metric, CacheMetric::HitRate);
+        app.handle_key_event(key(KeyCode::Esc));
+
+        app.handle_key_event(key(KeyCode::Enter));
+        assert!(app.dialog_stack.is_active());
+        app.handle_key_event(key(KeyCode::Char('%')));
+        assert!(app.dialog_stack.is_active());
+        assert_eq!(app.settings.cache_metric, CacheMetric::Multiplier);
+        assert_eq!(make_app().settings.cache_metric, CacheMetric::Multiplier);
     }
 
     #[test]

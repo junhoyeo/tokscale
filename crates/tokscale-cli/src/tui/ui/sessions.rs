@@ -3,13 +3,14 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use super::widgets::{
-    display_width, format_cache_hit_rate, format_cost, format_cost_per_million, format_tokens,
+    display_width, format_cost, format_cost_per_million, format_tokens,
     get_compact_client_display_name, prefix_to_width, total_tokens_cell, truncate_text,
     truncate_to_width, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, SortDirection, SortField};
 use crate::tui::data::{SessionModel, SessionUsage};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 
 /// Widest the Model column ever grows; surplus past this goes to Session.
 const MODEL_COLUMN_MAX_CHARS: u16 = 36;
@@ -155,7 +156,7 @@ struct WideLayout {
 }
 
 impl SessionColumn {
-    fn header(self, lang: TuiLanguage) -> &'static str {
+    fn header(self, lang: TuiLanguage, cache_metric: CacheMetric) -> &'static str {
         match self {
             Self::Session => tr(lang, MessageKey::ColSession),
             Self::Client => tr(lang, MessageKey::ColClient),
@@ -171,7 +172,7 @@ impl SessionColumn {
             Self::Output => tr(lang, MessageKey::ColOutput),
             Self::CacheRead => tr(lang, MessageKey::ColCacheRead),
             Self::CacheWrite => tr(lang, MessageKey::ColCacheWrite),
-            Self::CacheHit => tr(lang, MessageKey::ColCacheHit),
+            Self::CacheHit => cache_metric.label(lang),
             Self::Total => tr(lang, MessageKey::ColTotal),
             Self::Cost => tr(lang, MessageKey::ColCost),
             Self::CostPerMillion => tr(lang, MessageKey::ColCostPer1M),
@@ -326,16 +327,10 @@ impl SessionColumn {
                 .style(app.theme.metric_cache_read_style()),
             Self::CacheWrite => Cell::from(self.fit(format_tokens(s.tokens.cache_write), ctx))
                 .style(app.theme.metric_cache_write_style()),
-            Self::CacheHit => Cell::from(self.fit(
-                format_cache_hit_rate(
-                    s.tokens.cache_read,
-                    s.tokens.input,
-                    s.tokens.cache_write,
-                    app.glyphs,
-                ),
-                ctx,
-            ))
-            .style(app.theme.count_style()),
+            Self::CacheHit => {
+                Cell::from(self.fit(app.settings.cache_metric.format(&s.tokens, app.glyphs), ctx))
+                    .style(app.theme.count_style())
+            }
             // Spelled out rather than `total_tokens_cell` — same style, but the
             // helper has no width to clamp against.
             Self::Total => Cell::from(self.fit(format_tokens(s.tokens.total()), ctx))
@@ -681,7 +676,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
             .iter()
             .map(|c| {
                 let indicator = c.sort_field().map(sort_indicator).unwrap_or("");
-                format!("{}{}", c.header(lang), indicator)
+                format!("{}{}", c.header(lang, app.settings.cache_metric), indicator)
             })
             .collect()
     } else {
@@ -1024,8 +1019,10 @@ mod tests {
     /// substring of `Cost/1M`, so the longer label is stripped before looking for
     /// the shorter one; no other pair of labels overlaps.
     fn header_columns(header: &str) -> Vec<SessionColumn> {
-        let without_cost_per_million =
-            header.replace(SessionColumn::CostPerMillion.header(TuiLanguage::En), "");
+        let without_cost_per_million = header.replace(
+            SessionColumn::CostPerMillion.header(TuiLanguage::En, Default::default()),
+            "",
+        );
         ALL.iter()
             .copied()
             .filter(|c| {
@@ -1034,7 +1031,7 @@ mod tests {
                 } else {
                     header
                 };
-                haystack.contains(c.header(TuiLanguage::En))
+                haystack.contains(c.header(TuiLanguage::En, Default::default()))
             })
             .collect()
     }
@@ -1268,7 +1265,7 @@ mod tests {
                     let header = header_line(&mut app, width);
                     for column in *group {
                         assert_eq!(
-                            header.contains(column.header(TuiLanguage::En)),
+                            header.contains(column.header(TuiLanguage::En, Default::default())),
                             want,
                             "{:?} at width {width} (turn={has_turn}) should be {}\n{header}",
                             column,
@@ -1371,7 +1368,7 @@ mod tests {
                 let row = lines.next().unwrap_or_default();
                 for column in expected_columns(width, has_turn) {
                     assert!(
-                        header.contains(column.header(TuiLanguage::En)),
+                        header.contains(column.header(TuiLanguage::En, Default::default())),
                         "header {:?} squeezed at width {width} (turn={has_turn})\n{header}",
                         column
                     );
@@ -1412,7 +1409,7 @@ mod tests {
                         continue;
                     }
                     assert!(
-                        !header.contains(column.header(TuiLanguage::En)),
+                        !header.contains(column.header(TuiLanguage::En, Default::default())),
                         "{:?} header showed at width {width} (turn={has_turn})\n{header}",
                         column
                     );
@@ -1451,7 +1448,7 @@ mod tests {
                         &format!("sessions/wide(turn={has_turn})"),
                         &format!("{column:?}"),
                         lang,
-                        column.header(lang),
+                        column.header(lang, Default::default()),
                         column.natural(&ctx),
                         column.sort_field().is_some(),
                     );
@@ -1508,7 +1505,7 @@ mod tests {
                                 .iter()
                                 .map(|c| {
                                     let indicator = c.sort_field().map(arrow).unwrap_or("");
-                                    format!("{}{}", c.header(lang), indicator)
+                                    format!("{}{}", c.header(lang, Default::default()), indicator)
                                 })
                                 .collect()
                         } else {
@@ -1564,7 +1561,7 @@ mod tests {
                             assert!(
                                 header.contains(&format!(
                                     "{} {arrow}",
-                                    column.header(TuiLanguage::En)
+                                    column.header(TuiLanguage::En, Default::default())
                                 )),
                                 "{:?} {arrow} clipped at width {width} (turn={has_turn})\n{header}",
                                 field

@@ -5,12 +5,13 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 use tokscale_core::GroupBy;
 
 use super::widgets::{
-    format_cache_hit_rate, format_cost, format_cost_per_million, format_ms_per_1k, format_tokens,
+    format_cost, format_cost_per_million, format_ms_per_1k, format_tokens,
     get_provider_display_name, period_source_display_name, period_source_header, total_tokens_cell,
     truncate_text, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, SortDirection, SortField};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 
 /// The Daily table's header labels for a layout, in display order.
 ///
@@ -21,6 +22,7 @@ use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 /// `메시지` clip in `sessions.rs` survived a header test that already existed.
 fn header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     is_narrow: bool,
     is_very_narrow: bool,
     has_turn_data: bool,
@@ -46,7 +48,7 @@ fn header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
         tr(lang, MessageKey::ColCost),
         tr(lang, MessageKey::ColCostPer1M),
@@ -111,6 +113,7 @@ fn header_widths(
 /// as [`header_labels`].
 fn detail_header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     group_by: &GroupBy,
     is_narrow: bool,
     is_very_narrow: bool,
@@ -141,7 +144,7 @@ fn detail_header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
     ];
     if with_speed {
@@ -229,7 +232,13 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let lang = app.settings.tui_language;
-    let header_cells = header_labels(lang, is_narrow, is_very_narrow, has_turn_data);
+    let header_cells = header_labels(
+        lang,
+        app.settings.cache_metric,
+        is_narrow,
+        is_very_narrow,
+        has_turn_data,
+    );
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -344,13 +353,8 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_tokens(day.tokens.cache_read)).style(metric_cache_read_style),
                     Cell::from(format_tokens(day.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(format_cache_hit_rate(
-                        day.tokens.cache_read,
-                        day.tokens.input,
-                        day.tokens.cache_write,
-                        app.glyphs,
-                    ))
-                    .style(app.theme.count_style()),
+                    Cell::from(app.settings.cache_metric.format(&day.tokens, app.glyphs))
+                        .style(app.theme.count_style()),
                     total_tokens_cell(day.tokens.total(), &app.theme),
                     Cell::from(format_cost(day.cost)).style(Style::default().fg(Color::Green)),
                     Cell::from(format_cost_per_million(
@@ -494,7 +498,14 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let with_speed = !is_narrow && inner.width.saturating_add(2) >= DETAIL_SPEED_COLUMNS_MIN_WIDTH;
     let group_by = app.group_by.borrow().clone();
-    let header_cells = detail_header_labels(lang, &group_by, is_narrow, is_very_narrow, with_speed);
+    let header_cells = detail_header_labels(
+        lang,
+        app.settings.cache_metric,
+        &group_by,
+        is_narrow,
+        is_very_narrow,
+        with_speed,
+    );
     let cost_column = if with_speed { 12 } else { 11 };
 
     let sort_indicator = |field: SortField| -> &'static str {
@@ -588,13 +599,8 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_tokens(row.tokens.cache_read)).style(metric_cache_read_style),
                     Cell::from(format_tokens(row.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(format_cache_hit_rate(
-                        row.tokens.cache_read,
-                        row.tokens.input,
-                        row.tokens.cache_write,
-                        app.glyphs,
-                    ))
-                    .style(app.theme.count_style()),
+                    Cell::from(app.settings.cache_metric.format(row.tokens, app.glyphs))
+                        .style(app.theme.count_style()),
                     total_tokens_cell(row.tokens.total(), &app.theme),
                 ];
                 if with_speed {
@@ -779,6 +785,24 @@ mod tests {
     }
 
     #[test]
+    fn daily_table_switches_cache_header_and_value_together() {
+        let mut app = make_app(200);
+        let mut day = day(NaiveDate::from_ymd_opt(2026, 5, 29).unwrap(), 1.0);
+        day.tokens.input = 1;
+        day.tokens.cache_read = 9;
+        app.data.daily = vec![day];
+
+        for (mode, label, value) in [
+            (CacheMetric::Multiplier, "Cache✕", "9.0x"),
+            (CacheMetric::HitRate, "Cache%", "90.0%"),
+        ] {
+            app.settings.cache_metric = mode;
+            let body = render_body(&mut app, 200, 12);
+            assert!(body.contains(label) && body.contains(value), "{body}");
+        }
+    }
+
+    #[test]
     fn detail_rows_show_speed_and_cost_per_million() {
         let mut app = make_app(200);
         let date = NaiveDate::from_ymd_opt(2026, 5, 29).unwrap();
@@ -889,7 +913,7 @@ mod tests {
                     assert_header_layout_fits(
                         &format!("daily/wide(turn={has_turn},date={date_col_width})"),
                         lang,
-                        &header_labels(lang, false, false, has_turn),
+                        &header_labels(lang, Default::default(), false, false, has_turn),
                         &header_widths(date_col_width, false, false, has_turn),
                         &sortable_flags(has_turn),
                     );
@@ -899,7 +923,7 @@ mod tests {
                 assert_header_layout_fits(
                     &format!("daily-detail/wide(group={group_by:?})"),
                     lang,
-                    &detail_header_labels(lang, group_by, false, false, true),
+                    &detail_header_labels(lang, Default::default(), group_by, false, false, true),
                     &detail_header_widths(false, false, true),
                     // Total and Cost carry the arrows in the detail table.
                     &[
@@ -910,7 +934,7 @@ mod tests {
                 assert_header_layout_fits(
                     &format!("daily-detail/wide-without-speed(group={group_by:?})"),
                     lang,
-                    &detail_header_labels(lang, group_by, false, false, false),
+                    &detail_header_labels(lang, Default::default(), group_by, false, false, false),
                     &detail_header_widths(false, false, false),
                     &[
                         false, false, false, false, false, false, false, false, false, false, true,
@@ -953,7 +977,7 @@ mod tests {
                         &format!("daily(width={width},turn={has_turn})"),
                         lang,
                         &header_for(lang, width, has_turn),
-                        &header_labels(lang, false, false, has_turn),
+                        &header_labels(lang, Default::default(), false, false, has_turn),
                     );
                 }
             }
@@ -995,7 +1019,14 @@ mod tests {
                         &format!("daily-detail(width={width},group={group_by:?})"),
                         lang,
                         &detail_header_for(lang, group_by, width),
-                        &detail_header_labels(lang, group_by, false, false, with_speed),
+                        &detail_header_labels(
+                            lang,
+                            Default::default(),
+                            group_by,
+                            false,
+                            false,
+                            with_speed,
+                        ),
                     );
                 }
             }

@@ -192,6 +192,23 @@ pub enum GlyphMode {
     Ascii,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CacheMetric {
+    #[default]
+    Multiplier,
+    HitRate,
+}
+
+impl CacheMetric {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Multiplier => Self::HitRate,
+            Self::HitRate => Self::Multiplier,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LightSettings {
@@ -378,11 +395,14 @@ pub struct Settings {
     /// TUI follows the terminal background reported by `COLORFGBG`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tui_light_mode: Option<bool>,
+    /// Display the cache reuse multiplier or the share of input tokens read from cache.
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub cache_metric: CacheMetric,
     /// Preferred UI language for the TUI interface.
     #[serde(default, deserialize_with = "deserialize_tui_language_lossy")]
     pub tui_language: TuiLanguage,
     /// Cursor integration preferences, e.g. the explicit sync budget.
-    #[serde(default, deserialize_with = "deserialize_cursor_settings_lossy")]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub cursor: CursorSettings,
 }
 
@@ -401,14 +421,11 @@ where
     })
 }
 
-/// Lossy deserializer for the `cursor` section. Settings without a `cursor`
-/// key ignored a hand-edited `"cursor": "oops"`; failing the whole file on it
-/// now would read every other preference (scan paths, aliases, autosubmit) as
-/// its default on every run. A value that is not a `cursor` object reads as
-/// the default section instead.
-fn deserialize_cursor_settings_lossy<'de, D>(deserializer: D) -> Result<CursorSettings, D::Error>
+/// A malformed optional preference should not invalidate unrelated settings.
+fn deserialize_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
 {
     let value: Option<serde_json::Value> = Option::deserialize(deserializer).ok().flatten();
     Ok(value
@@ -499,6 +516,7 @@ impl Default for Settings {
             autosubmit: AutosubmitSettings::default(),
             model_aliases: tokscale_core::ModelAliasMap::default(),
             tui_light_mode: None,
+            cache_metric: CacheMetric::default(),
             tui_language: TuiLanguage::En,
             cursor: CursorSettings::default(),
         }

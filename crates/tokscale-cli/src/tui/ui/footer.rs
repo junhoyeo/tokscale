@@ -453,6 +453,25 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(app.theme.muted),
             ));
         }
+        if matches!(
+            app.current_tab,
+            Tab::Models
+                | Tab::Daily
+                | Tab::Hourly
+                | Tab::Minutely
+                | Tab::Monthly
+                | Tab::Sessions
+                | Tab::Projects
+        ) {
+            spans.push(Span::styled(
+                separator,
+                Style::default().fg(app.theme.muted),
+            ));
+            spans.push(Span::styled(
+                format!("[%:{}]", app.settings.cache_metric.label(lang)),
+                hint_style,
+            ));
+        }
         if app.current_tab == Tab::Hourly {
             spans.push(Span::styled(tr(lang, MessageKey::HelpProfile), hint_style));
             spans.push(Span::styled(

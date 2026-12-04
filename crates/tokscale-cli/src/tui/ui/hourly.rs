@@ -6,11 +6,12 @@ use tokscale_core::GroupBy;
 
 use super::hourly_profile;
 use super::widgets::{
-    format_cache_hit_rate, format_cost, format_cost_per_million, format_tokens,
-    period_source_header, total_tokens_cell, viewport_scrollbar_state,
+    format_cost, format_cost_per_million, format_tokens, period_source_header, total_tokens_cell,
+    viewport_scrollbar_state,
 };
 use crate::tui::app::{App, HourlyViewMode, SortDirection, SortField};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 
 /// The Hourly table's header labels for a layout, in display order.
 ///
@@ -21,6 +22,7 @@ use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 /// `메시지` clip in `sessions.rs` survived a header test that already existed.
 fn header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     group_by: &GroupBy,
     is_narrow: bool,
     is_very_narrow: bool,
@@ -50,7 +52,7 @@ fn header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
         tr(lang, MessageKey::ColCost),
         tr(lang, MessageKey::ColCostPer1M),
@@ -169,7 +171,14 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let lang = app.settings.tui_language;
     let group_by = app.group_by.borrow().clone();
-    let header_cells = header_labels(lang, &group_by, is_narrow, is_very_narrow, has_turn_data);
+    let header_cells = header_labels(
+        lang,
+        app.settings.cache_metric,
+        &group_by,
+        is_narrow,
+        is_very_narrow,
+        has_turn_data,
+    );
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -327,13 +336,8 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(format_tokens(hour.tokens.output)).style(metric_output_style),
                 Cell::from(format_tokens(hour.tokens.cache_read)).style(metric_cache_read_style),
                 Cell::from(format_tokens(hour.tokens.cache_write)).style(metric_cache_write_style),
-                Cell::from(format_cache_hit_rate(
-                    hour.tokens.cache_read,
-                    hour.tokens.input,
-                    hour.tokens.cache_write,
-                    app.glyphs,
-                ))
-                .style(app.theme.count_style()),
+                Cell::from(app.settings.cache_metric.format(&hour.tokens, app.glyphs))
+                    .style(app.theme.count_style()),
                 total_tokens_cell(hour.tokens.total(), &app.theme),
                 Cell::from(format_cost(hour.cost)).style(Style::default().fg(Color::Green)),
                 Cell::from(format_cost_per_million(
@@ -588,7 +592,7 @@ mod tests {
                     assert_header_layout_fits(
                         &format!("hourly/wide(turn={has_turn},group={group_by:?})"),
                         lang,
-                        &header_labels(lang, group_by, false, false, has_turn),
+                        &header_labels(lang, Default::default(), group_by, false, false, has_turn),
                         &header_widths(false, false, has_turn),
                         &sortable_flags(has_turn),
                     );
@@ -615,7 +619,14 @@ mod tests {
                             &format!("hourly(width={width},turn={has_turn},group={group_by:?})"),
                             lang,
                             &header_for(lang, group_by, width, has_turn),
-                            &header_labels(lang, group_by, false, false, has_turn),
+                            &header_labels(
+                                lang,
+                                Default::default(),
+                                group_by,
+                                false,
+                                false,
+                                has_turn,
+                            ),
                         );
                     }
                 }

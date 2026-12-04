@@ -230,6 +230,7 @@ pub enum MessageKey {
     StatusSubagentRollupOff,
 
     ColCacheHit,
+    ColCachePercent,
 
     // Block & Panel Titles
     TitleDailyUsage,
@@ -694,6 +695,7 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::StatusSubagentRollupOff => "Subagent sessions shown separately",
 
         MessageKey::ColCacheHit => "Cache✕",
+        MessageKey::ColCachePercent => "Cache%",
 
         MessageKey::TitleDailyUsage => " Daily Usage ",
         MessageKey::TitleMonthlyUsage => " Monthly Usage ",
@@ -1117,6 +1119,7 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatusSubagentRollupOff => "서브에이전트 세션을 개별 표시",
 
         MessageKey::ColCacheHit => "캐시✕",
+        MessageKey::ColCachePercent => "캐시%",
 
         MessageKey::TitleDailyUsage => " 일별 사용량 ",
         MessageKey::TitleMonthlyUsage => " 월별 사용량 ",
@@ -1546,7 +1549,8 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatusSubagentRollupOn => "サブエージェントセッションを親にロールアップ",
         MessageKey::StatusSubagentRollupOff => "サブエージェントセッションを個別表示",
 
-        MessageKey::ColCacheHit => "Hit率",
+        MessageKey::ColCacheHit => "倍率",
+        MessageKey::ColCachePercent => "Hit率",
 
         MessageKey::TitleDailyUsage => " 日別使用量 ",
         MessageKey::TitleMonthlyUsage => " 月別使用量 ",
@@ -1968,6 +1972,7 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatusSubagentRollupOff => "子代理会话单独显示",
 
         MessageKey::ColCacheHit => "缓存✕",
+        MessageKey::ColCachePercent => "缓存%",
 
         MessageKey::TitleDailyUsage => " 每日用量 ",
         MessageKey::TitleMonthlyUsage => " 每月用量 ",
@@ -2381,6 +2386,7 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatusSubagentRollupOff => "Sessions de sous-agents affichées séparément",
 
         MessageKey::ColCacheHit => "Cache✕",
+        MessageKey::ColCachePercent => "Cache%",
 
         MessageKey::TitleDailyUsage => " Utilisation quotidienne ",
         MessageKey::TitleMonthlyUsage => " Utilisation mensuelle ",
@@ -2952,6 +2958,7 @@ mod tests {
             MessageKey::StatusSubagentRollupOn,
             MessageKey::StatusSubagentRollupOff,
             MessageKey::ColCacheHit,
+            MessageKey::ColCachePercent,
             MessageKey::TitleDailyUsage,
             MessageKey::TitleMonthlyUsage,
             MessageKey::TitleHourlyUsage,
