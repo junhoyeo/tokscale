@@ -312,6 +312,7 @@ tokscale models --json > report.json   # 파일로 저장
   - `g`: 그룹 기준 선택 다이얼로그 열기 (모델, 클라이언트+모델, 클라이언트+프로바이더+모델, 워크스페이스+모델, 세션+모델, 클라이언트+세션+모델)
   - `h`: Daily/Hourly 차트 단위 전환 (Overview 탭)
   - `v`: Table/Profile 뷰 전환 (Hourly 탭)
+  - `%`: 캐시 재사용 배율과 입력 토큰 캐시 적중률을 전환합니다. 적중률은 전체 입력(일반 입력, 캐시 쓰기, 캐시 읽기)에서 캐시 읽기가 차지하는 비율입니다. 입력 또는 캐시 토큰 수가 불완전한 행과 이를 포함한 집계에는 `—`(ASCII 모드에서는 `-`)가 표시됩니다. 선택은 다음 실행에도 유지됩니다.
   - `b`: 서브에이전트 세션을 부모 세션에 롤업 표시 전환 (Sessions 탭)
   - `y`: 선택된 행을 클립보드에 복사
   - `p`: 색상 테마 순환
@@ -998,6 +999,7 @@ Tokscale은 설정 디렉터리의 `settings.json`에 설정을 저장합니다.
 | 설정 | 타입 | 기본값 | 설명 |
 |---------|------|---------|-------------|
 | `colorPalette` | string | `"blue"` | TUI 색상 테마 (green, halloween, teal, blue, pink, purple, orange, monochrome, ylgnbu, graphite, lagoon, dusk, tokyo-night, catppuccin, solarized, gruvbox, gruvbox-material, one-dark, terminal) |
+| `cacheMetric` | `"multiplier"` \| `"hitRate"` | `"multiplier"` | TUI 캐시 지표: 재사용 배율 또는 입력 토큰 캐시 적중률. `%` 키로 전환하고 선택을 저장합니다. |
 | `includeUnusedModels` | boolean | `false` | 리포트에서 제로 토큰 모델 표시 |
 | `autoRefreshEnabled` | boolean | `false` | TUI 자동 새로고침 활성화 |
 | `autoRefreshMs` | number | `60000` | 자동 새로고침 간격 (30000-3600000ms) |

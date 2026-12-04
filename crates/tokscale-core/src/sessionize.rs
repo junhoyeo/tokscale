@@ -525,6 +525,7 @@ mod tests {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
             duration_ms: None,
         }

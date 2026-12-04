@@ -1,6 +1,7 @@
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{layout::Rect, Frame};
 
+use crate::tui::settings::CacheMetric;
 use crate::tui::themes::Theme;
 use crate::ui_glyphs::Glyphs;
 
@@ -86,25 +87,14 @@ impl DialogStack {
         top.render(frame, area, &self.theme, glyphs);
     }
 
-    /// Handle a key event, returns true if the event was consumed
-    pub fn handle_key(&mut self, key: KeyCode) -> bool {
-        if self.stack.is_empty() {
-            return false;
-        }
-
-        // Esc always closes the dialog
+    /// Handle a dialog key and return any change to the shared cache preference.
+    pub fn handle_key(&mut self, key: KeyCode) -> Option<CacheMetric> {
         if key == KeyCode::Esc {
             self.close();
-            return true;
+            return None;
         }
-
-        if let Some(top) = self.stack.last_mut() {
-            let result = top.handle_key(key);
-            self.apply_result(result);
-            return true;
-        }
-
-        false
+        let result = self.stack.last_mut()?.handle_key(key);
+        self.apply_result(result)
     }
 
     /// Handle a mouse event, returns true if the event was consumed
@@ -136,8 +126,9 @@ impl DialogStack {
         true
     }
 
-    fn apply_result(&mut self, result: DialogResult) {
+    fn apply_result(&mut self, result: DialogResult) -> Option<CacheMetric> {
         match result {
+            DialogResult::SetCacheMetric(metric) => return Some(metric),
             DialogResult::None => {}
             DialogResult::Close => self.close(),
             DialogResult::Replace(next) => {
@@ -145,5 +136,6 @@ impl DialogStack {
                 self.stack.push(next);
             }
         }
+        None
     }
 }

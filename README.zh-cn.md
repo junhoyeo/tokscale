@@ -313,6 +313,7 @@ tokscale models --json > report.json   # 保存到文件
   - `g`：打开分组方式选择对话框（模型、客户端+模型、客户端+提供商+模型、工作区+模型、会话+模型、客户端+会话+模型）
   - `h`：切换日/时图表粒度（Overview 标签）
   - `v`：切换表格/Profile 视图（Hourly 标签）
+  - `%`：切换缓存复用倍率和输入 token 缓存命中率。命中率为缓存读取量占全部输入（普通输入、缓存写入、缓存读取）的比例。已知缓存或输入计数不完整的行显示为 `—`（ASCII 模式下为 `-`），包含这类记录的汇总也如此。TUI 会记住上次选择。
   - `b`：切换将子代理会话汇总到父会话显示（Sessions 标签）
   - `y`：复制选中行到剪贴板
   - `p`：循环颜色主题
@@ -1000,6 +1001,7 @@ Tokscale 将设置存储在配置目录下的 `settings.json` 中。默认位置
 | 设置 | 类型 | 默认值 | 描述 |
 |---------|------|---------|-------------|
 | `colorPalette` | string | `"blue"` | TUI 颜色主题（green、halloween、teal、blue、pink、purple、orange、monochrome、ylgnbu、graphite、lagoon、dusk、tokyo-night、catppuccin、solarized、gruvbox、gruvbox-material、one-dark、terminal） |
+| `cacheMetric` | `"multiplier"` \| `"hitRate"` | `"multiplier"` | TUI 缓存指标：缓存复用倍率或输入 Token 缓存命中率。按 `%` 切换并保存选择。 |
 | `includeUnusedModels` | boolean | `false` | 在报告中显示零 Token 的模型 |
 | `autoRefreshEnabled` | boolean | `false` | 在 TUI 中启用自动刷新 |
 | `autoRefreshMs` | number | `60000` | 自动刷新间隔（30000-3600000ms） |

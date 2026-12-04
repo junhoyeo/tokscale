@@ -7,7 +7,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::tui::client_ui;
 use crate::tui::config::TokscaleConfig;
+use crate::tui::data::TokenBreakdown;
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 use crate::tui::themes::Theme;
 use crate::ui_glyphs::Glyphs;
 
@@ -70,25 +72,65 @@ pub fn format_cost_per_million(cost: f64, total_tokens: u64, glyphs: Glyphs) -> 
     }
 }
 
-/// Cache reuse multiplier: cached reads per full-price input token.
-/// `cache_read / (input + cache_write)` — how many low-cost reads you
-/// got for every token you paid full price (fresh input or cache write).
-pub fn format_cache_hit_rate(
-    cache_read: u64,
-    input: u64,
-    cache_write: u64,
-    glyphs: Glyphs,
-) -> String {
-    let paid = input.saturating_add(cache_write);
-    if paid == 0 {
-        return if cache_read > 0 {
-            glyphs.infinity.to_string()
-        } else {
-            glyphs.missing.to_string()
-        };
+impl CacheMetric {
+    pub fn label(self, lang: TuiLanguage) -> &'static str {
+        tr(
+            lang,
+            match self {
+                Self::Multiplier => MessageKey::ColCacheHit,
+                Self::HitRate => MessageKey::ColCachePercent,
+            },
+        )
     }
-    let ratio = cache_read as f64 / paid as f64;
-    format!("{:.1}x", ratio)
+
+    // These tables use Ratatui's default column spacing and no highlight symbol.
+    // Measure once for the current layout, since a Length constraint can shrink.
+    pub fn table_column_width(
+        self,
+        lang: TuiLanguage,
+        headers: &[&str],
+        widths: &[Constraint],
+        table_width: u16,
+    ) -> usize {
+        if self != Self::HitRate {
+            return usize::MAX;
+        }
+        let Some(index) = headers.iter().position(|&label| label == self.label(lang)) else {
+            return 0;
+        };
+        usize::from(
+            Layout::horizontal(widths.iter().copied())
+                .spacing(1)
+                .split(Rect::new(0, 0, table_width, 1))[index]
+                .width,
+        )
+    }
+
+    pub fn format(self, tokens: &TokenBreakdown, glyphs: Glyphs) -> String {
+        self.format_for_width(tokens, glyphs, usize::MAX)
+    }
+
+    pub fn format_for_width(self, tokens: &TokenBreakdown, glyphs: Glyphs, width: usize) -> String {
+        let read = u128::from(tokens.cache_read);
+        let fresh = u128::from(tokens.input) + u128::from(tokens.cache_write);
+        if fresh + read == 0 || (self == Self::HitRate && tokens.cache_hit_rate_incomplete) {
+            return glyphs.missing.to_string();
+        }
+        match self {
+            Self::Multiplier if fresh == 0 => glyphs.infinity.to_string(),
+            Self::Multiplier => format!("{:.1}x", read as f64 / fresh as f64),
+            Self::HitRate => {
+                let rate = 100.0 * read as f64 / (read + fresh) as f64;
+                for precision in (0..=2).rev() {
+                    let value = format!("{rate:.precision$}%");
+                    if value.len() <= width {
+                        return value;
+                    }
+                }
+                glyphs.missing.to_string()
+            }
+        }
+    }
 }
 
 pub fn format_ms_per_1k(ms_per_1k_tokens: Option<f64>, glyphs: Glyphs) -> String {
@@ -1044,6 +1086,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_metrics_use_input_token_buckets() {
+        let glyphs = Glyphs::ascii_safe();
+        for (input, read, write, multiplier, rate) in [
+            (1, 18, 1, "9.0x", "90.00%"),
+            (10, 511, 0, "51.1x", "98.08%"),
+            (10, 513, 0, "51.3x", "98.09%"),
+            (0, 1, 0, "inf", "100.00%"),
+            (0, 0, 1, "0.0x", "0.00%"),
+            (0, 0, 0, "-", "-"),
+            (u64::MAX, u64::MAX, u64::MAX, "0.5x", "33.33%"),
+        ] {
+            let tokens = TokenBreakdown {
+                input,
+                cache_read: read,
+                cache_write: write,
+                output: 42,
+                reasoning: 7,
+                cache_hit_rate_incomplete: false,
+            };
+            assert_eq!(CacheMetric::Multiplier.format(&tokens, glyphs), multiplier);
+            assert_eq!(CacheMetric::HitRate.format(&tokens, glyphs), rate);
+        }
+    }
+
+    #[test]
+    fn cache_hit_rate_uses_the_most_precision_that_fits() {
+        let glyphs = Glyphs::ascii_safe();
+        let full_hit = TokenBreakdown {
+            cache_read: 1_000,
+            ..TokenBreakdown::default()
+        };
+        for (width, expected) in [(7, "100.00%"), (6, "100.0%"), (4, "100%"), (3, "-")] {
+            assert_eq!(
+                CacheMetric::HitRate.format_for_width(&full_hit, glyphs, width),
+                expected
+            );
+        }
+        let near_full_hit = TokenBreakdown {
+            input: 1,
+            ..full_hit
+        };
+        assert_eq!(
+            CacheMetric::HitRate.format_for_width(&near_full_hit, glyphs, 6),
+            "99.90%"
+        );
+    }
+
+    #[test]
     fn format_tokens_compact_promotes_to_billions_at_the_rounding_boundary() {
         assert_eq!(format_tokens_compact(999_949_999), "999.9M");
         assert_eq!(format_tokens_compact(999_950_000), "1.0B");
@@ -1095,8 +1185,14 @@ mod tests {
         let glyphs = Glyphs::ascii_safe();
         let values = [
             format_cost_per_million(1.0, 0, glyphs),
-            format_cache_hit_rate(0, 0, 0, glyphs),
-            format_cache_hit_rate(1, 0, 0, glyphs),
+            CacheMetric::Multiplier.format(&TokenBreakdown::default(), glyphs),
+            CacheMetric::Multiplier.format(
+                &TokenBreakdown {
+                    cache_read: 1,
+                    ..Default::default()
+                },
+                glyphs,
+            ),
             format_ms_per_1k(None, glyphs),
         ];
         assert_eq!(values, ["-", "-", "inf", "-"]);
