@@ -6475,65 +6475,87 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn hindsight_v1_shards_reparse_cache_inclusive_usage() {
+    fn hindsight_rebuilds_stale_cache_counts_and_hit_rate_coverage() {
         let temp_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(temp_home.path());
         let source_root = TempDir::new().unwrap();
-        let source = source_root.path().join("2026-09.jsonl");
+        let usage = source_root.path().join(".hindsight/usage");
+        std::fs::create_dir_all(&usage).unwrap();
+        let source = usage.join("2026-09.jsonl");
         std::fs::write(
             &source,
             br#"{"id":"cached-request","provider":"openai","model":"gpt-test","started_at":"2026-09-01T08:16:51Z","input_tokens":100,"output_tokens":20,"cached_tokens":40}
-{"id":"unknown-cache","provider":"openai","model":"gpt-test","started_at":"2026-09-01T08:16:52Z","input_tokens":60,"output_tokens":10}"#,
+{"id":"unknown-cache","provider":"openai","model":"gpt-test","started_at":"2026-09-01T08:16:52Z","input_tokens":60,"output_tokens":10}
+{"id":"invalid-subset","provider":"openai","model":"gpt-test","started_at":"2026-09-01T08:16:53Z","input_tokens":10,"output_tokens":20,"cached_tokens":40}"#,
         )
         .unwrap();
         let current_identity = CacheIdentity::for_client(ClientId::Hindsight);
-        let stale_identity = CacheIdentity {
-            namespace: current_identity.namespace,
-            parser_version: 1,
-        };
-        let fingerprint = SourceFingerprint::from_path(&source).unwrap();
-        let rebuilt = crate::sessions::hindsight::parse_hindsight_file(&source);
-        let mut stale_messages = rebuilt.clone();
-        stale_messages[0].tokens.input = 100;
-        let stale_entry = CachedSourceEntry::new(
-            stale_identity,
+        let fingerprint = SourceFingerprint::from_path_with_related_mode(
             &source,
-            fingerprint.clone(),
-            stale_messages,
-            Vec::new(),
-            None,
-        );
-        let stale_path = cache_shard_path(current_identity, &source);
-        ensure_cache_dir(stale_path.parent().unwrap()).unwrap();
-        write_shard_with_limit(
-            &stale_path,
-            stale_identity,
-            &[stale_entry],
-            MAX_CACHE_SHARD_BYTES,
+            std::iter::empty(),
+            ContentHashMode::SamplesOnly,
         )
         .unwrap();
+        let fresh = crate::sessions::hindsight::parse_hindsight_file(&source);
+        let shard_path = cache_shard_path(current_identity, &source);
+        ensure_cache_dir(shard_path.parent().unwrap()).unwrap();
+        for parser_version in [1, 3] {
+            let stale_identity = CacheIdentity {
+                namespace: current_identity.namespace,
+                parser_version,
+            };
+            let mut stale_messages = fresh.clone();
+            if parser_version == 1 {
+                stale_messages[0].tokens.input = 100;
+                stale_messages[1].cache_hit_rate_incomplete = false;
+            }
+            stale_messages[2].cache_hit_rate_incomplete = false;
+            let stale_entry = CachedSourceEntry::new(
+                stale_identity,
+                &source,
+                fingerprint.clone(),
+                stale_messages,
+                Vec::new(),
+                None,
+            );
+            write_shard_with_limit(
+                &shard_path,
+                stale_identity,
+                &[stale_entry],
+                MAX_CACHE_SHARD_BYTES,
+            )
+            .unwrap();
+            assert!(matches!(
+                read_shard(&shard_path, stale_identity),
+                ShardReadStatus::Loaded(_)
+            ));
+            assert!(
+                matches!(
+                    read_shard(&shard_path, current_identity),
+                    ShardReadStatus::Stale
+                ),
+                "the v{parser_version} shard should be stale for the current parser"
+            );
 
-        let mut cache = SourceMessageCache::load();
-        assert!(
-            cache.get(current_identity, &source).is_none(),
-            "v1 cache must not keep double-counted input for an unchanged ledger"
-        );
-        assert_eq!(rebuilt[0].tokens.input, 60);
-        assert_eq!(rebuilt[0].tokens.total(), 120);
-        assert!(!rebuilt[0].cache_hit_rate_incomplete);
-        assert!(rebuilt[1].cache_hit_rate_incomplete);
-        cache.insert(CachedSourceEntry::new(
-            current_identity,
-            &source,
-            fingerprint,
-            rebuilt.clone(),
-            Vec::new(),
-            None,
-        ));
-        cache.save_if_dirty();
-        let warm = SourceMessageCache::load();
-        let cached = warm.get(current_identity, &source).unwrap();
-        assert_eq!(cached.messages, rebuilt);
+            let mut rebuilt = crate::parse_all_messages_with_pricing_with_env_strategy(
+                source_root.path().to_str().unwrap(),
+                &["hindsight".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            );
+            rebuilt.sort_by_key(|m| m.timestamp);
+            assert_eq!(rebuilt.len(), 3);
+            assert_eq!(rebuilt[0].tokens.input, 60);
+            assert_eq!(rebuilt[0].tokens.total(), 120);
+            assert!(!rebuilt[0].cache_hit_rate_incomplete);
+            assert!(rebuilt[1].cache_hit_rate_incomplete);
+            assert!(rebuilt[2].cache_hit_rate_incomplete);
+            let warm = SourceMessageCache::load();
+            let cached = warm.get(current_identity, &source).unwrap();
+            assert_eq!(cached.fingerprint, fingerprint);
+            assert_eq!(cached.messages, fresh);
+        }
     }
 
     #[test]
