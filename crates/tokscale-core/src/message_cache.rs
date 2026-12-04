@@ -511,16 +511,32 @@ impl SourceFingerprint {
         )
     }
 
-    pub(crate) fn check_qoder_path_with_meta_samples_only(
+    /// Fingerprint a Qoder transcript together with its optional subagent
+    /// `.meta.json` sidecar and every discovered `sessionMigration.sqlite`
+    /// ledger (plus `-wal`). A migration ledger write can suppress an imported
+    /// prefix even when the transcript file itself is untouched.
+    pub(crate) fn check_qoder_path_with_meta_and_migration_dbs_samples_only(
         path: &Path,
+        migration_db_paths: &[PathBuf],
         cached: Option<&Self>,
     ) -> Option<FingerprintStatus> {
-        let related_paths = path.file_stem().and_then(|stem| stem.to_str()).map(|stem| {
+        let meta_related = path.file_stem().and_then(|stem| stem.to_str()).map(|stem| {
             (
                 ".meta.json".to_string(),
                 path.with_file_name(format!("{stem}.meta.json")),
             )
         });
+        let db_related = migration_db_paths
+            .iter()
+            .enumerate()
+            .flat_map(|(index, db_path)| {
+                let prefix = format!("qoder-migration-db-{index}");
+                [
+                    (prefix.clone(), db_path.clone()),
+                    (format!("{prefix}-wal"), append_path_suffix(db_path, "-wal")),
+                ]
+            });
+        let related_paths = meta_related.into_iter().chain(db_related);
         Self::check_path_with_related_mode(
             path,
             related_paths,
@@ -10249,12 +10265,12 @@ mod tests {
 
     #[test]
     fn test_qoder_parser_version() {
-        assert_eq!(parser_version(ClientId::Qoder), 4);
+        assert_eq!(parser_version(ClientId::Qoder), 5);
     }
 
     #[test]
     #[serial_test::serial]
-    fn test_qoder_v3_shard_invalidates_and_reparses_to_v4() {
+    fn test_qoder_v4_shard_invalidates_and_reparses_to_v5() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -10278,10 +10294,10 @@ mod tests {
         .unwrap();
 
         let current_identity = CacheIdentity::for_client(ClientId::Qoder);
-        assert_eq!(current_identity.parser_version, 4);
+        assert_eq!(current_identity.parser_version, 5);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
-            parser_version: 3,
+            parser_version: 4,
         };
         let fingerprint = SourceFingerprint::from_path(&source).unwrap();
         let stale_message = UnifiedMessage::new(
@@ -10320,7 +10336,7 @@ mod tests {
         let initial_cache = SourceMessageCache::load();
         assert!(
             initial_cache.get(current_identity, &source).is_none(),
-            "stale v3 entry must not match v4 lookup identity"
+            "stale v4 entry must not match v5 lookup identity"
         );
 
         let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
@@ -10339,10 +10355,263 @@ mod tests {
         let cache = SourceMessageCache::load();
         let rebuilt = cache
             .get(current_identity, &source)
-            .expect("the v4 parse must replace the stale v3 row");
-        assert_eq!(rebuilt.parser_version, 4);
+            .expect("the v5 parse must replace the stale v4 row");
+        assert_eq!(rebuilt.parser_version, 5);
         assert_eq!(rebuilt.messages.len(), 1);
         assert_eq!(rebuilt.messages[0].model_id, "qmodel_preview");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_qoder_migration_ledger_invalidates_warm_cache() {
+        let cache_home = TempDir::new().unwrap();
+        let source_home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_home.path());
+        let qoder_proj = source_home
+            .path()
+            .join(".qoder")
+            .join("projects")
+            .join("sample-project");
+        std::fs::create_dir_all(&qoder_proj).unwrap();
+        let source_a = qoder_proj.join("sess-import-a.jsonl");
+        let source_b = qoder_proj.join("sess-import-b.jsonl");
+        let prompt = "x".repeat(400);
+        for (path, sid, mid) in [
+            (&source_a, "sess-import-a", "msg_a"),
+            (&source_b, "sess-import-b", "msg_b"),
+        ] {
+            std::fs::write(
+                path,
+                format!(
+                    concat!(
+                        r#"{{"type":"user","uuid":"u1","sessionId":"{sid}","timestamp":"2026-11-20T10:00:00.000Z","message":{{"role":"user","content":"{prompt}"}}}}"#, "\n",
+                        r#"{{"type":"assistant","uuid":"a1","sessionId":"{sid}","entrypoint":"cli","timestamp":"2026-11-20T10:00:02.000Z","message":{{"id":"{mid}","role":"assistant","model":"auto","content":[{{"type":"text","text":"done"}}]}}}}"#, "\n"
+                    ),
+                    sid = sid,
+                    mid = mid,
+                    prompt = prompt,
+                ),
+            )
+            .unwrap();
+        }
+
+        let parse = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &["qoder".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+
+        // Warm the cache before any migration ledger exists: both files are estimated.
+        let initial = parse();
+        assert_eq!(initial.len(), 2);
+
+        // Create sessionMigration.sqlite marking only sess-import-a as imported from Codex.
+        let ledger_db = source_home
+            .path()
+            .join("Library/Application Support/com.qoder.app.stable/sessionMigration.sqlite");
+        std::fs::create_dir_all(ledger_db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&ledger_db).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE migration_ledger (
+                source_product TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                target_session_id TEXT NOT NULL,
+                target_jsonl_path TEXT NOT NULL,
+                imported_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                emitted_line_count INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'c-a', 'sess-import-a', ?1, 1795478400000, 'imported', 2)",
+            rusqlite::params![source_a.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+        let after_first_import = parse();
+        assert_eq!(after_first_import.len(), 1);
+        assert_eq!(after_first_import[0].session_id.as_ref(), "sess-import-b");
+
+        // Update sessionMigration.sqlite to also mark sess-import-b without touching the JSONL.
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'c-b', 'sess-import-b', ?1, 1795478400000, 'imported', 2)",
+            rusqlite::params![source_b.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let after_second_import = parse();
+        assert!(
+            after_second_import.is_empty(),
+            "updating sessionMigration.sqlite must invalidate cached Qoder entries"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_qoder_locked_migration_ledger_does_not_poison_warm_cache() {
+        let cache_home = TempDir::new().unwrap();
+        let source_home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_home.path());
+        let qoder_proj = source_home
+            .path()
+            .join(".qoder")
+            .join("projects")
+            .join("sample-project");
+        std::fs::create_dir_all(&qoder_proj).unwrap();
+        let source = qoder_proj.join("sess-locked.jsonl");
+        let prompt = "x".repeat(400);
+        std::fs::write(
+            &source,
+            format!(
+                concat!(
+                    r#"{{"type":"user","uuid":"u1","sessionId":"sess-locked","timestamp":"2026-11-20T10:00:00.000Z","message":{{"role":"user","content":"{prompt}"}}}}"#, "\n",
+                    r#"{{"type":"assistant","uuid":"a1","sessionId":"sess-locked","entrypoint":"cli","timestamp":"2026-11-20T10:00:02.000Z","message":{{"id":"msg_locked","role":"assistant","model":"auto","content":[{{"type":"text","text":"done"}}]}}}}"#, "\n"
+                ),
+                prompt = prompt,
+            ),
+        )
+        .unwrap();
+
+        let ledger_db = source_home
+            .path()
+            .join("Library/Application Support/com.qoder.app.stable/sessionMigration.sqlite");
+        std::fs::create_dir_all(ledger_db.parent().unwrap()).unwrap();
+        let lock_conn = rusqlite::Connection::open(&ledger_db).unwrap();
+        lock_conn
+            .execute_batch(
+                r#"
+                CREATE TABLE migration_ledger (
+                    source_product TEXT NOT NULL,
+                    source_ref TEXT NOT NULL,
+                    target_session_id TEXT NOT NULL,
+                    target_jsonl_path TEXT NOT NULL,
+                    imported_at INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    emitted_line_count INTEGER NOT NULL DEFAULT 0
+                );
+                "#,
+            )
+            .unwrap();
+        lock_conn
+            .execute(
+                "INSERT INTO migration_ledger VALUES ('codex', 'c-lock', 'sess-locked', ?1, 1795478400000, 'imported', 2)",
+                rusqlite::params![source.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+
+        // Hold an exclusive lock so the first scan fails to read migration_ledger.
+        lock_conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let parse = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &["qoder".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+        let while_locked = parse();
+        assert_eq!(while_locked.len(), 1);
+
+        // Release lock without mutating the DB or JSONL: because the failed read
+        // was marked uncacheable, the very next scan re-reads the ledger and drops it.
+        lock_conn.execute_batch("ROLLBACK").unwrap();
+        drop(lock_conn);
+
+        let after_unlock = parse();
+        assert!(
+            after_unlock.is_empty(),
+            "releasing a transient SQLite lock must let the next scan suppress the import without stale cache poisoning"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn test_qoder_symlinked_migration_ledger_wal_commit_invalidates_warm_cache() {
+        let cache_home = TempDir::new().unwrap();
+        let source_home = TempDir::new().unwrap();
+        let external_dir = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_home.path());
+        let qoder_proj = source_home
+            .path()
+            .join(".qoder")
+            .join("projects")
+            .join("sample-project");
+        std::fs::create_dir_all(&qoder_proj).unwrap();
+        let source = qoder_proj.join("sess-wal.jsonl");
+        let prompt = "x".repeat(400);
+        std::fs::write(
+            &source,
+            format!(
+                concat!(
+                    r#"{{"type":"user","uuid":"u1","sessionId":"sess-wal","timestamp":"2026-11-20T10:00:00.000Z","message":{{"role":"user","content":"{prompt}"}}}}"#, "\n",
+                    r#"{{"type":"assistant","uuid":"a1","sessionId":"sess-wal","entrypoint":"cli","timestamp":"2026-11-20T10:00:02.000Z","message":{{"id":"msg_wal","role":"assistant","model":"auto","content":[{{"type":"text","text":"done"}}]}}}}"#, "\n"
+                ),
+                prompt = prompt,
+            ),
+        )
+        .unwrap();
+
+        let real_db = external_dir.path().join("real-migration.sqlite");
+        let conn = rusqlite::Connection::open(&real_db).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA wal_autocheckpoint = 0;
+            CREATE TABLE migration_ledger (
+                source_product TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                target_session_id TEXT NOT NULL,
+                target_jsonl_path TEXT NOT NULL,
+                imported_at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                emitted_line_count INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .unwrap();
+
+        let link_db = source_home
+            .path()
+            .join("Library/Application Support/com.qoder.app.stable/sessionMigration.sqlite");
+        std::fs::create_dir_all(link_db.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_db, &link_db).unwrap();
+
+        let parse = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &["qoder".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+
+        // Warm cache while ledger is empty.
+        assert_eq!(parse().len(), 1);
+
+        // Commit a new row into the real DB's WAL without checkpointing the main DB file.
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'c-wal', 'sess-wal', ?1, 1795478400000, 'imported', 2)",
+            rusqlite::params![source.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+        let after_wal_commit = parse();
+        assert!(
+            after_wal_commit.is_empty(),
+            "WAL commit on a symlinked migration ledger must invalidate the warm cache"
+        );
+        drop(conn);
     }
 
     #[test]
