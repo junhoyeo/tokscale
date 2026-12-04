@@ -1101,7 +1101,7 @@ mod tests {
 
     /// What `fat_session()` must render, in full, in every column that is
     /// admitted. Exhaustive so a new column cannot skip this assertion.
-    fn expected_value(c: SessionColumn) -> String {
+    fn expected_value(c: SessionColumn, cache_metric: CacheMetric) -> String {
         match c {
             SessionColumn::Session => "my-session".to_string(),
             SessionColumn::Client => "OpenCode".to_string(),
@@ -1112,7 +1112,10 @@ mod tests {
             SessionColumn::Output => "234K".to_string(),
             SessionColumn::CacheRead => "45.7M".to_string(),
             SessionColumn::CacheWrite => "2.3M".to_string(),
-            SessionColumn::CacheHit => "12.8x".to_string(),
+            SessionColumn::CacheHit => match cache_metric {
+                CacheMetric::Multiplier => "12.8x".to_string(),
+                CacheMetric::HitRate => "92.73%".to_string(),
+            },
             SessionColumn::Total => "49.5M".to_string(),
             SessionColumn::Cost => "$12.35".to_string(),
             SessionColumn::CostPerMillion => "$0.25".to_string(),
@@ -1356,70 +1359,37 @@ mod tests {
     /// test: today it fails from 80 to 154 with turn data, because ratatui clips
     /// cell content with no ellipsis and 234,567 tokens render as `234`.
     #[test]
-    fn admitted_columns_render_header_and_value_in_full() {
+    fn rendered_headers_and_values_match_admitted_columns() {
         for width in 80u16..=SWEEP_MAX {
             for has_turn in [true, false] {
-                let mut s = fat_session();
+                let mut session = fat_session();
                 if !has_turn {
-                    s.turn_count = 0;
+                    session.turn_count = 0;
                 }
-                let mut app = app_with(width, vec![s]);
-                let body = render_body(&mut app, width, 6);
-                let mut lines = body.lines().skip(1);
-                let header = lines.next().unwrap_or_default();
-                let row = lines.next().unwrap_or_default();
-                for column in expected_columns(width, has_turn) {
-                    assert!(
-                        header.contains(column.header(TuiLanguage::En, Default::default())),
-                        "header {:?} squeezed at width {width} (turn={has_turn})\n{header}",
-                        column
-                    );
-                    // Turn renders an em-dash when the session has no turns.
-                    if column == SessionColumn::Turn && !has_turn {
-                        continue;
-                    }
-                    assert!(
-                        row.contains(&expected_value(column)),
-                        "value for {:?} truncated at width {width} (turn={has_turn}); \
-                         expected {:?}\n{header}\n{row}",
-                        column,
-                        expected_value(column)
-                    );
-                }
-            }
-        }
-    }
-
-    /// A column that is not admitted leaves nothing behind — no stub header and,
-    /// more importantly, no half of a number.
-    #[test]
-    fn unadmitted_columns_leave_no_trace() {
-        for width in 80u16..=SWEEP_MAX {
-            for has_turn in [true, false] {
-                let mut s = fat_session();
-                if !has_turn {
-                    s.turn_count = 0;
-                }
-                let mut app = app_with(width, vec![s]);
-                let body = render_body(&mut app, width, 6);
-                let mut lines = body.lines().skip(1);
-                let header = lines.next().unwrap_or_default();
-                let row = lines.next().unwrap_or_default();
+                let mut app = app_with(width, vec![session]);
                 let admitted = expected_columns(width, has_turn);
-                for column in ALL {
-                    if admitted.contains(&column) {
-                        continue;
+                for metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+                    app.settings.cache_metric = metric;
+                    let body = render_body(&mut app, width, 6);
+                    let mut lines = body.lines().skip(1);
+                    let header = lines.next().unwrap();
+                    let row = lines.next().unwrap();
+                    for column in ALL {
+                        let shown = admitted.contains(&column);
+                        assert_eq!(
+                            header.contains(column.header(TuiLanguage::En, metric)),
+                            shown,
+                            "{column:?} at width {width} (turn={has_turn}, {metric:?})\n{header}"
+                        );
+                        if shown && column == SessionColumn::Turn && !has_turn {
+                            continue;
+                        }
+                        let value = expected_value(column, metric);
+                        assert_eq!(
+                            row.contains(&value), shown,
+                            "{column:?} value {value:?} at width {width} (turn={has_turn}, {metric:?})\n{row}"
+                        );
                     }
-                    assert!(
-                        !header.contains(column.header(TuiLanguage::En, Default::default())),
-                        "{:?} header showed at width {width} (turn={has_turn})\n{header}",
-                        column
-                    );
-                    assert!(
-                        !row.contains(&expected_value(column)),
-                        "{:?} value showed at width {width} (turn={has_turn})\n{row}",
-                        column
-                    );
                 }
             }
         }

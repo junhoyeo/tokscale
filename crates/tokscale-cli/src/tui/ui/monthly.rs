@@ -717,6 +717,42 @@ mod tests {
     }
 
     #[test]
+    fn monthly_and_detail_tables_render_hit_rates_and_missing_values() {
+        let mut app = make_app(200);
+        app.settings.cache_metric = CacheMetric::HitRate;
+        app.data.monthly = vec![month("2026-05", 1, 1.0)];
+        app.data.daily = vec![day("2026-05-10", 1, 1.0)];
+        for incomplete in [false, true] {
+            for tokens in [
+                &mut app.data.monthly[0].tokens,
+                &mut app.data.daily[0].tokens,
+            ] {
+                tokens.cache_read = 9;
+                tokens.cache_hit_rate_incomplete = incomplete;
+            }
+            let expected = if incomplete {
+                app.glyphs.missing
+            } else {
+                "90.00%"
+            };
+            for selected in [None, Some("2026-05".to_string())] {
+                app.selected_monthly_detail_month = selected;
+                let body = render_body(&mut app, 200, 12);
+                let mut lines = body.lines().skip(1);
+                let header = lines.next().unwrap();
+                let row = lines.next().unwrap();
+                let (before, _) = header.split_once("Cache%").expect("cache hit rate header");
+                let cell: String = row
+                    .chars()
+                    .skip(before.chars().count())
+                    .take_while(|c| !c.is_whitespace())
+                    .collect();
+                assert_eq!(cell, expected, "{body}");
+            }
+        }
+    }
+
+    #[test]
     fn monthly_detail_renders_daily_breakdown_title() {
         let mut app = make_app(130);
         app.data.monthly = vec![month("2026-05", 1000, 1.5)];
