@@ -92,7 +92,7 @@ impl CacheMetric {
         match self {
             Self::Multiplier if fresh == 0 => glyphs.infinity.to_string(),
             Self::Multiplier => format!("{:.1}x", read as f64 / fresh as f64),
-            Self::HitRate => format!("{:.1}%", 100.0 * read as f64 / (read + fresh) as f64),
+            Self::HitRate => format!("{:.2}%", 100.0 * read as f64 / (read + fresh) as f64),
         }
     }
 }
@@ -1053,11 +1053,13 @@ mod tests {
     fn cache_metrics_use_input_token_buckets() {
         let glyphs = Glyphs::ascii_safe();
         for (input, read, write, multiplier, rate) in [
-            (1, 18, 1, "9.0x", "90.0%"),
-            (0, 1, 0, "inf", "100.0%"),
-            (0, 0, 1, "0.0x", "0.0%"),
+            (1, 18, 1, "9.0x", "90.00%"),
+            (10, 511, 0, "51.1x", "98.08%"),
+            (10, 513, 0, "51.3x", "98.09%"),
+            (0, 1, 0, "inf", "100.00%"),
+            (0, 0, 1, "0.0x", "0.00%"),
             (0, 0, 0, "-", "-"),
-            (u64::MAX, u64::MAX, u64::MAX, "0.5x", "33.3%"),
+            (u64::MAX, u64::MAX, u64::MAX, "0.5x", "33.33%"),
         ] {
             let tokens = TokenBreakdown {
                 input,

@@ -464,12 +464,12 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 | Tab::Projects
         ) {
             spans.push(Span::styled(
-                separator,
-                Style::default().fg(app.theme.muted),
-            ));
-            spans.push(Span::styled(
                 format!("[%:{}]", app.settings.cache_metric.label(lang)),
                 hint_style,
+            ));
+            spans.push(Span::styled(
+                separator,
+                Style::default().fg(app.theme.muted),
             ));
         }
         if app.current_tab == Tab::Hourly {
@@ -888,6 +888,38 @@ mod tests {
                 &mut app,
                 &format!("auto_refresh={auto_refresh}, refresh_secs={refresh_secs}"),
             );
+        }
+    }
+
+    #[test]
+    fn cache_metric_help_has_separators_on_both_sides() {
+        use crate::tui::settings::CacheMetric;
+
+        for tab in [
+            Tab::Models,
+            Tab::Daily,
+            Tab::Hourly,
+            Tab::Minutely,
+            Tab::Monthly,
+            Tab::Sessions,
+            Tab::Projects,
+        ] {
+            let mut app = make_app_on(tab);
+            app.current_tab = tab;
+            for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+                app.settings.cache_metric = cache_metric;
+                let help = rendered_help_text(&mut app, 1026, 1026);
+                let separator = app.glyphs.spaced_separator;
+                let hint = format!("[%:{}]", cache_metric.label(TuiLanguage::En));
+                assert!(
+                    help.contains(&format!("{separator}{hint}{separator}")),
+                    "{tab:?}: {help}"
+                );
+                assert!(
+                    !help.contains(&format!("{separator}{separator}{hint}")),
+                    "{tab:?}: {help}"
+                );
+            }
         }
     }
 

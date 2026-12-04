@@ -895,13 +895,19 @@ mod tests {
     /// cells rather than shipping a clipped header.
     #[test]
     fn header_labels_fit_their_budget_in_every_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for column in ALL {
                 assert_header_fits(
                     "projects/wide",
                     &format!("{column:?}"),
                     lang,
-                    column.header(lang, Default::default()),
+                    column.header(lang, cache_metric),
                     column.natural(),
                     column.sort_field().is_some(),
                 );
@@ -914,10 +920,17 @@ mod tests {
     /// very-narrow percentage layout, which has no `natural()` to check.
     #[test]
     fn rendered_headers_survive_every_language_at_every_width() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for width in 30u16..=200 {
                 let mut app = make_app(width);
                 app.settings.tui_language = lang;
+                app.settings.cache_metric = cache_metric;
                 app.data.projects = vec![project("tokscale", 12.3456, 1_736_000_000_000)];
                 let header = header_line(&mut app, width);
                 // Asked of the renderer's own solver, never restated here.
@@ -931,7 +944,7 @@ mod tests {
                     } else {
                         chosen
                             .iter()
-                            .map(|c| c.header(lang, Default::default()))
+                            .map(|c| c.header(lang, cache_metric))
                             .collect()
                     }
                 } else {

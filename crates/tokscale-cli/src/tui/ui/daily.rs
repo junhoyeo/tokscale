@@ -794,7 +794,7 @@ mod tests {
 
         for (mode, label, value) in [
             (CacheMetric::Multiplier, "Cache✕", "9.0x"),
-            (CacheMetric::HitRate, "Cache%", "90.0%"),
+            (CacheMetric::HitRate, "Cache%", "90.00%"),
         ] {
             app.settings.cache_metric = mode;
             let body = render_body(&mut app, 200, 12);
@@ -862,9 +862,15 @@ mod tests {
     }
 
     /// The rendered header row of the main table.
-    fn header_for(lang: TuiLanguage, width: u16, has_turn: bool) -> String {
+    fn header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        width: u16,
+        has_turn: bool,
+    ) -> String {
         let mut app = make_app(width);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         for day in &mut app.data.daily {
             day.turn_count = if has_turn { 3 } else { 0 };
         }
@@ -876,9 +882,15 @@ mod tests {
     }
 
     /// The rendered header row of the detail table.
-    fn detail_header_for(lang: TuiLanguage, group_by: &GroupBy, width: u16) -> String {
+    fn detail_header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        group_by: &GroupBy,
+        width: u16,
+    ) -> String {
         let mut app = make_app(width);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         *app.group_by.borrow_mut() = group_by.clone();
         let date = NaiveDate::from_ymd_opt(2026, 5, 29).unwrap();
         app.data.daily = vec![day_with_detail(date, 3.0)];
@@ -905,6 +917,12 @@ mod tests {
     /// renderer uses something else.
     #[test]
     fn no_header_overflows_its_budget_in_any_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for has_turn in [true, false] {
                 // Both date-column widths, since `compact_full_date` narrows it
@@ -913,7 +931,7 @@ mod tests {
                     assert_header_layout_fits(
                         &format!("daily/wide(turn={has_turn},date={date_col_width})"),
                         lang,
-                        &header_labels(lang, Default::default(), false, false, has_turn),
+                        &header_labels(lang, cache_metric, false, false, has_turn),
                         &header_widths(date_col_width, false, false, has_turn),
                         &sortable_flags(has_turn),
                     );
@@ -923,7 +941,7 @@ mod tests {
                 assert_header_layout_fits(
                     &format!("daily-detail/wide(group={group_by:?})"),
                     lang,
-                    &detail_header_labels(lang, Default::default(), group_by, false, false, true),
+                    &detail_header_labels(lang, cache_metric, group_by, false, false, true),
                     &detail_header_widths(false, false, true),
                     // Total and Cost carry the arrows in the detail table.
                     &[
@@ -934,7 +952,7 @@ mod tests {
                 assert_header_layout_fits(
                     &format!("daily-detail/wide-without-speed(group={group_by:?})"),
                     lang,
-                    &detail_header_labels(lang, Default::default(), group_by, false, false, false),
+                    &detail_header_labels(lang, cache_metric, group_by, false, false, false),
                     &detail_header_widths(false, false, false),
                     &[
                         false, false, false, false, false, false, false, false, false, false, true,
@@ -967,6 +985,12 @@ mod tests {
     /// solved, not a localization defect.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for has_turn in [true, false] {
             let widths = header_widths(12, false, false, has_turn);
             let needed = fixed_layout_width(&widths, 1).expect("wide layout is all Length");
@@ -976,8 +1000,8 @@ mod tests {
                     assert_headers_render_in_full(
                         &format!("daily(width={width},turn={has_turn})"),
                         lang,
-                        &header_for(lang, width, has_turn),
-                        &header_labels(lang, Default::default(), false, false, has_turn),
+                        &header_for(lang, cache_metric, width, has_turn),
+                        &header_labels(lang, cache_metric, false, false, has_turn),
                     );
                 }
             }
@@ -989,6 +1013,12 @@ mod tests {
     /// the fitting width is measured from the `Length`s plus Model's minimum.
     #[test]
     fn every_language_renders_its_full_detail_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_detail_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_detail_headers(cache_metric: CacheMetric) {
         let needed_for = |with_speed: bool| {
             let widths = detail_header_widths(false, false, with_speed);
             let fixed: u16 = widths
@@ -1018,10 +1048,10 @@ mod tests {
                     assert_headers_render_in_full(
                         &format!("daily-detail(width={width},group={group_by:?})"),
                         lang,
-                        &detail_header_for(lang, group_by, width),
+                        &detail_header_for(lang, cache_metric, group_by, width),
                         &detail_header_labels(
                             lang,
-                            Default::default(),
+                            cache_metric,
                             group_by,
                             false,
                             false,

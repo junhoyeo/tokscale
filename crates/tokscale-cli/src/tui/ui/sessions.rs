@@ -1437,6 +1437,12 @@ mod tests {
     /// instead of only at whichever width admits the column.
     #[test]
     fn header_labels_fit_their_budget_in_every_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for has_turn in [true, false] {
                 let ctx = wide_ctx(has_turn);
@@ -1448,7 +1454,7 @@ mod tests {
                         &format!("sessions/wide(turn={has_turn})"),
                         &format!("{column:?}"),
                         lang,
-                        column.header(lang, Default::default()),
+                        column.header(lang, cache_metric),
                         column.natural(&ctx),
                         column.sort_field().is_some(),
                     );
@@ -1466,6 +1472,12 @@ mod tests {
     /// cannot cover: those layouts are percentage-based and have no `natural()`.
     #[test]
     fn rendered_headers_survive_every_language_at_every_width() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for width in 40u16..=SWEEP_MAX {
                 for has_turn in [true, false] {
@@ -1485,6 +1497,7 @@ mod tests {
                         }
                         let mut app = app_with(width, vec![s]);
                         app.settings.tui_language = lang;
+                        app.settings.cache_metric = cache_metric;
                         app.sort_field = field;
                         app.sort_direction = direction;
                         let header = header_line(&mut app, width);
@@ -1505,7 +1518,7 @@ mod tests {
                                 .iter()
                                 .map(|c| {
                                     let indicator = c.sort_field().map(arrow).unwrap_or("");
-                                    format!("{}{}", c.header(lang, Default::default()), indicator)
+                                    format!("{}{}", c.header(lang, cache_metric), indicator)
                                 })
                                 .collect()
                         } else {

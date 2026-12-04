@@ -1002,6 +1002,7 @@ Tokscaleは設定ディレクトリの`settings.json`に設定を保存します
 | 設定 | タイプ | デフォルト | 説明 |
 |---------|------|---------|-------------|
 | `colorPalette` | string | `"blue"` | TUIカラーテーマ（green、halloween、teal、blue、pink、purple、orange、monochrome、ylgnbu、graphite、lagoon、dusk、tokyo-night、catppuccin、solarized、gruvbox、gruvbox-material、one-dark、terminal） |
+| `cacheMetric` | `"multiplier"` \| `"hitRate"` | `"multiplier"` | TUI のキャッシュ指標：再利用倍率または入力トークンのキャッシュヒット率。`%` で切り替え、選択を保存。 |
 | `includeUnusedModels` | boolean | `false` | レポートでゼロトークンのモデルを表示 |
 | `autoRefreshEnabled` | boolean | `false` | TUIの自動更新を有効化 |
 | `autoRefreshMs` | number | `60000` | 自動更新間隔（30000-3600000ms） |

@@ -853,11 +853,17 @@ mod tests {
     }
 
     /// The rendered header row of the Models table.
-    fn header_for(lang: TuiLanguage, width: u16, group_by: GroupBy) -> String {
+    fn header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        width: u16,
+        group_by: GroupBy,
+    ) -> String {
         use ratatui::{backend::TestBackend, Terminal};
 
         let mut app = make_table_app(width, group_by);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         let backend = TestBackend::new(width, 10);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -906,11 +912,17 @@ mod tests {
     /// widths because that column widens once the row has surplus cells.
     #[test]
     fn no_header_overflows_its_budget_in_any_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             assert_header_layout_fits(
                 "models/wide",
                 lang,
-                &header_labels(lang, Default::default(), false, false, &GroupBy::Model),
+                &header_labels(lang, cache_metric, false, false, &GroupBy::Model),
                 &header_widths(false, false, &GroupBy::Model, 200),
                 &WIDE_SORTABLE,
             );
@@ -921,7 +933,7 @@ mod tests {
                     assert_header_layout_fits(
                         &format!("models/wide-label-column(inner={inner},group={group_by:?})"),
                         lang,
-                        &header_labels(lang, Default::default(), false, false, &group_by),
+                        &header_labels(lang, cache_metric, false, false, &group_by),
                         &header_widths(false, false, &group_by, inner),
                         &WIDE_SORTABLE,
                     );
@@ -937,6 +949,12 @@ mod tests {
     /// this tab never solved, not a localization defect.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for group_by in [
             GroupBy::Model,
             GroupBy::WorkspaceModel,
@@ -960,8 +978,8 @@ mod tests {
                     assert_headers_render_in_full(
                         &format!("models(width={width},group={group_by:?})"),
                         lang,
-                        &header_for(lang, width, group_by.clone()),
-                        &header_labels(lang, Default::default(), false, false, &group_by),
+                        &header_for(lang, cache_metric, width, group_by.clone()),
+                        &header_labels(lang, cache_metric, false, false, &group_by),
                     );
                 }
             }

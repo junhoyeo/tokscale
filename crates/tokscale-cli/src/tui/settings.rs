@@ -1127,6 +1127,45 @@ mod tests {
     }
 
     #[test]
+    fn cache_metric_defaults_and_round_trips() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.cache_metric, CacheMetric::Multiplier);
+
+        for (value, metric) in [
+            ("multiplier", CacheMetric::Multiplier),
+            ("hitRate", CacheMetric::HitRate),
+        ] {
+            let settings: Settings =
+                serde_json::from_value(serde_json::json!({"cacheMetric": value})).unwrap();
+            assert_eq!(settings.cache_metric, metric);
+            assert_eq!(
+                serde_json::to_value(&settings).unwrap()["cacheMetric"],
+                serde_json::json!(value)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_cache_metric_preserves_other_settings() {
+        for malformed in [
+            serde_json::json!("unknown"),
+            serde_json::json!(17),
+            serde_json::Value::Null,
+            serde_json::json!({"mode": "hitRate"}),
+        ] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "cacheMetric": malformed,
+                "colorPalette": "halloween",
+                "minutelyTabEnabled": true
+            }))
+            .unwrap();
+            assert_eq!(settings.cache_metric, CacheMetric::Multiplier);
+            assert_eq!(settings.color_palette, "halloween");
+            assert!(settings.minutely_tab_enabled);
+        }
+    }
+
+    #[test]
     fn settings_glyphs_defaults_to_auto_when_missing() {
         let parsed: Settings = serde_json::from_str(r#"{"colorPalette":"blue"}"#).unwrap();
         assert_eq!(parsed.glyphs, GlyphMode::Auto);
