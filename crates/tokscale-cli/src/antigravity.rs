@@ -1360,8 +1360,16 @@ fn detect_unix_process_candidates() -> Result<Vec<ProcessCandidate>> {
             continue;
         }
 
-        let Some(csrf_token) = extract_csrf_token(&command) else {
-            continue;
+        // Antigravity IDE 2.38+ hub language servers receive their CSRF token
+        // on stdin (`--read_host_bridge_token_from_stdin`) instead of argv, so
+        // argv extraction alone finds no token and the server is skipped.
+        // Fall back to the token recorded in the candidate's own environment.
+        let csrf_token = match extract_csrf_token(&command) {
+            Some(token) => token,
+            None => match process_env_csrf_token(pid) {
+                Some(token) => token,
+                None => continue,
+            },
         };
         let declared_port = extract_declared_port(&command);
 
@@ -1528,6 +1536,35 @@ fn extract_csrf_token(command: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Reads a CSRF token from a candidate process environment on Linux.
+///
+/// The hub language server keeps the token that answers its loopback RPC in
+/// `ANTIGRAVITY_SERVER_CSRF_TOKEN`; `agy`-spawned agent shells also carry
+/// `ANTIGRAVITY_CSRF_TOKEN`. The value is validated with the same rules as an
+/// argv token so unrelated environment content cannot pose as a candidate.
+#[cfg(target_os = "linux")]
+fn process_env_csrf_token(pid: u32) -> Option<String> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    for name in ["ANTIGRAVITY_SERVER_CSRF_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"] {
+        let prefix = format!("{name}=");
+        let token = environ
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_string));
+        if let Some(token) = token {
+            if token.len() >= 32 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_env_csrf_token(_pid: u32) -> Option<String> {
+    None
 }
 
 fn extract_declared_port(command: &str) -> Option<u16> {
@@ -3884,6 +3921,42 @@ mod tests {
             None,
             r"notepad.exe file.txt"
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_reads_candidate_environment() {
+        use std::process::Command;
+        let sleeper = Command::new("sleep")
+            .arg("30")
+            .env("ANTIGRAVITY_SERVER_CSRF_TOKEN", "48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+            .spawn()
+            .expect("spawn sleeper");
+        let pid = sleeper.id();
+        let _guard = KillOnDrop(sleeper);
+
+        // /proc/<pid>/environ can read back empty until the child's exec
+        // settles after posix_spawn, so poll briefly like a real sync would
+        // across refreshes instead of asserting on the first instant.
+        let mut token = process_env_csrf_token(pid);
+        for _ in 0..50 {
+            if token.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            token = process_env_csrf_token(pid);
+        }
+        assert_eq!(token.as_deref(), Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785"));
+    }
+
+    #[cfg(target_os = "linux")]
+    struct KillOnDrop(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+        }
     }
 
     #[test]
