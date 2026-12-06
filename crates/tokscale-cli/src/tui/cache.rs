@@ -109,6 +109,10 @@ struct CachedTUIData {
     /// Cloud was not enabled for this aggregate.
     #[serde(default)]
     devin_cloud_scope_identity: Option<String>,
+    /// Credential/cache scope used for Factory Cloud totals. `None` when Factory
+    /// Cloud was not enabled for this aggregate.
+    #[serde(default)]
+    factory_cloud_scope_identity: Option<String>,
     timestamp: u64,
     enabled_clients: Vec<String>,
     #[serde(default)]
@@ -786,6 +790,12 @@ fn devin_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option
         .then(|| {
             let usage = crate::devin_cloud::get_devin_cloud_cache_dir().join("usage.json");
             tokscale_core::sessions::devin_cloud::report_scope_identity(&usage)
+fn factory_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String> {
+    enabled_clients
+        .contains(&ClientFilter::FactoryCloud)
+        .then(|| {
+            let usage = crate::factory_cloud::get_factory_cloud_cache_dir().join("usage.json");
+            tokscale_core::sessions::factory_cloud::report_scope_identity(&usage)
         })
 }
 
@@ -834,6 +844,7 @@ fn classify_cached_payload(
             != tokscale_core::sessions::codex::max_codex_archive_bytes()
         || cached.capy_scope_identity != capy_scope_identity(enabled_clients)
         || cached.devin_cloud_scope_identity != devin_cloud_scope_identity(enabled_clients)
+        || cached.factory_cloud_scope_identity != factory_cloud_scope_identity(enabled_clients)
     {
         return CacheResult::Miss;
     }
@@ -1005,6 +1016,7 @@ pub fn save_cached_data(
         codex_max_decoded_bytes: tokscale_core::sessions::codex::max_codex_archive_bytes(),
         capy_scope_identity: capy_scope_identity(enabled_clients),
         devin_cloud_scope_identity: devin_cloud_scope_identity(enabled_clients),
+        factory_cloud_scope_identity: factory_cloud_scope_identity(enabled_clients),
         timestamp,
         enabled_clients: clients_vec,
         include_synthetic,
