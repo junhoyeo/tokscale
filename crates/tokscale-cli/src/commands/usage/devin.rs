@@ -1,0 +1,239 @@
+//! Devin subscription quota card.
+//!
+//! Devin's public v3 consumption APIs are Enterprise-only, but the same
+//! Connect RPC status endpoint used by the Devin CLI/Desktop app exposes the
+//! signed-in user's self-serve quota. This reads only local CLI credentials or
+//! a user-supplied API key; it does not scrape the web app or convert ACU /
+//! credit balances into tokens.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::{UsageMetric, UsageOutput};
+
+const STATUS_URL: &str =
+    "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+struct DevinCredentials {
+    key: String,
+    source: &'static str,
+}
+
+#[derive(Debug, Deserialize)]
+struct CliCredentials {
+    windsurf_api_key: Option<String>,
+}
+
+fn env_credentials() -> Option<DevinCredentials> {
+    for (name, source) in [
+        ("DEVIN_API_KEY", "DEVIN_API_KEY"),
+        ("DEVIN_WINDSURF_API_KEY", "DEVIN_WINDSURF_API_KEY"),
+    ] {
+        if let Some(key) = std::env::var(name)
+            .ok()
+            .map(|key| key.trim().to_string())
+            .filter(|key| !key.is_empty())
+        {
+            return Some(DevinCredentials { key, source });
+        }
+    }
+    None
+}
+
+fn cli_credentials_path() -> Option<PathBuf> {
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        return Some(PathBuf::from(data_home).join("devin/credentials.toml"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(app_data).join("devin/credentials.toml"));
+    }
+    crate::paths::home_dir().map(|home| home.join(".local/share/devin/credentials.toml"))
+}
+
+fn cli_credentials() -> Option<DevinCredentials> {
+    let path = cli_credentials_path()?;
+    let content = std::fs::read_to_string(path).ok()?;
+    let parsed: CliCredentials = toml::from_str(&content).ok()?;
+    parsed
+        .windsurf_api_key
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .map(|key| DevinCredentials {
+            key,
+            source: "devin-cli",
+        })
+}
+
+fn credentials() -> Option<DevinCredentials> {
+    env_credentials().or_else(cli_credentials)
+}
+
+pub fn has_credentials() -> bool {
+    credentials().is_some()
+}
+
+fn number(value: Option<&Value>) -> Option<f64> {
+    value.and_then(|value| {
+        value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse::<f64>().ok())
+    })
+}
+
+fn reset_at(value: Option<&Value>) -> Option<String> {
+    let seconds = number(value)? as i64;
+    chrono::DateTime::from_timestamp(seconds, 0).map(|time| time.to_rfc3339())
+}
+
+fn quota_metric(
+    label: &str,
+    remaining: Option<f64>,
+    resets_at: Option<String>,
+) -> Option<UsageMetric> {
+    let remaining_percent = remaining?.clamp(0.0, 100.0);
+    Some(UsageMetric {
+        label: label.into(),
+        used_percent: 100.0 - remaining_percent,
+        remaining_percent,
+        remaining_label: None,
+        resets_at,
+    })
+}
+
+fn parse_status(body: &Value, credential_source: &str) -> Result<UsageOutput> {
+    let user = body
+        .get("userStatus")
+        .context("Devin status response is missing userStatus")?;
+    let plan = user.get("planStatus").unwrap_or(&Value::Null);
+    let plan_info = plan.get("planInfo").unwrap_or(&Value::Null);
+    let hide_daily = plan_info
+        .get("hideDailyQuota")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut metrics = Vec::new();
+    if !hide_daily {
+        if let Some(metric) = quota_metric(
+            "Daily",
+            number(plan.get("dailyQuotaRemainingPercent")),
+            reset_at(plan.get("dailyQuotaResetAtUnix")),
+        ) {
+            metrics.push(metric);
+        }
+    }
+    if let Some(metric) = quota_metric(
+        "Weekly",
+        number(plan.get("weeklyQuotaRemainingPercent")),
+        reset_at(plan.get("weeklyQuotaResetAtUnix")),
+    ) {
+        metrics.push(metric);
+    }
+    if metrics.is_empty() {
+        anyhow::bail!("Devin status response did not include quota usage");
+    }
+
+    Ok(UsageOutput {
+        provider: "Devin".to_string(),
+        account: None,
+        credential_source: Some(credential_source.to_string()),
+        plan: plan_info
+            .get("planName")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        email: user
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        metrics,
+        reset_credits: None,
+        credit_status: None,
+        spend_control: None,
+        freshness: None,
+    })
+}
+
+async fn fetch_status(credentials: &DevinCredentials) -> Result<Value> {
+    let client = tokscale_core::http::client_builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("failed to build Devin HTTP client")?;
+    let response = client
+        .post(STATUS_URL)
+        .header("Connect-Protocol-Version", "1")
+        .json(&serde_json::json!({
+            "metadata": {
+                "apiKey": credentials.key,
+                "ideName": "devin",
+                "ideVersion": "1.108.2",
+                "extensionName": "devin",
+                "extensionVersion": "1.108.2",
+                "locale": "en"
+            }
+        }))
+        .send()
+        .await
+        .context("Devin quota status request failed")?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        anyhow::bail!("Devin rejected the credential (HTTP {status}); run `devin auth login` or update DEVIN_API_KEY");
+    }
+    if !status.is_success() {
+        anyhow::bail!("Devin quota status request failed (HTTP {status})");
+    }
+    response
+        .json::<Value>()
+        .await
+        .context("Devin quota status returned invalid JSON")
+}
+
+pub fn fetch() -> Result<UsageOutput> {
+    let credentials = credentials()
+        .context("No Devin credential found. Run `devin auth login` or set DEVIN_API_KEY.")?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let body = runtime.block_on(fetch_status(&credentials))?;
+    parse_status(&body, credentials.source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_max_weekly_quota() {
+        let body = serde_json::json!({
+            "userStatus": {
+                "email": "user@example.com",
+                "planStatus": {
+                    "planInfo": {"planName": "Max", "hideDailyQuota": true},
+                    "dailyQuotaRemainingPercent": 100,
+                    "weeklyQuotaRemainingPercent": 85,
+                    "weeklyQuotaResetAtUnix": "1797148800"
+                }
+            }
+        });
+        let output = parse_status(&body, "test").unwrap();
+        assert_eq!(output.plan.as_deref(), Some("Max"));
+        assert_eq!(output.email.as_deref(), Some("user@example.com"));
+        assert_eq!(output.metrics.len(), 1);
+        assert_eq!(output.metrics[0].label, "Weekly");
+        assert_eq!(output.metrics[0].remaining_percent, 85.0);
+        assert_eq!(output.metrics[0].used_percent, 15.0);
+        assert!(output.metrics[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn includes_daily_quota_when_visible() {
+        let body = serde_json::json!({
+            "userStatus": {"planStatus": {"planInfo": {"hideDailyQuota": false}, "dailyQuotaRemainingPercent": 40, "weeklyQuotaRemainingPercent": 80}}
+        });
+        let output = parse_status(&body, "test").unwrap();
+        assert_eq!(output.metrics.len(), 2);
+        assert_eq!(output.metrics[0].label, "Daily");
+    }
+}
