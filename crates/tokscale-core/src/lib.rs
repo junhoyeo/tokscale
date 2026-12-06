@@ -5371,6 +5371,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // Multiple paths can be configured through scanner extra roots, so parse
     // and dedupe all of them instead of silently ignoring non-default stores.
     let mut devin_sqlite_session_ids: HashSet<String> = HashSet::new();
+    let mut devin_local_session_ids: HashSet<String> = HashSet::new();
     if include_devin_cli {
         // Process legacy SQLite databases ahead of JSONL session logs so any
         // cross-store request_id overlap resolves deterministically in favor
@@ -5437,6 +5438,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let mut devin_cli_proof = RecountProofBuilder::default();
         for (outcome, _, is_sqlite) in devin_cli_outcomes {
             for message in outcome.messages {
+                devin_local_session_ids.insert(message.session_id.to_string());
                 if !is_sqlite
                     && sessions::devin::session_log_row_is_reported_by_desktop(
                         &desktop_last_usage,
@@ -5479,16 +5481,39 @@ fn parse_all_messages_streaming<S: MessageSink>(
 
     for outcome in devin_desktop_outcomes {
         if include_devin_desktop {
-            all_messages.extend(
-                outcome.messages.into_iter().filter(|message| {
-                    !devin_sqlite_session_ids.contains(message.session_id.as_str())
-                }),
-            );
+            all_messages.extend(outcome.messages.into_iter().filter(|message| {
+                devin_local_session_ids.insert(message.session_id.to_string());
+                !devin_sqlite_session_ids.contains(message.session_id.as_str())
+            }));
         }
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
     }
+
+    // Devin Cloud analytics can include sessions that also have authoritative
+    // local CLI/Desktop logs. Local per-request rows win; cloud aggregate rows
+    // fill in sessions that exist only in Devin Cloud.
+    let devin_cloud_start = all_messages.len();
+    parse_cached_lane_deduped_with_fingerprint(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::DevinCloud,
+        sessions::devin_cloud::usage_cache_is_eligible,
+        message_cache::SourceFingerprint::check_path_samples_only,
+        sessions::devin_cloud::parse_devin_cloud_file,
+    );
+    if !devin_local_session_ids.is_empty() && all_messages.len() > devin_cloud_start {
+        let cloud_messages = all_messages.split_off(devin_cloud_start);
+        all_messages.extend(cloud_messages.into_iter().filter(|message| {
+            message.client.as_str() != "devin-cloud"
+                || !devin_local_session_ids.contains(message.session_id.as_str())
+        }));
+    }
+
     for db_path in scan_result.zed_db_paths() {
         let mut outcome = load_or_parse_sqlite_source(
             message_cache::CacheIdentity::for_client(ClientId::Zed),
@@ -9308,6 +9333,7 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .iter()
         .map(|message| message.session_id.clone())
         .collect();
+    let mut devin_local_session_ids: HashSet<SharedStr> = sqlite_session_ids.clone();
     let desktop_last_usage = sessions::devin::desktop_last_usage_by_session(
         devin_desktop_messages_raw
             .iter()
@@ -9329,6 +9355,9 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
                         )
                     }),
             )
+            .inspect(|message| {
+                devin_local_session_ids.insert(message.session_id.clone());
+            })
             .filter(|message| should_keep_deduped_message(&mut devin_cli_seen, message))
             .collect()
     } else {
@@ -9347,6 +9376,9 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .sum();
     let devin_desktop_messages: Vec<UnifiedMessage> = devin_desktop_messages_raw
         .into_iter()
+        .inspect(|message| {
+            devin_local_session_ids.insert(message.session_id.clone());
+        })
         .filter(|message| !sqlite_session_ids.contains(&message.session_id))
         .collect();
 
@@ -9367,6 +9399,22 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::DevinDesktop, devin_desktop_count);
     messages.extend(devin_cli_parsed);
     messages.extend(devin_desktop_parsed);
+
+    let devin_cloud_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::DevinCloud)
+        .par_iter()
+        .flat_map(|path| sessions::devin_cloud::parse_devin_cloud_file(path))
+        .filter(|message| !devin_local_session_ids.contains(&message.session_id))
+        .collect();
+    let mut devin_cloud_seen: HashSet<String> = HashSet::new();
+    let devin_cloud_msgs: Vec<ParsedMessage> = devin_cloud_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut devin_cloud_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let devin_cloud_count = summed_parsed_message_count(&devin_cloud_msgs);
+    counts.set(ClientId::DevinCloud, devin_cloud_count);
+    messages.extend(devin_cloud_msgs);
 
     let codebuddy_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::CodeBuddy)

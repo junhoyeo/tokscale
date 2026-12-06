@@ -2570,6 +2570,7 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Raven => 3,
         // v2 preserves explicit local zero costs and keys rows by full record and occurrence.
         ClientId::Empryo => 2,
+        ClientId::DevinCloud => 1,
         // Shared-family members are versioned by `SHARED_PARSER_FAMILIES`
         // through the roster lookup at the top of this function. Listing
         // them here keeps the match exhaustive at compile time; reaching

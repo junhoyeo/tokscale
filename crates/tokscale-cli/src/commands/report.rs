@@ -42,6 +42,16 @@ fn should_auto_sync_capy_for_report(home_dir: &Option<String>, client: &Option<S
     home_dir.is_none() && client.as_deref().is_none_or(|client| client == "capy")
 }
 
+fn should_auto_sync_devin_cloud_for_report(
+    home_dir: &Option<String>,
+    client: &Option<String>,
+) -> bool {
+    home_dir.is_none()
+        && client
+            .as_deref()
+            .is_none_or(|client| client == "devin-cloud")
+}
+
 pub fn run_report(opts: ReportOptions) -> Result<()> {
     if should_auto_sync_amp_for_report(&opts.home_dir, &opts.client) {
         if let Some(warning) = crate::amp::auto_sync() {
@@ -50,6 +60,11 @@ pub fn run_report(opts: ReportOptions) -> Result<()> {
     }
     if should_auto_sync_capy_for_report(&opts.home_dir, &opts.client) {
         if let Some(warning) = crate::capy::auto_sync_for_local_report() {
+            eprintln!("{warning}");
+        }
+    }
+    if should_auto_sync_devin_cloud_for_report(&opts.home_dir, &opts.client) {
+        if let Some(warning) = crate::devin_cloud::auto_sync_for_local_report() {
             eprintln!("{warning}");
         }
     }
