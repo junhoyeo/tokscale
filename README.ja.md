@@ -910,7 +910,7 @@ TUI では **Usage** タブに移動するとサブスクリプションデー�
 | **Z.ai** | API キー（環境変数） | トークン上限、Web 検索 | `ZAI_API_KEY` または `GLM_API_KEY` を設定 |
 | **Amp** | API キー（`~/.local/share/amp/secrets.json`） | 無料枠残高、クレジット | `amp` を実行してログイン |
 | **GitHub Copilot** | GitHub トークン（keychain または `~/.config/gh/hosts.yml`） | プレミアムインタラクション、チャットクォータ | `gh auth login` を実行 |
-| **Devin** | Devin CLI 資格情報または API キー | Daily/Weekly セルフサービスクォータ | `devin auth login` を実行するか、`DEVIN_API_KEY` を設定 |
+| **Devin** | Devin CLI 資格情報または personal access token | Daily/Weekly セルフサービスクォータ | `devin auth login` を実行するか、Settings → Devin API → PATs → Create token で PAT を作成して `DEVIN_API_KEY` を設定 |
 | **Grok Build** | OAuth（`~/.grok/auth.json`） | クレジット、サブスクリプションプラン | `grok login` を実行 |
 | **Kimi** | OAuth（`~/.kimi/credentials/kimi-code.json`） | Session、Weekly クォータ | `kimi` を実行してログイン |
 | **MiniMax** | API キー（環境変数） | モデルごとのプロンプトクォータ | `MINIMAX_API_KEY` または `MINIMAX_API_TOKEN` を設定 |
