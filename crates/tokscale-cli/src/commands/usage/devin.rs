@@ -127,9 +127,13 @@ fn parse_status(body: &Value, credential_source: &str) -> Result<UsageOutput> {
             metrics.push(metric);
         }
     }
+    // Some responses omit the weekly field on plans with only a weekly cap;
+    // their daily field still carries the visible weekly percentage.
+    let weekly_remaining = number(plan.get("weeklyQuotaRemainingPercent"))
+        .or_else(|| hide_daily.then(|| number(plan.get("dailyQuotaRemainingPercent")))?);
     if let Some(metric) = quota_metric(
         "Weekly",
-        number(plan.get("weeklyQuotaRemainingPercent")),
+        weekly_remaining,
         reset_at(plan.get("weeklyQuotaResetAtUnix")),
     ) {
         metrics.push(metric);
@@ -225,6 +229,17 @@ mod tests {
         assert_eq!(output.metrics[0].remaining_percent, 85.0);
         assert_eq!(output.metrics[0].used_percent, 15.0);
         assert!(output.metrics[0].resets_at.is_some());
+    }
+
+    #[test]
+    fn falls_back_to_daily_field_for_weekly_only_plans() {
+        let body = serde_json::json!({
+            "userStatus": {"planStatus": {"planInfo": {"hideDailyQuota": true}, "dailyQuotaRemainingPercent": 70}}
+        });
+        let output = parse_status(&body, "test").unwrap();
+        assert_eq!(output.metrics.len(), 1);
+        assert_eq!(output.metrics[0].label, "Weekly");
+        assert_eq!(output.metrics[0].remaining_percent, 70.0);
     }
 
     #[test]
