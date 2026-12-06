@@ -907,7 +907,7 @@ TUI에서는 **Usage** 탭으로 이동해 구독 데이터를 확인하세요. 
 | **Z.ai** | API 키 (환경 변수) | 토큰 한도, 웹 검색 | `ZAI_API_KEY` 또는 `GLM_API_KEY` 설정 |
 | **Amp** | API 키 (`~/.local/share/amp/secrets.json`) | 무료 티어 잔액, 크레딧 | `amp`를 실행해 로그인 |
 | **GitHub Copilot** | GitHub 토큰 (keychain 또는 `~/.config/gh/hosts.yml`) | 프리미엄 상호작용, 채팅 할당량 | `gh auth login` 실행 |
-| **Factory** | API 키(`FACTORY_API_KEY` 또는 Droid 인증) | Standard/Core 5시간, Weekly, Monthly rate-limit 윈도우 | `FACTORY_API_KEY`를 설정하거나 Droid에 로그인 |
+| **Factory** | API 키(`FACTORY_API_KEY` 또는 Droid 인증) | Standard/Core 5시간, Weekly, Monthly rate-limit 윈도우 | Factory Settings → API keys에서 키를 생성해 `FACTORY_API_KEY`를 설정하거나 Droid에 로그인 |
 | **Grok Build** | OAuth (`~/.grok/auth.json`) | 크레딧, 구독 플랜 | `grok login` 실행 |
 | **Kimi** | OAuth (`~/.kimi/credentials/kimi-code.json`) | 세션, 주간 할당량 | `kimi`를 실행해 로그인 |
 | **MiniMax** | API 키 (환경 변수) | 모델별 프롬프트 할당량 | `MINIMAX_API_KEY` 또는 `MINIMAX_API_TOKEN` 설정 |

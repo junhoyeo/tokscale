@@ -910,7 +910,7 @@ TUI では **Usage** タブに移動するとサブスクリプションデー�
 | **Z.ai** | API キー（環境変数） | トークン上限、Web 検索 | `ZAI_API_KEY` または `GLM_API_KEY` を設定 |
 | **Amp** | API キー（`~/.local/share/amp/secrets.json`） | 無料枠残高、クレジット | `amp` を実行してログイン |
 | **GitHub Copilot** | GitHub トークン（keychain または `~/.config/gh/hosts.yml`） | プレミアムインタラクション、チャットクォータ | `gh auth login` を実行 |
-| **Factory** | API キー（`FACTORY_API_KEY` または Droid 認証） | Standard/Core の5時間、Weekly、Monthly レート制限ウィンドウ | `FACTORY_API_KEY` を設定するか、Droid にサインイン |
+| **Factory** | API キー（`FACTORY_API_KEY` または Droid 認証） | Standard/Core の5時間、Weekly、Monthly レート制限ウィンドウ | Factory Settings → API keys でキーを作成して `FACTORY_API_KEY` を設定するか、Droid にサインイン |
 | **Grok Build** | OAuth（`~/.grok/auth.json`） | クレジット、サブスクリプションプラン | `grok login` を実行 |
 | **Kimi** | OAuth（`~/.kimi/credentials/kimi-code.json`） | Session、Weekly クォータ | `kimi` を実行してログイン |
 | **MiniMax** | API キー（環境変数） | モデルごとのプロンプトクォータ | `MINIMAX_API_KEY` または `MINIMAX_API_TOKEN` を設定 |

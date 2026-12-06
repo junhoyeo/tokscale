@@ -909,7 +909,7 @@ tokscale usage --light
 | **Z.ai** | API key（环境变量） | Token 限额、Web Searches | 设置 `ZAI_API_KEY` 或 `GLM_API_KEY` |
 | **Amp** | API key（`~/.local/share/amp/secrets.json`） | 免费额度余额、Credits | 运行 `amp` 登录 |
 | **GitHub Copilot** | GitHub token（钥匙串或 `~/.config/gh/hosts.yml`） | Premium interactions、Chat 配额 | 运行 `gh auth login` |
-| **Factory** | API key（`FACTORY_API_KEY` 或 Droid 认证） | Standard/Core 5 小时、Weekly、Monthly 速率限制窗口 | 设置 `FACTORY_API_KEY`，或登录 Droid |
+| **Factory** | API key（`FACTORY_API_KEY` 或 Droid 认证） | Standard/Core 5 小时、Weekly、Monthly 速率限制窗口 | 在 Factory Settings → API keys 创建 key 并设置 `FACTORY_API_KEY`，或登录 Droid |
 | **Grok Build** | OAuth（`~/.grok/auth.json`） | Credits、订阅套餐 | 运行 `grok login` |
 | **Kimi** | OAuth（`~/.kimi/credentials/kimi-code.json`） | Session、Weekly 配额 | 运行 `kimi` 登录 |
 | **MiniMax** | API key（环境变量） | 各模型的 Prompt 配额 | 设置 `MINIMAX_API_KEY` 或 `MINIMAX_API_TOKEN` |
