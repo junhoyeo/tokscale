@@ -6,6 +6,7 @@ mod claude;
 pub mod codex;
 mod copilot;
 mod cursor;
+mod factory;
 mod grok;
 pub mod helpers;
 mod kimi;
@@ -481,6 +482,12 @@ fn usage_providers(codex_fetch: Fetch) -> Vec<UsageProvider> {
             "Cursor",
             cursor::has_credentials,
             Fetch::Single(cursor::fetch),
+        ),
+        (
+            "factory",
+            "Factory",
+            factory::has_credentials,
+            Fetch::Single(factory::fetch),
         ),
         (
             "grok-bot",
