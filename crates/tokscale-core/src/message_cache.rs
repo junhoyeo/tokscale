@@ -1996,7 +1996,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // +1 more: billed operations, as for Pi.
             // +1 more: Omp requires verified stopReason completion before
             // emitting response dedup keys eligible for Magpie attribution (#1585).
-            (ClientId::Omp, 3),
+            // +1 more: Omp subagents carry the agent named on `session_init`.
+            (ClientId::Omp, 4),
             // +1: capture provider-reported ChatGPT subscription reply costs.
             // +1 more: also capture them under Pi's `openai-codex` provider id.
             // +1 more: treat a zero subscription reply cost with billed tokens as missing.
@@ -7961,7 +7962,7 @@ mod tests {
             let expected_diff = match client {
                 ClientId::Pi => 7,
                 ClientId::Senpi => 6,
-                ClientId::Omp => 4,
+                ClientId::Omp => 5,
                 _ => 3,
             };
             assert_eq!(
@@ -8012,7 +8013,7 @@ mod tests {
             let expected_diff = match client {
                 ClientId::Pi => 5,
                 ClientId::Senpi => 4,
-                ClientId::Omp => 2,
+                ClientId::Omp => 3,
                 _ => 1,
             };
             assert_eq!(
@@ -8063,7 +8064,7 @@ mod tests {
             let expected_diff = match client {
                 ClientId::Pi => 6,
                 ClientId::Senpi => 5,
-                ClientId::Omp => 3,
+                ClientId::Omp => 4,
                 _ => 2,
             };
             assert_eq!(
@@ -8108,7 +8109,7 @@ mod tests {
         );
         let fingerprint = SourceFingerprint::from_path(source.path()).unwrap();
         let current = CacheIdentity::for_client(ClientId::Omp);
-        assert_eq!(current.parser_version, 8);
+        assert_eq!(current.parser_version, 9);
         let previous = CacheIdentity {
             namespace: current.namespace,
             parser_version: 7,
@@ -10696,7 +10697,7 @@ mod tests {
                 &[
                     (ClientId::Pi, 7),
                     (ClientId::Kimchi, 2),
-                    (ClientId::Omp, 3),
+                    (ClientId::Omp, 4),
                     (ClientId::Senpi, 5),
                     (ClientId::Proma, 0),
                     (ClientId::PrimeAgent, 4),
