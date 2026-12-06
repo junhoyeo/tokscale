@@ -1243,6 +1243,20 @@ define_clients!(
         headless: false,
         parse_local: true,
         submit_default: true
+    },
+    // Factory's managed cloud does not expose raw model tokens. Enterprise
+    // organizations can sync BYOK token totals from Factory's Analytics API;
+    // managed-inference credits are deliberately not converted into tokens.
+    FactoryCloud = 64 => {
+        id: "factory-cloud",
+        display: "Factory Cloud",
+        logo: None,
+        root: PathRoot::Config,
+        relative: "factory-cloud-cache",
+        pattern: "usage*.json",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 

@@ -2540,6 +2540,7 @@ mod tests {
             "Capy",
             "Raven",
             "Empryo",
+            "Factory Cloud",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);

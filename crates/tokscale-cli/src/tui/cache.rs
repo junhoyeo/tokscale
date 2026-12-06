@@ -105,6 +105,10 @@ struct CachedTUIData {
     /// enabled for this aggregate.
     #[serde(default)]
     capy_scope_identity: Option<String>,
+    /// Credential/cache scope used for Factory Cloud totals. `None` when Devin
+    /// Cloud was not enabled for this aggregate.
+    #[serde(default)]
+    factory_cloud_scope_identity: Option<String>,
     timestamp: u64,
     enabled_clients: Vec<String>,
     #[serde(default)]
@@ -792,6 +796,15 @@ fn capy_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String
     })
 }
 
+fn factory_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String> {
+    enabled_clients
+        .contains(&ClientFilter::FactoryCloud)
+        .then(|| {
+            let usage = crate::factory_cloud::get_factory_cloud_cache_dir().join("usage.json");
+            tokscale_core::sessions::factory_cloud::report_scope_identity(&usage)
+        })
+}
+
 /// Load cached TUI data from disk with a single read/parse.
 /// Returns Fresh/Stale/Miss so the caller can decide whether to
 /// display cached data immediately and/or trigger a background refresh.
@@ -836,6 +849,7 @@ fn classify_cached_payload(
         || cached.codex_max_decoded_bytes
             != tokscale_core::sessions::codex::max_codex_archive_bytes()
         || cached.capy_scope_identity != capy_scope_identity(enabled_clients)
+        || cached.factory_cloud_scope_identity != factory_cloud_scope_identity(enabled_clients)
     {
         return CacheResult::Miss;
     }
@@ -1006,6 +1020,7 @@ pub fn save_cached_data(
         parser_generation: tokscale_core::parser_generation(),
         codex_max_decoded_bytes: tokscale_core::sessions::codex::max_codex_archive_bytes(),
         capy_scope_identity: capy_scope_identity(enabled_clients),
+        factory_cloud_scope_identity: factory_cloud_scope_identity(enabled_clients),
         timestamp,
         enabled_clients: clients_vec,
         include_synthetic,
@@ -1091,6 +1106,7 @@ mod tests {
         home: Option<OsString>,
         config_dir: Option<OsString>,
         capy_api_key: Option<OsString>,
+        devin_api_key: Option<OsString>,
     }
 
     impl CacheEnv {
@@ -1099,6 +1115,7 @@ mod tests {
                 home: env::var_os("HOME"),
                 config_dir: env::var_os("TOKSCALE_CONFIG_DIR"),
                 capy_api_key: env::var_os("CAPY_API_KEY"),
+                devin_api_key: env::var_os("DEVIN_API_KEY"),
             }
         }
 
@@ -1108,6 +1125,7 @@ mod tests {
                 env::set_var("HOME", root);
                 env::set_var("TOKSCALE_CONFIG_DIR", root.join("config"));
                 env::remove_var("CAPY_API_KEY");
+                env::remove_var("DEVIN_API_KEY");
             }
             saved
         }
@@ -1127,6 +1145,10 @@ mod tests {
                 match &self.capy_api_key {
                     Some(value) => env::set_var("CAPY_API_KEY", value),
                     None => env::remove_var("CAPY_API_KEY"),
+                }
+                match &self.devin_api_key {
+                    Some(value) => env::set_var("DEVIN_API_KEY", value),
+                    None => env::remove_var("DEVIN_API_KEY"),
                 }
             }
         }

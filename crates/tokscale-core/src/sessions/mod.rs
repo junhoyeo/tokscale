@@ -27,6 +27,7 @@ pub mod devin;
 pub mod droid;
 pub mod dsh;
 pub mod empryo;
+pub mod factory_cloud;
 pub mod freebuff;
 pub mod fx;
 pub mod gemini;
@@ -608,7 +609,8 @@ impl UnifiedMessage {
             // hour or day bucket of a thread's requests, so the same holds.
             multi_call_aggregate: self.gemini_stats_aggregate
                 || (self.client == "grok" && self.message_count > 1)
-                || self.client == "capy",
+                || self.client == "capy"
+                || self.client == "factory-cloud",
         }
     }
 
