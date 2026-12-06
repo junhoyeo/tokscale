@@ -925,12 +925,42 @@ fn join_native_path(root: &std::path::Path, relative: &str) -> std::path::PathBu
     path
 }
 
+/// Discover Antigravity CLI conversations held in T3 Code's isolated
+/// per-provider homes.
+///
+/// The standard client location derives from `GEMINI_CLI_HOME`, but T3 starts
+/// differently named providers with their own roots. Restrict discovery to the
+/// single provider-home level and its known conversations directory, rather
+/// than recursing through the much larger brain/transcript trees underneath.
+fn discover_t3_antigravity_cli_conversation_roots(home_dir: &str) -> Vec<PathBuf> {
+    let providers_dir = join_native_path(Path::new(home_dir), ".t3/userdata/providers/antigravity");
+    let Ok(providers) = std::fs::read_dir(providers_dir) else {
+        return Vec::new();
+    };
+    let mut roots = providers
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().join("antigravity-acp/conversations"))
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    roots.sort_unstable();
+    roots
+}
+
 pub fn built_in_extra_scan_paths_for(
     home_dir: &str,
     enabled: &HashSet<ClientId>,
     use_env_roots: bool,
 ) -> Vec<(ClientId, PathBuf)> {
     let mut paths = Vec::new();
+
+    if enabled.contains(&ClientId::AntigravityCli) {
+        paths.extend(
+            discover_t3_antigravity_cli_conversation_roots(home_dir)
+                .into_iter()
+                .map(|path| (ClientId::AntigravityCli, path)),
+        );
+    }
 
     if enabled.contains(&ClientId::Claude) {
         // `transcripts` is a sibling of the registered `projects` root, not a
@@ -6290,6 +6320,62 @@ mod tests {
             &settings,
         );
         assert_eq!(hermes_only.hermes_db_paths(), vec![profile_db]);
+    }
+
+    #[test]
+    #[serial]
+    fn test_scan_all_clients_with_scanner_settings_discovers_t3_antigravity_conversation_roots() {
+        let mut env = EnvGuard::capture(&["TOKSCALE_EXTRA_DIRS", "GEMINI_CLI_HOME"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        env.set("GEMINI_CLI_HOME", home.join(".gemini"));
+
+        let providers_dir = home.join(".t3/userdata/providers/antigravity");
+        let mut conversations = Vec::new();
+        for provider in ["provider-a", "provider-b"] {
+            let root = providers_dir
+                .join(provider)
+                .join("antigravity-acp/conversations");
+            fs::create_dir_all(&root).unwrap();
+            File::create(root.join(format!("{provider}.db"))).unwrap();
+            conversations.push(root);
+        }
+
+        // Do not mistake deeper transcript or lookalike directories for other
+        // provider conversation roots.
+        let transcript = providers_dir.join(
+            "provider-a/antigravity-acp/brain/run/.system_generated/logs/transcript_full.jsonl",
+        );
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        File::create(&transcript).unwrap();
+        let lookalike = providers_dir.join("provider-a/other-surface/conversations/ignored.db");
+        fs::create_dir_all(lookalike.parent().unwrap()).unwrap();
+        File::create(&lookalike).unwrap();
+        File::create(providers_dir.join("provider-c")).unwrap();
+
+        let settings: ScannerSettings = serde_json::from_value(serde_json::json!({
+            "extraScanPaths": {
+                // The same root can appear in the new discovery and an older
+                // hand-maintained configuration; its files still count once.
+                "antigravity-cli": [conversations[0]]
+            }
+        }))
+        .unwrap();
+        let result = scan_all_clients_with_scanner_settings(
+            home.to_str().unwrap(),
+            &["antigravity-cli".to_string()],
+            true,
+            &settings,
+        );
+        assert_eq!(result.get(ClientId::AntigravityCli).len(), 2);
+
+        let codex_only = HashSet::from([ClientId::Codex]);
+        assert!(
+            built_in_extra_scan_paths_for(home.to_str().unwrap(), &codex_only, true)
+                .iter()
+                .all(|(client, _)| *client != ClientId::AntigravityCli)
+        );
     }
 
     #[test]
