@@ -925,7 +925,7 @@ In the TUI, navigate to the **Usage** tab to see subscription data. Use `[Refres
 | **GitHub Copilot** | GitHub token (keychain or `~/.config/gh/hosts.yml`) | Premium interactions, Chat quotas | Run `gh auth login` |
 | **Devin** | Devin CLI credential or personal access token | Daily/Weekly self-serve quota | Run `devin auth login`, or create a PAT in Settings → Devin API → PATs → Create token and set `DEVIN_API_KEY` or `DEVIN_WINDSURF_API_KEY` |
 | **Cursor** | Desktop `state.vscdb` JWT (or macOS Keychain `cursor-access-token`, or JWT inside a saved `tokscale cursor login` session) | Cursor Models and Other Models plan quotas (one Weekly pool on unified plans) | Sign in to Cursor desktop, or run `tokscale cursor login` |
-| **Factory** | API key (`FACTORY_API_KEY` or Droid auth) | Standard/Core 5-hour, Weekly, Monthly rate-limit windows | Set `FACTORY_API_KEY`, or sign in to Droid |
+| **Factory** | API key (`FACTORY_API_KEY` or Droid auth) | Standard/Core 5-hour, Weekly, Monthly rate-limit windows | Create a key in Factory Settings → API keys and set `FACTORY_API_KEY`, or sign in to Droid |
 | **Grok Bot** | Cursor desktop JWT (with macOS Keychain refresh when available) | Weekly personal quota | Sign in to Cursor desktop; shown when a personal quota is available |
 | **Grok** | OAuth (`~/.grok/auth.json`) | Included credits (weekly or monthly), subscription plan | Run `grok login` |
 | **Kimi** | OAuth (`~/.kimi/credentials/kimi-code.json`) | Session, Weekly quotas | Run `kimi` to log in |
