@@ -111,8 +111,8 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
     }
 
     let client = fetch::pricing_client()?;
-    let response = fetch::get_with_retry(&client, url, "models.dev").await?;
-    let content = response.text().await.map_err(|error| error.to_string())?;
+    let body = fetch::get_with_retry(&client, url, "models.dev").await?;
+    let content = String::from_utf8(body).map_err(|error| error.to_string())?;
     let data = parse_dataset(&content)
         .map_err(|error| format!("models.dev JSON parse failed: {error}"))?;
     if data.is_empty() {
