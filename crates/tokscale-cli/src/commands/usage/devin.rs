@@ -56,26 +56,48 @@ fn cli_credentials_path() -> Option<PathBuf> {
     crate::paths::home_dir().map(|home| home.join(".local/share/devin/credentials.toml"))
 }
 
-fn cli_credentials() -> Option<DevinCredentials> {
-    let path = cli_credentials_path()?;
-    let content = std::fs::read_to_string(path).ok()?;
-    let parsed: CliCredentials = toml::from_str(&content).ok()?;
-    parsed
+fn cli_credentials() -> Result<Option<DevinCredentials>> {
+    let Some(path) = cli_credentials_path() else {
+        return Ok(None);
+    };
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("Failed to read Devin CLI credentials at {}", path.display())
+            })
+        }
+    };
+    let parsed: CliCredentials = toml::from_str(&content).with_context(|| {
+        format!(
+            "Failed to parse Devin CLI credentials at {}",
+            path.display()
+        )
+    })?;
+    Ok(parsed
         .windsurf_api_key
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
         .map(|key| DevinCredentials {
             key,
             source: "devin-cli",
-        })
+        }))
 }
 
-fn credentials() -> Option<DevinCredentials> {
-    env_credentials().or_else(cli_credentials)
+fn credentials() -> Result<Option<DevinCredentials>> {
+    if let Some(credentials) = env_credentials() {
+        return Ok(Some(credentials));
+    }
+    cli_credentials()
 }
 
 pub fn has_credentials() -> bool {
-    credentials().is_some()
+    env_credentials().is_some()
+        || cli_credentials_path().is_some_and(|path| match std::fs::metadata(path) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
@@ -83,6 +105,7 @@ fn number(value: Option<&Value>) -> Option<f64> {
         value
             .as_f64()
             .or_else(|| value.as_str()?.parse::<f64>().ok())
+            .filter(|number| number.is_finite())
     })
 }
 
@@ -119,23 +142,28 @@ fn parse_status(body: &Value, credential_source: &str) -> Result<UsageOutput> {
 
     let mut metrics = Vec::new();
     if !hide_daily {
-        if let Some(metric) = quota_metric(
-            "Daily",
-            number(plan.get("dailyQuotaRemainingPercent")),
-            reset_at(plan.get("dailyQuotaResetAtUnix")),
-        ) {
+        let daily_reset = reset_at(plan.get("dailyQuotaResetAtUnix"));
+        let daily_remaining = number(plan.get("dailyQuotaRemainingPercent"))
+            .or_else(|| daily_reset.as_ref().map(|_| 0.0));
+        if let Some(metric) = quota_metric("Daily", daily_remaining, daily_reset) {
             metrics.push(metric);
         }
     }
     // Some responses omit the weekly field on plans with only a weekly cap;
-    // their daily field still carries the visible weekly percentage.
-    let weekly_remaining = number(plan.get("weeklyQuotaRemainingPercent"))
-        .or_else(|| hide_daily.then(|| number(plan.get("dailyQuotaRemainingPercent")))?);
-    if let Some(metric) = quota_metric(
-        "Weekly",
-        weekly_remaining,
-        reset_at(plan.get("weeklyQuotaResetAtUnix")),
-    ) {
+    // their daily field still carries the visible weekly percentage. Proto3
+    // also omits zero-valued fields, so a reset timestamp without a percentage
+    // means the quota is exhausted.
+    let weekly_reset = reset_at(plan.get("weeklyQuotaResetAtUnix"));
+    let weekly_remaining = number(plan.get("weeklyQuotaRemainingPercent")).or_else(|| {
+        if weekly_reset.is_some() {
+            Some(0.0)
+        } else if hide_daily {
+            number(plan.get("dailyQuotaRemainingPercent"))
+        } else {
+            None
+        }
+    });
+    if let Some(metric) = quota_metric("Weekly", weekly_remaining, weekly_reset) {
         metrics.push(metric);
     }
     if metrics.is_empty() {
@@ -185,7 +213,7 @@ async fn fetch_status(credentials: &DevinCredentials) -> Result<Value> {
         .context("Devin quota status request failed")?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        anyhow::bail!("Devin rejected the credential (HTTP {status}); run `devin auth login` or update DEVIN_API_KEY");
+        anyhow::bail!("Devin rejected the credential from {} (HTTP {status}); run `devin auth login` or update DEVIN_API_KEY/DEVIN_WINDSURF_API_KEY", credentials.source);
     }
     if !status.is_success() {
         anyhow::bail!("Devin quota status request failed (HTTP {status})");
@@ -197,8 +225,8 @@ async fn fetch_status(credentials: &DevinCredentials) -> Result<Value> {
 }
 
 pub fn fetch() -> Result<UsageOutput> {
-    let credentials = credentials()
-        .context("No Devin credential found. Run `devin auth login` or set DEVIN_API_KEY.")?;
+    let credentials = credentials()?
+        .context("No Devin credential found. Run `devin auth login` or set DEVIN_API_KEY or DEVIN_WINDSURF_API_KEY.")?;
     let runtime = tokio::runtime::Runtime::new()?;
     let body = runtime.block_on(fetch_status(&credentials))?;
     parse_status(&body, credentials.source)
@@ -250,5 +278,99 @@ mod tests {
         let output = parse_status(&body, "test").unwrap();
         assert_eq!(output.metrics.len(), 2);
         assert_eq!(output.metrics[0].label, "Daily");
+    }
+    #[test]
+    fn omitted_weekly_zero_percent_means_exhausted_when_reset_exists() {
+        let body = serde_json::json!({
+            "userStatus": {"planStatus": {
+                "planInfo": {"hideDailyQuota": true},
+                "dailyQuotaRemainingPercent": 70,
+                "weeklyQuotaResetAtUnix": "1797148800"
+            }}
+        });
+        let output = parse_status(&body, "test").unwrap();
+        assert_eq!(output.metrics.len(), 1);
+        assert_eq!(output.metrics[0].label, "Weekly");
+        assert_eq!(output.metrics[0].remaining_percent, 0.0);
+        assert_eq!(output.metrics[0].used_percent, 100.0);
+    }
+
+    #[test]
+    fn omitted_daily_zero_percent_means_exhausted_when_reset_exists() {
+        let body = serde_json::json!({
+            "userStatus": {"planStatus": {
+                "planInfo": {"hideDailyQuota": false},
+                "dailyQuotaResetAtUnix": "1797148800",
+                "weeklyQuotaRemainingPercent": 80
+            }}
+        });
+        let output = parse_status(&body, "test").unwrap();
+        assert_eq!(output.metrics[0].label, "Daily");
+        assert_eq!(output.metrics[0].remaining_percent, 0.0);
+    }
+
+    #[test]
+    fn rejects_non_finite_numeric_strings() {
+        for value in ["NaN", "Infinity", "-Infinity"] {
+            assert_eq!(number(Some(&serde_json::json!(value))), None);
+            assert_eq!(reset_at(Some(&serde_json::json!(value))), None);
+        }
+        let body = serde_json::json!({
+            "userStatus": {"planStatus": {"planInfo": {"hideDailyQuota": true}, "weeklyQuotaRemainingPercent": "NaN"}}
+        });
+        assert!(parse_status(&body, "test").is_err());
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, previous }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn malformed_cli_credentials_report_their_path() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let devin_dir = temp.path().join("devin");
+        std::fs::create_dir_all(&devin_dir).unwrap();
+        let credentials_path = devin_dir.join("credentials.toml");
+        std::fs::write(&credentials_path, "not valid toml = [").unwrap();
+        let _xdg = EnvVarGuard::set_path("XDG_DATA_HOME", temp.path());
+        let _api_key = EnvVarGuard::remove("DEVIN_API_KEY");
+        let _windsurf_key = EnvVarGuard::remove("DEVIN_WINDSURF_API_KEY");
+
+        let error = cli_credentials().unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("Failed to parse Devin CLI credentials"));
+        assert!(message.contains(&credentials_path.display().to_string()));
+        assert!(has_credentials());
     }
 }
