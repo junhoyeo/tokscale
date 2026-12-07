@@ -11,6 +11,8 @@ use crate::tui::stats::{GraphMetric, StatsPicker, StatsSelection};
 use crate::tui::themes::Theme;
 use crate::ui_glyphs::Glyphs;
 
+const MAX_VISIBLE_CHOICES: usize = 10;
+
 enum Choice {
     Metric(GraphMetric),
     All,
@@ -37,7 +39,7 @@ impl StatsPickerDialog {
         lang: TuiLanguage,
         values: Vec<(String, String)>,
     ) -> Self {
-        let choices = if picker == StatsPicker::Metric {
+        let choices: Vec<_> = if picker == StatsPicker::Metric {
             GraphMetric::ALL
                 .into_iter()
                 .map(|metric| (tr(lang, metric.label()).to_string(), Choice::Metric(metric)))
@@ -51,6 +53,7 @@ impl StatsPickerDialog {
                 )
                 .collect()
         };
+        let visible_rows = Cell::new(choices.len().min(MAX_VISIBLE_CHOICES));
         Self {
             picker,
             selection,
@@ -60,7 +63,7 @@ impl StatsPickerDialog {
             query: String::new(),
             selected: 0,
             scroll_offset: 0,
-            visible_rows: Cell::new(0),
+            visible_rows,
         }
     }
 
@@ -79,23 +82,19 @@ impl StatsPickerDialog {
     }
 
     fn scroll_start(&self) -> usize {
-        self.scroll_offset.min(
-            self.filtered_choices()
-                .count()
-                .saturating_sub(self.visible_rows.get()),
-        )
+        let rows = self.visible_rows.get().max(1);
+        let last_start = self.filtered_choices().count().saturating_sub(rows);
+        self.scroll_offset
+            .clamp(self.selected.saturating_sub(rows - 1), self.selected)
+            .min(last_start)
     }
 
     fn move_selection(&mut self, steps: isize) {
+        self.scroll_offset = self.scroll_start();
         self.selected = self
             .selected
             .saturating_add_signed(steps)
             .min(self.filtered_choices().count().saturating_sub(1));
-        let current = self.scroll_start();
-        let rows = self.visible_rows.get().max(1);
-        self.scroll_offset = current
-            .max((self.selected + 1).saturating_sub(rows))
-            .min(self.selected);
     }
 
     fn scroll(&mut self, steps: isize) {
@@ -146,7 +145,7 @@ impl DialogContent for StatsPickerDialog {
 
     fn desired_size(&self, viewport: Rect) -> (u16, u16) {
         let chrome_rows = 2 + u16::from(self.is_filter());
-        let rows = self.choices.len().min(10) as u16;
+        let rows = self.choices.len().min(MAX_VISIBLE_CHOICES) as u16;
         (
             viewport.width.min(42),
             viewport.height.min(chrome_rows + rows),
@@ -220,7 +219,7 @@ impl DialogContent for StatsPickerDialog {
             KeyCode::Down => self.move_selection(1),
             KeyCode::PageUp => self.move_selection(-(self.visible_rows.get() as isize)),
             KeyCode::PageDown => self.move_selection(self.visible_rows.get() as isize),
-            KeyCode::Enter => return self.choose(self.selected),
+            KeyCode::Enter if self.visible_rows.get() > 0 => return self.choose(self.selected),
             KeyCode::Char(c) if self.is_filter() => {
                 self.query.push(c);
                 self.selected = 0;
@@ -277,6 +276,50 @@ mod tests {
     }
 
     #[test]
+    fn resized_picker_keeps_the_confirmed_choice_visible() {
+        use crate::tui::themes::ThemeName;
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let selection = Rc::new(RefCell::new(StatsSelection::default()));
+        let mut picker = StatsPickerDialog::new(
+            StatsPicker::Model,
+            Rc::clone(&selection),
+            None,
+            TuiLanguage::En,
+            (1..=15)
+                .map(|i| (format!("model-{i}"), format!("Model {i}")))
+                .collect(),
+        );
+        let theme = Theme::from_name_for_current_terminal(ThemeName::Blue);
+        let draw = |picker: &StatsPickerDialog, height| {
+            let mut terminal = Terminal::new(TestBackend::new(42, height)).unwrap();
+            terminal
+                .draw(|frame| picker.render(frame, frame.area(), &theme, Glyphs::ascii_safe()))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        draw(&picker, 13);
+        for _ in 0..9 {
+            picker.handle_key(KeyCode::Down);
+        }
+        assert!(draw(&picker, 8).contains("Model 9"));
+        picker.handle_key(KeyCode::Enter);
+        assert_eq!(
+            selection.borrow().filters.models,
+            ["model-9".to_string()].into()
+        );
+        draw(&picker, 3);
+        picker.handle_key(KeyCode::Enter);
+        assert!(selection.borrow().filters.models.contains("model-9"));
+    }
+
+    #[test]
     fn searching_then_enter_toggles_first_match_without_clearing_existing_filters() {
         for picker in [StatsPicker::Harness, StatsPicker::Model] {
             let selection = Rc::new(RefCell::new(StatsSelection::default()));
@@ -298,12 +341,18 @@ mod tests {
             dialog.handle_key(KeyCode::Enter);
             let expected =
                 std::collections::BTreeSet::from(["pi".to_string(), "codex".to_string()]);
-            assert_eq!(*selected_values(&mut selection.borrow_mut(), picker), expected);
+            assert_eq!(
+                *selected_values(&mut selection.borrow_mut(), picker),
+                expected
+            );
 
             dialog.handle_key(KeyCode::Char('z'));
             assert_eq!(dialog.filtered_choices().count(), 0);
             dialog.handle_key(KeyCode::Enter);
-            assert_eq!(*selected_values(&mut selection.borrow_mut(), picker), expected);
+            assert_eq!(
+                *selected_values(&mut selection.borrow_mut(), picker),
+                expected
+            );
 
             for _ in 0..4 {
                 dialog.handle_key(KeyCode::Backspace);
