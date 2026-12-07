@@ -951,9 +951,10 @@ const MINIMAX_CN_BASE_URL: &str = "https://api.minimaxi.com/v1";
 /// Resolve the MiniMax OpenAI-compatible base URL for a region string. Defaults
 /// to the global endpoint; any China alias selects the CN endpoint.
 fn minimax_base_url(region: Option<&str>) -> &'static str {
-    match region.map(|r| r.trim().to_ascii_lowercase()).as_deref() {
-        Some("cn") | Some("cn_zh") | Some("china") | Some("zh") => MINIMAX_CN_BASE_URL,
-        _ => MINIMAX_GLOBAL_BASE_URL,
+    if crate::commands::usage::helpers::is_cn_region(region) {
+        MINIMAX_CN_BASE_URL
+    } else {
+        MINIMAX_GLOBAL_BASE_URL
     }
 }
 
@@ -1001,10 +1002,12 @@ fn parse_openai_content(body: &str) -> Option<String> {
 /// model. Runs on a current-thread Tokio runtime so it fits the otherwise
 /// synchronous summarizer pipeline (`main` is not `#[tokio::main]`).
 fn minimax_chat(system_prompt: &str, user_prompt: &str) -> Result<String> {
-    let api_key = std::env::var("MINIMAX_API_KEY")
-        .or_else(|_| std::env::var("MINIMAX_API_TOKEN"))
-        .map_err(|_| anyhow::anyhow!("No MINIMAX_API_KEY or MINIMAX_API_TOKEN set."))?;
-    let region = std::env::var("MINIMAX_API_REGION").ok();
+    let api_key = crate::commands::usage::helpers::first_non_empty_env(&[
+        "MINIMAX_API_KEY",
+        "MINIMAX_API_TOKEN",
+    ])
+    .ok_or_else(|| anyhow::anyhow!("No MINIMAX_API_KEY or MINIMAX_API_TOKEN set."))?;
+    let region = crate::commands::usage::helpers::first_non_empty_env(&["MINIMAX_API_REGION"]);
     let model = std::env::var("MINIMAX_MODEL").ok();
 
     let rt = tokio::runtime::Builder::new_current_thread()

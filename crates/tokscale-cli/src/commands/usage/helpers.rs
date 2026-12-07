@@ -26,6 +26,39 @@ pub fn capitalize(s: &str) -> String {
     }
 }
 
+/// Returns true when a region string selects mainland-China API endpoints
+/// (`cn`, `cn_zh`, `cn-zh`, `china`, `zh`, case-insensitive). Any other value
+/// or `None` defaults to global endpoints.
+pub(crate) fn is_cn_region(region: Option<&str>) -> bool {
+    matches!(
+        region.map(|r| r.trim().to_ascii_lowercase()).as_deref(),
+        Some("cn" | "cn_zh" | "cn-zh" | "china" | "zh")
+    )
+}
+
+/// Returns the first non-empty trimmed value from `vars` via `lookup`.
+/// Empty or whitespace-only values are skipped so an exported blank variable
+/// does not mask a fallback variable.
+pub(super) fn first_non_empty_from(
+    vars: &[&str],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    vars.iter().find_map(|name| {
+        let value = lookup(name)?;
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+/// Reads the first non-empty trimmed environment variable from `vars`.
+pub(crate) fn first_non_empty_env(vars: &[&str]) -> Option<String> {
+    first_non_empty_from(vars, |name| std::env::var(name).ok())
+}
+
 /// Reads a secret from the macOS Keychain by service name.
 ///
 /// `security find-generic-password -s <service> -w` matches on the *service
@@ -521,6 +554,50 @@ mod tests {
         );
 
         assert_eq!(label, "resets Jul 18 08:43");
+    }
+
+    #[test]
+    fn is_cn_region_recognizes_china_aliases_and_defaults_to_global() {
+        for value in ["cn", "CN", " cn_zh ", "cn-zh", "China", "ZH"] {
+            assert!(is_cn_region(Some(value)), "expected CN for {value:?}");
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("global"),
+            Some("global_en"),
+            Some("us"),
+        ] {
+            assert!(!is_cn_region(value), "expected global for {value:?}");
+        }
+    }
+
+    #[test]
+    fn first_non_empty_from_skips_blank_values_and_preserves_precedence() {
+        let env = |k: &str| match k {
+            "PRIMARY" => Some("   ".to_string()),
+            "FALLBACK" => Some("  secret-key \n".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            first_non_empty_from(&["PRIMARY", "FALLBACK"], env).as_deref(),
+            Some("secret-key")
+        );
+
+        let override_env = |k: &str| match k {
+            "ZAI_API_REGION" => Some("global".to_string()),
+            "GLM_API_REGION" => Some("cn".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            first_non_empty_from(&["ZAI_API_REGION", "GLM_API_REGION"], override_env).as_deref(),
+            Some("global")
+        );
+        assert_eq!(
+            first_non_empty_from(&["MISSING_A", "MISSING_B"], |_| None),
+            None
+        );
     }
 
     /// Accepts one request and then never finishes the response: with
