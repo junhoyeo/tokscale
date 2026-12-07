@@ -60,7 +60,6 @@ pub struct AuthV2 {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub user_id: Option<String>,
-    pub organization_id: Option<String>,
     pub expires_at: Option<i64>,
     pub backend: AuthBackend,
     blob_path: PathBuf,
@@ -232,17 +231,11 @@ fn decrypt_blob(path: &Path, key: &[u8; 32], backend: AuthBackend) -> Result<Aut
         .get("refresh_token")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let (expires_at, user_id, org_jwt, _) = jwt_claims(&access_token);
-    let organization_id = plaintext
-        .get("active_organization_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or(org_jwt);
+    let (expires_at, user_id, _org, _) = jwt_claims(&access_token);
     Ok(AuthV2 {
         access_token,
         refresh_token,
         user_id,
-        organization_id,
         expires_at,
         backend,
         blob_path: path.to_path_buf(),
@@ -566,7 +559,6 @@ mod tests {
             access_token: String::new(),
             refresh_token: None,
             user_id: None,
-            organization_id: None,
             expires_at: Some(exp),
             backend: AuthBackend::File,
             blob_path: PathBuf::new(),
@@ -612,8 +604,6 @@ mod tests {
         assert_eq!(auth.access_token, token);
         assert_eq!(auth.refresh_token.as_deref(), Some("rt"));
         assert_eq!(auth.user_id.as_deref(), Some("user_abc"));
-        // active_organization_id wins over the JWT org_id.
-        assert_eq!(auth.organization_id.as_deref(), Some("ext-org-123"));
         assert_eq!(auth.expires_at, Some(2_000_000_000));
         let _ = std::fs::remove_dir_all(&dir);
     }

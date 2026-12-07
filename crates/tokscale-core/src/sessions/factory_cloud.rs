@@ -48,6 +48,21 @@ impl std::fmt::Debug for FactoryCloudCredentials {
 struct FactoryCloudUsageCache {
     #[serde(default)]
     items: Vec<FactoryCloudUsageRow>,
+    #[serde(default)]
+    subscription_items: Vec<FactoryCloudSubscriptionRow>,
+}
+
+/// Daily subscription consumption written from Factory's agent-effectiveness
+/// usage endpoint. `billable_tokens` is the same metered unit the
+/// subscription allowance is measured in — cache reads included at their
+/// discounted billing weight — so it is deliberately smaller than raw model
+/// tokens and must never be price-multiplied.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct FactoryCloudSubscriptionRow {
+    date: Option<String>,
+    #[serde(default, deserialize_with = "lenient_optional_count")]
+    billable_tokens: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,7 +243,17 @@ pub fn parse_factory_cloud_file(path: &Path) -> Vec<UnifiedMessage> {
     let Ok(cache) = serde_json::from_str::<FactoryCloudUsageCache>(&content) else {
         return Vec::new();
     };
-    cache.items.iter().filter_map(row_to_message).collect()
+    cache
+        .items
+        .iter()
+        .filter_map(row_to_message)
+        .chain(
+            cache
+                .subscription_items
+                .iter()
+                .filter_map(subscription_row_to_message),
+        )
+        .collect()
 }
 
 fn row_to_message(row: &FactoryCloudUsageRow) -> Option<UnifiedMessage> {
@@ -279,6 +304,47 @@ fn row_to_message(row: &FactoryCloudUsageRow) -> Option<UnifiedMessage> {
     Some(message)
 }
 
+/// Model label for subscription rows. It matches no pricing entry on purpose:
+/// billable tokens are already Factory's money-normalized metering, so a
+/// cost lookup must never re-price them.
+pub const SUBSCRIPTION_MODEL: &str = "factory-subscription";
+
+fn subscription_row_to_message(row: &FactoryCloudSubscriptionRow) -> Option<UnifiedMessage> {
+    let tokens = row.billable_tokens?;
+    if tokens <= 0 {
+        return None;
+    }
+    let date = row.date.as_deref()?.trim();
+    let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    let midnight = date.and_time(NaiveTime::MIN).and_utc().timestamp_millis();
+    let timestamp = midnight + DAY_BUCKET_MIDPOINT_MS;
+    // There is no honest input/output split for a metered aggregate; input
+    // carries the total so breakdown sums stay correct, and the row-level
+    // documentation explains the unit.
+    let breakdown = TokenBreakdown {
+        input: tokens,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+        cache_write_1h: 0,
+        reasoning: 0,
+    };
+    let session_id = format!("factory-cloud-subscription-{date}");
+    let mut message = UnifiedMessage::new(
+        CLIENT_ID,
+        SUBSCRIPTION_MODEL,
+        CLIENT_ID.to_string(),
+        session_id,
+        timestamp,
+        breakdown,
+        0.0,
+    );
+    let interval_key = serde_json::to_string(&("subscription", date))
+        .expect("Factory Cloud subscription dedup tuple is serializable");
+    message.dedup_key = Some(format!("factory-cloud:{interval_key}"));
+    Some(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +354,68 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(json.as_bytes()).unwrap();
         parse_factory_cloud_file(file.path())
+    }
+
+    #[test]
+    fn subscription_rows_become_daily_messages() {
+        let json = r#"{
+            "version": 1, "syncedAt": "x", "identity": null, "items": [],
+            "subscriptionItems": [
+                {"date": "2026-12-06", "billable_tokens": 633297, "sessions": 3, "billing_events": 54}
+            ]
+        }"#;
+        let messages = parse_json(json);
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(&*message.model_id, "factory-subscription");
+        assert_eq!(message.tokens.input, 633297);
+        assert_eq!(message.tokens.total(), 633297);
+        assert_eq!(message.tokens.output, 0);
+        assert_eq!(
+            &*message.session_id,
+            "factory-cloud-subscription-2026-12-06"
+        );
+        // Dedup keys must not collide with BYOK rows of the same day.
+        assert!(message
+            .dedup_key
+            .as_deref()
+            .is_some_and(|key| key.contains("subscription")));
+    }
+
+    #[test]
+    fn subscription_rows_skip_zero_and_missing_counts() {
+        let json = r#"{
+            "version": 1, "syncedAt": "x", "identity": null, "items": [],
+            "subscriptionItems": [
+                {"date": "2026-12-06", "billable_tokens": 0},
+                {"date": "2026-12-05"},
+                {"date": "not-a-date", "billable_tokens": 100},
+                {"date": "2026-12-04", "billable_tokens": 100}
+            ]
+        }"#;
+        let messages = parse_json(json);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(message_date(messages), 100);
+    }
+
+    fn message_date(messages: Vec<UnifiedMessage>) -> i64 {
+        messages[0].tokens.input
+    }
+
+    #[test]
+    fn subscription_and_byok_rows_coexist() {
+        let json = r#"{
+            "version": 1, "syncedAt": "x", "identity": null,
+            "items": [
+                {"date": "2026-12-06", "group_key": "claude-opus-4-5", "input_tokens": 10, "output_tokens": 5}
+            ],
+            "subscriptionItems": [
+                {"date": "2026-12-06", "billable_tokens": 633297}
+            ]
+        }"#;
+        let messages = parse_json(json);
+        assert_eq!(messages.len(), 2);
+        assert_ne!(messages[0].dedup_key, messages[1].dedup_key);
     }
 
     #[test]
