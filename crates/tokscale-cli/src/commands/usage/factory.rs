@@ -129,7 +129,7 @@ async fn fetch_limits(credentials: &FactoryCredentials) -> Result<Value> {
         .context("Factory billing limits request failed")?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        anyhow::bail!("Factory billing limits rejected the credential (HTTP {status})");
+        anyhow::bail!(rejected_credential_error(credentials, status));
     }
     if !status.is_success() {
         anyhow::bail!("Factory billing limits request failed (HTTP {status})");
@@ -138,6 +138,19 @@ async fn fetch_limits(credentials: &FactoryCredentials) -> Result<Value> {
         .json::<Value>()
         .await
         .context("Factory billing limits returned invalid JSON")
+}
+
+/// Names which credential Factory rejected (env var name or the legacy
+/// `~/.factory/auth.json` path) with a remediation hint, following the Devin
+/// provider. `FactoryCredentials.source` is a label, never the secret itself.
+fn rejected_credential_error(
+    credentials: &FactoryCredentials,
+    status: reqwest::StatusCode,
+) -> String {
+    format!(
+        "Factory rejected the credential from {} (HTTP {status}); refresh FACTORY_API_KEY or FACTORY_BEARER_TOKEN, or remove a stale ~/.factory/auth.json fallback",
+        credentials.source
+    )
 }
 
 fn parse_limits(limits: &Value, credential_source: &str) -> Result<UsageOutput> {
@@ -202,6 +215,27 @@ mod tests {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(clamp_finite_percent(value), None);
         }
+    }
+
+    #[test]
+    fn rejected_credential_error_names_source_and_remediation_without_secrets() {
+        let credentials = FactoryCredentials {
+            token: "factory_synthetic_secret_token".to_string(),
+            source: "~/.factory/auth.json",
+        };
+        let message = rejected_credential_error(&credentials, reqwest::StatusCode::UNAUTHORIZED);
+        assert!(
+            message.contains("~/.factory/auth.json"),
+            "names the source: {message}"
+        );
+        assert!(
+            message.contains("refresh"),
+            "includes remediation: {message}"
+        );
+        assert!(
+            !message.contains("factory_synthetic_secret_token"),
+            "must not echo the token: {message}"
+        );
     }
 
     #[test]
