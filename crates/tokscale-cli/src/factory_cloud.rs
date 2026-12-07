@@ -138,8 +138,7 @@ fn recent_sync_failure(now: chrono::DateTime<chrono::Utc>) -> Option<String> {
     let content = fs::read_to_string(sync_failure_marker_path()).ok()?;
     let failure = chrono::DateTime::parse_from_rfc3339(content.trim()).ok()?;
     let elapsed = now.signed_duration_since(failure);
-    (elapsed < chrono::Duration::minutes(SYNC_RETRY_COOLDOWN_MINUTES))
-        .then(|| failure.to_rfc3339())
+    (elapsed < chrono::Duration::minutes(SYNC_RETRY_COOLDOWN_MINUTES)).then(|| failure.to_rfc3339())
 }
 
 fn env_api_key() -> Option<String> {

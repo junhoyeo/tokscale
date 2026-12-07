@@ -12097,10 +12097,14 @@ mod tests {
         // The API key is a secret: it must not be passable as a CLI argument,
         // where shell history and process listings would expose it.
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "login"]).is_ok());
-        assert!(
-            Cli::try_parse_from(["tokscale", "factory-cloud", "login", "--key", "factory_synthetic"])
-                .is_err()
-        );
+        assert!(Cli::try_parse_from([
+            "tokscale",
+            "factory-cloud",
+            "login",
+            "--key",
+            "factory_synthetic"
+        ])
+        .is_err());
     }
 
     #[test]
