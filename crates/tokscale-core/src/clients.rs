@@ -1243,6 +1243,20 @@ define_clients!(
         headless: false,
         parse_local: true,
         submit_default: true
+    },
+    // Devin Cloud sessions leave no token record on the user's machine.
+    // `tokscale devin-cloud sync` caches exact token rows from the Analytics
+    // API for teams whose billing strategy exposes them.
+    DevinCloud = 64 => {
+        id: "devin-cloud",
+        display: "Devin Cloud",
+        logo: None,
+        root: PathRoot::Config,
+        relative: "devin-cloud-cache",
+        pattern: "usage*.json",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 

@@ -43,6 +43,7 @@ export const SUPPORTED_CLIENT_TYPES = [
   "workbuddy",
   "devin-cli",
   "devin-desktop",
+  "devin-cloud",
   "senpi",
   "augment",
   "kimchi",

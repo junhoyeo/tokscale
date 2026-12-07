@@ -24,6 +24,7 @@ pub mod copilot_vscode;
 pub mod crush;
 pub mod cursor;
 pub mod devin;
+pub mod devin_cloud;
 pub mod droid;
 pub mod dsh;
 pub mod empryo;
@@ -606,9 +607,11 @@ impl UnifiedMessage {
             // per-request full-request tier boundaries cannot be inferred
             // from its token sums (#1410). Every Capy row sums a whole
             // hour or day bucket of a thread's requests, so the same holds.
+            // Devin Cloud rows are likewise UTC-day/session/model aggregates.
             multi_call_aggregate: self.gemini_stats_aggregate
                 || (self.client == "grok" && self.message_count > 1)
-                || self.client == "capy",
+                || self.client == "capy"
+                || self.client == "devin-cloud",
         }
     }
 

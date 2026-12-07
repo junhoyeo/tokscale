@@ -105,6 +105,10 @@ struct CachedTUIData {
     /// enabled for this aggregate.
     #[serde(default)]
     capy_scope_identity: Option<String>,
+    /// Credential/cache scope used for Devin Cloud totals. `None` when Devin
+    /// Cloud was not enabled for this aggregate.
+    #[serde(default)]
+    devin_cloud_scope_identity: Option<String>,
     timestamp: u64,
     enabled_clients: Vec<String>,
     #[serde(default)]
@@ -792,6 +796,15 @@ fn capy_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String
     })
 }
 
+fn devin_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String> {
+    enabled_clients
+        .contains(&ClientFilter::DevinCloud)
+        .then(|| {
+            let usage = crate::devin_cloud::get_devin_cloud_cache_dir().join("usage.json");
+            tokscale_core::sessions::devin_cloud::report_scope_identity(&usage)
+        })
+}
+
 /// Load cached TUI data from disk with a single read/parse.
 /// Returns Fresh/Stale/Miss so the caller can decide whether to
 /// display cached data immediately and/or trigger a background refresh.
@@ -836,6 +849,7 @@ fn classify_cached_payload(
         || cached.codex_max_decoded_bytes
             != tokscale_core::sessions::codex::max_codex_archive_bytes()
         || cached.capy_scope_identity != capy_scope_identity(enabled_clients)
+        || cached.devin_cloud_scope_identity != devin_cloud_scope_identity(enabled_clients)
     {
         return CacheResult::Miss;
     }
@@ -1006,6 +1020,7 @@ pub fn save_cached_data(
         parser_generation: tokscale_core::parser_generation(),
         codex_max_decoded_bytes: tokscale_core::sessions::codex::max_codex_archive_bytes(),
         capy_scope_identity: capy_scope_identity(enabled_clients),
+        devin_cloud_scope_identity: devin_cloud_scope_identity(enabled_clients),
         timestamp,
         enabled_clients: clients_vec,
         include_synthetic,
@@ -1091,6 +1106,7 @@ mod tests {
         home: Option<OsString>,
         config_dir: Option<OsString>,
         capy_api_key: Option<OsString>,
+        devin_api_key: Option<OsString>,
     }
 
     impl CacheEnv {
@@ -1099,6 +1115,7 @@ mod tests {
                 home: env::var_os("HOME"),
                 config_dir: env::var_os("TOKSCALE_CONFIG_DIR"),
                 capy_api_key: env::var_os("CAPY_API_KEY"),
+                devin_api_key: env::var_os("DEVIN_API_KEY"),
             }
         }
 
@@ -1108,6 +1125,7 @@ mod tests {
                 env::set_var("HOME", root);
                 env::set_var("TOKSCALE_CONFIG_DIR", root.join("config"));
                 env::remove_var("CAPY_API_KEY");
+                env::remove_var("DEVIN_API_KEY");
             }
             saved
         }
@@ -1127,6 +1145,10 @@ mod tests {
                 match &self.capy_api_key {
                     Some(value) => env::set_var("CAPY_API_KEY", value),
                     None => env::remove_var("CAPY_API_KEY"),
+                }
+                match &self.devin_api_key {
+                    Some(value) => env::set_var("DEVIN_API_KEY", value),
+                    None => env::remove_var("DEVIN_API_KEY"),
                 }
             }
         }
@@ -1375,6 +1397,51 @@ mod tests {
 
         unsafe {
             env::set_var("CAPY_API_KEY", "capy_scope_b_synthetic");
+        }
+        let result = classify_cached_payload(
+            payload,
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(result, CacheResult::Miss));
+    }
+
+    #[test]
+    #[serial]
+    fn a_cache_from_another_devin_cloud_scope_misses() {
+        let temp = TempDir::new().unwrap();
+        let _env = CacheEnv::redirect(temp.path());
+        let devin_cloud_dir = crate::devin_cloud::get_devin_cloud_cache_dir();
+        fs::create_dir_all(&devin_cloud_dir).unwrap();
+        fs::write(
+            devin_cloud_dir.join("usage.json"),
+            r#"{"identity":"stale-devin-cloud-scope","items":[]}"#,
+        )
+        .unwrap();
+        unsafe {
+            env::set_var("DEVIN_API_KEY", "devin_cloud_scope_a_synthetic");
+        }
+
+        let clients = make_filters(&[ClientFilter::DevinCloud], false);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&with_current_generation(LEGACY_FALLBACK_PAYLOAD)).unwrap();
+        value["enabledClients"] = serde_json::json!(["devin-cloud"]);
+        value["devinCloudScopeIdentity"] = serde_json::json!(devin_cloud_scope_identity(&clients));
+        let payload: CachedTUIData = serde_json::from_value(value).unwrap();
+        let matching = classify_cached_payload(
+            payload.clone(),
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(
+            matching,
+            CacheResult::Fresh(_) | CacheResult::Stale(_)
+        ));
+
+        unsafe {
+            env::set_var("DEVIN_API_KEY", "devin_cloud_scope_b_synthetic");
         }
         let result = classify_cached_payload(
             payload,
