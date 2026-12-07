@@ -912,7 +912,7 @@ tokscale usage --light
 | **Amp** | API key（`~/.local/share/amp/secrets.json`） | 免费额度余额、Credits | 运行 `amp` 登录 |
 | **GitHub Copilot** | GitHub token（钥匙串或 `~/.config/gh/hosts.yml`） | Premium interactions、Chat 配额 | 运行 `gh auth login` |
 | **Devin** | Devin CLI 凭据或 personal access token | Daily/Weekly 自助订阅配额 | 运行 `devin auth login`，或在 Settings → Devin API → PATs → Create token 创建 PAT 并设置 `DEVIN_API_KEY` 或 `DEVIN_WINDSURF_API_KEY` |
-| **Factory** | API key（`FACTORY_API_KEY` 或 Droid 认证） | Standard/Core 5 小时、Weekly、Monthly 速率限制窗口 | 在 Factory Settings → API keys 创建 key 并设置 `FACTORY_API_KEY`，或登录 Droid |
+| **Factory** | API key 或 Bearer token（`FACTORY_API_KEY` / `FACTORY_BEARER_TOKEN`） | Standard/Core 5 小时、Weekly、Monthly 速率限制窗口 | 在 Factory Settings → API keys 创建 key 并设置 `FACTORY_API_KEY` 或 `FACTORY_BEARER_TOKEN` |
 | **Grok Build** | OAuth（`~/.grok/auth.json`） | Credits、订阅套餐 | 运行 `grok login` |
 | **Kimi** | OAuth（`~/.kimi/credentials/kimi-code.json`） | Session、Weekly 配额 | 运行 `kimi` 登录 |
 | **MiniMax** | API key（环境变量） | 各模型的 Prompt 配额 | 设置 `MINIMAX_API_KEY` 或 `MINIMAX_API_TOKEN` |
