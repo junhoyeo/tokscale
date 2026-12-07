@@ -53,6 +53,9 @@ impl StatsPickerDialog {
                 )
                 .collect()
         };
+        let selected = choices.iter().position(|(_, choice)| {
+            matches!(choice, Choice::Metric(metric) if *metric == selection.borrow().metric)
+        }).unwrap_or(0);
         let visible_rows = Cell::new(choices.len().min(MAX_VISIBLE_CHOICES));
         Self {
             picker,
@@ -61,7 +64,7 @@ impl StatsPickerDialog {
             lang,
             choices,
             query: String::new(),
-            selected: 0,
+            selected,
             scroll_offset: 0,
             visible_rows,
         }
@@ -272,6 +275,28 @@ mod tests {
             StatsPicker::Harness => &mut selection.filters.harnesses,
             StatsPicker::Model => &mut selection.filters.models,
             StatsPicker::Metric => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn confirming_a_reopened_metric_keeps_the_current_choice() {
+        for metric in GraphMetric::ALL {
+            let selection = Rc::new(RefCell::new(StatsSelection {
+                metric,
+                ..Default::default()
+            }));
+            let mut dialog = StatsPickerDialog::new(
+                StatsPicker::Metric,
+                Rc::clone(&selection),
+                None,
+                TuiLanguage::En,
+                Vec::new(),
+            );
+            assert!(matches!(
+                dialog.handle_key(KeyCode::Enter),
+                DialogResult::Close
+            ));
+            assert_eq!(selection.borrow().metric, metric);
         }
     }
 
