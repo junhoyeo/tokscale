@@ -290,13 +290,12 @@ pub fn calculate_summary_v2(contributions: &[DailyContributionV2]) -> DataSummar
 pub fn calculate_years_v2(contributions: &[DailyContributionV2]) -> Vec<YearSummaryV2> {
     let mut years_map: HashMap<String, YearAccumulator> = HashMap::with_capacity(5);
 
+    let mut invalid_dates = 0usize;
+
     for c in contributions {
         // Guard against short/invalid date strings
         if c.date.len() < 4 {
-            crate::tui_signal::emit_or_defer_stderr(format!(
-                "Warning: Skipping contribution with invalid date '{}' ({} tokens, ${:.4} cost)",
-                c.date, c.totals.tokens, c.totals.cost
-            ));
+            invalid_dates += 1;
             continue;
         }
         let year = &c.date[0..4];
@@ -314,6 +313,19 @@ pub fn calculate_years_v2(contributions: &[DailyContributionV2]) -> Vec<YearSumm
         if entry.end.is_empty() || c.date > entry.end {
             entry.end = c.date.clone();
         }
+    }
+
+    // One summary per aggregation instead of one warning per row: the TUI
+    // re-aggregates on every refresh, so per-row warnings would queue one
+    // deferred stderr line per row per refresh until exit. The summary goes
+    // through the latest-scan slot, so the next refresh replaces it and a
+    // clean refresh clears it instead of accumulating.
+    if invalid_dates > 0 {
+        crate::tui_signal::update_invalid_date_summary(vec![format!(
+            "Warning: Skipping {invalid_dates} contribution(s) with invalid dates while summarizing years"
+        )]);
+    } else {
+        crate::tui_signal::update_invalid_date_summary(Vec::new());
     }
 
     let mut years: Vec<YearSummaryV2> = Vec::with_capacity(years_map.len());
@@ -1369,6 +1381,112 @@ mod tests {
 
         let years = calculate_years_v2(&contributions);
         assert_eq!(years.len(), 0); // Should skip invalid dates
+    }
+
+    // The invalid-date diagnostic is deferred while the TUI owns stderr and the
+    // TUI re-aggregates on every refresh, so it must stay one current summary
+    // per aggregation (latest-scan slot) rather than one line per row per
+    // refresh, and a clean aggregation must clear it.
+    #[test]
+    #[serial_test::serial]
+    fn invalid_dates_warn_once_per_aggregation_not_per_row() {
+        let mut restore = crate::tui_signal::TuiActiveGuard::capture();
+        restore.set(false);
+        assert!(
+            crate::tui_signal::take_deferred_stderr_for_test().is_empty(),
+            "the test must not inherit deferred diagnostics"
+        );
+        restore.set(true);
+
+        let make_invalid = |date: &str| DailyContributionV2 {
+            date: date.to_string(),
+            totals: DailyTotalsV2 {
+                tokens: 1000,
+                cost: 0.05,
+                messages: 1,
+                cost_provenance: None,
+            },
+            intensity: 0,
+            token_breakdown: TokenBreakdown::default(),
+            clients: Vec::new(),
+            active_time_ms: None,
+        };
+
+        let contributions = vec![
+            make_invalid("x"),
+            make_invalid("ab"),
+            make_invalid(""),
+            DailyContributionV2 {
+                date: "2024-06-15".to_string(),
+                totals: DailyTotalsV2 {
+                    tokens: 2000,
+                    cost: 0.10,
+                    messages: 1,
+                    cost_provenance: None,
+                },
+                intensity: 0,
+                token_breakdown: TokenBreakdown::default(),
+                clients: Vec::new(),
+                active_time_ms: None,
+            },
+        ];
+
+        let years = calculate_years_v2(&contributions);
+        assert_eq!(years.len(), 1);
+        assert_eq!(years[0].year, "2024");
+
+        let warnings = crate::tui_signal::take_deferred_stderr_for_test();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "one summary per aggregation, not one per row: {warnings:?}"
+        );
+        assert!(warnings[0].contains("3"), "counted rows: {}", warnings[0]);
+
+        // A second, smaller corruption replaces the first summary instead of
+        // stacking a second copy...
+        calculate_years_v2(&[
+            make_invalid("x"),
+            DailyContributionV2 {
+                date: "2025-01-01".to_string(),
+                totals: DailyTotalsV2 {
+                    tokens: 5,
+                    cost: 0.01,
+                    messages: 1,
+                    cost_provenance: None,
+                },
+                intensity: 0,
+                token_breakdown: TokenBreakdown::default(),
+                clients: Vec::new(),
+                active_time_ms: None,
+            },
+        ]);
+        let warnings = crate::tui_signal::take_deferred_stderr_for_test();
+        assert_eq!(
+            warnings,
+            ["Warning: Skipping 1 contribution(s) with invalid dates while summarizing years"],
+            "the latest refresh replaces the previous summary: {warnings:?}"
+        );
+
+        // ...and a clean aggregation clears the slot instead of reporting the
+        // stale corruption at exit.
+        calculate_years_v2(&[DailyContributionV2 {
+            date: "2025-02-01".to_string(),
+            totals: DailyTotalsV2 {
+                tokens: 6,
+                cost: 0.01,
+                messages: 1,
+                cost_provenance: None,
+            },
+            intensity: 0,
+            token_breakdown: TokenBreakdown::default(),
+            clients: Vec::new(),
+            active_time_ms: None,
+        }]);
+        assert!(crate::tui_signal::take_deferred_stderr_for_test().is_empty());
+
+        restore.set(false);
+        assert!(crate::tui_signal::take_deferred_stderr_for_test().is_empty());
     }
 
     #[test]
