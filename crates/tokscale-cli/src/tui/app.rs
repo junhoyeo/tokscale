@@ -381,6 +381,9 @@ pub struct App {
     pub source_cache_persisting: bool,
 
     pub needs_reload: bool,
+    /// When set, the event loop clears the terminal buffer before the next
+    /// draw so diff-based rendering repaints every cell cleanly.
+    pub needs_redraw: bool,
 
     pub dialog_stack: DialogStack,
 
@@ -562,6 +565,7 @@ impl App {
             background_loading: false,
             source_cache_persisting: false,
             needs_reload: false,
+            needs_redraw: false,
             dialog_stack,
             dialog_needs_reload,
             dialog_language_selected,
@@ -622,6 +626,7 @@ impl App {
         self.data = data;
         self.data_version = self.data_version.saturating_add(1);
         self.last_refresh = Instant::now();
+        self.needs_redraw = true;
         self.build_model_shade_map();
         self.minutely_sort_cache.borrow_mut().take();
 
@@ -738,6 +743,7 @@ impl App {
                     let preserve_status = self.usage_fetch_preserve_status;
                     self.usage_fetch_preserve_status = false;
                     self.usage_rx = None;
+                    self.needs_redraw = true;
                     self.subscription_usage = report.outputs;
                     self.usage_fetch_diagnostics = report.diagnostics;
                     if !self.subscription_usage.is_empty() {
@@ -759,6 +765,7 @@ impl App {
                     let preserve_status = self.usage_fetch_preserve_status;
                     self.usage_fetch_preserve_status = false;
                     self.usage_rx = None;
+                    self.needs_redraw = true;
                     if !preserve_status {
                         self.status_message = Some("Usage fetch failed".into());
                         self.status_message_time = Some(std::time::Instant::now());
@@ -900,6 +907,13 @@ impl App {
             return true;
         }
 
+        if matches!(code, KeyCode::Char('l') | KeyCode::Char('L'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.needs_redraw = true;
+            return false;
+        }
+
         if self.dialog_stack.is_active() {
             if let Some(metric) = self.dialog_stack.handle_key(key.code) {
                 self.set_cache_metric(metric);
@@ -986,6 +1000,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.last_auto_refresh = Instant::now();
+                self.needs_redraw = true;
                 if self.current_tab == Tab::Usage {
                     self.refresh_usage();
                 } else if self.background_loading || self.source_cache_persisting {
@@ -6475,5 +6490,52 @@ mod tests {
         // Press 'i' to close it (hotkey dismiss)
         app.handle_key_event(key(KeyCode::Char('i')));
         assert!(!app.dialog_stack.is_active());
+    }
+
+    #[test]
+    fn test_ctrl_l_requests_full_redraw_without_toggling_light_mode() {
+        let mut app = make_app();
+        let initial_light_mode = app.theme.is_light();
+        assert!(!app.needs_redraw);
+
+        let quit = app.handle_key_event(key_with_mod(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(!quit);
+        assert!(app.needs_redraw);
+        assert_eq!(app.theme.is_light(), initial_light_mode);
+
+        // Works even while a dialog is open
+        app.needs_redraw = false;
+        app.handle_key_event(key(KeyCode::Char('k')));
+        assert!(app.dialog_stack.is_active());
+        app.handle_key_event(key_with_mod(KeyCode::Char('L'), KeyModifiers::CONTROL));
+        assert!(app.needs_redraw);
+        assert!(app.dialog_stack.is_active());
+    }
+
+    #[test]
+    fn test_update_data_and_manual_refresh_request_full_redraw() {
+        let mut app = make_app();
+        assert!(!app.needs_redraw);
+
+        app.update_data(UsageData::default());
+        assert!(app.needs_redraw);
+
+        app.needs_redraw = false;
+        app.handle_key_event(key(KeyCode::Char('r')));
+        assert!(app.needs_redraw);
+    }
+
+    #[test]
+    fn test_usage_background_fetch_completion_requests_full_redraw() {
+        let mut app = make_app();
+        app.needs_redraw = false;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.usage_rx = Some(rx);
+        tx.send(crate::commands::usage::UsageFetchReport::default())
+            .unwrap();
+
+        app.on_tick();
+        assert!(app.needs_redraw);
+        assert!(app.usage_rx.is_none());
     }
 }

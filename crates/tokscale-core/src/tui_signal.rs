@@ -69,7 +69,7 @@ fn route_stderr(message: String) -> Option<String> {
     }
 }
 
-pub(crate) fn emit_or_defer_stderr(message: String) {
+pub fn emit_or_defer_stderr(message: String) {
     if let Some(message) = route_stderr(message) {
         eprintln!("{message}");
     }

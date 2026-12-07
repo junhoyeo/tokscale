@@ -293,10 +293,10 @@ pub fn calculate_years_v2(contributions: &[DailyContributionV2]) -> Vec<YearSumm
     for c in contributions {
         // Guard against short/invalid date strings
         if c.date.len() < 4 {
-            eprintln!(
+            crate::tui_signal::emit_or_defer_stderr(format!(
                 "Warning: Skipping contribution with invalid date '{}' ({} tokens, ${:.4} cost)",
                 c.date, c.totals.tokens, c.totals.cost
-            );
+            ));
             continue;
         }
         let year = &c.date[0..4];
