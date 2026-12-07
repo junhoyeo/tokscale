@@ -20,7 +20,11 @@ const API_BASE: &str = "https://api.factory.ai/api/v1/analytics/tokens";
 const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const FACTORY_API_KEY_ENV: &str = "FACTORY_API_KEY";
 const REFRESH_WINDOW_DAYS: i64 = 89;
-const FULL_WINDOW_DAYS: i64 = 364;
+/// `--full` fetches the whole available history: the /tokens endpoint puts no
+/// cap on the date range (docs.factory.com/api-reference/analytics), so start
+/// before any possible organization existed and let the API return what it
+/// has.
+const FULL_SYNC_START_DATE: &str = "2015-01-01";
 pub const AUTO_SYNC_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -276,6 +280,17 @@ fn merge_rows(previous: &[Value], mut fresh: Vec<Value>, refresh_start: NaiveDat
     rows
 }
 
+/// Start date for a sync: the rolling refresh window for incremental syncs,
+/// or a fixed pre-Factory date for `--full` (the API caps neither).
+fn sync_window_start(full: bool, end: NaiveDate) -> NaiveDate {
+    if full {
+        NaiveDate::parse_from_str(FULL_SYNC_START_DATE, "%Y-%m-%d")
+            .expect("FULL_SYNC_START_DATE is a valid date")
+    } else {
+        end - Duration::days(REFRESH_WINDOW_DAYS)
+    }
+}
+
 async fn fetch_usage(
     credentials: &FactoryCloudCredentials,
     full: bool,
@@ -283,12 +298,7 @@ async fn fetch_usage(
     let client = http_client()?;
     let end = chrono::Utc::now().date_naive();
     let identity = credentials_identity(credentials);
-    let start = end
-        - Duration::days(if full {
-            FULL_WINDOW_DAYS
-        } else {
-            REFRESH_WINDOW_DAYS
-        });
+    let start = sync_window_start(full, end);
     let fresh = fetch_rows(&client, &credentials.api_key, start, end).await?;
     let billing_strategy = Some("byok_only".to_string());
     Ok((
@@ -602,6 +612,22 @@ mod tests {
             "cache_write_tokens": 0,
             "output_tokens": 1
         })
+    }
+
+    #[test]
+    fn full_sync_requests_the_whole_available_range() {
+        // docs.factory.com/api-reference/analytics: /tokens startDate has "No
+        // cap on the range", so --full must reach back past any fixed window
+        // rather than only the last ~364 days.
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let start = sync_window_start(true, today);
+        assert!(
+            (today - start).num_days() > 400,
+            "--full must request more than a 364-day window, got {} days",
+            (today - start).num_days()
+        );
+        let refresh = sync_window_start(false, today);
+        assert_eq!((today - refresh).num_days(), REFRESH_WINDOW_DAYS);
     }
 
     #[test]
