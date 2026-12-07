@@ -3929,7 +3929,10 @@ mod tests {
         use std::process::Command;
         let sleeper = Command::new("sleep")
             .arg("30")
-            .env("ANTIGRAVITY_SERVER_CSRF_TOKEN", "48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+            .env(
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            )
             .spawn()
             .expect("spawn sleeper");
         let pid = sleeper.id();
@@ -3946,7 +3949,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             token = process_env_csrf_token(pid);
         }
-        assert_eq!(token.as_deref(), Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785"));
+        assert_eq!(
+            token.as_deref(),
+            Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+        );
     }
 
     #[cfg(target_os = "linux")]
