@@ -85,6 +85,7 @@ async fn async_credentials() -> Result<Option<FactoryCredentials>> {
     if let Some(credentials) = env_credential() {
         return Ok(Some(credentials));
     }
+    let mut auth_v2_error = None;
     if let Some(home) = crate::factory_auth::factory_home_dir() {
         match crate::factory_auth::resolve_user_token(&home).await {
             Ok(Some(auth)) => {
@@ -94,10 +95,19 @@ async fn async_credentials() -> Result<Option<FactoryCredentials>> {
                 }));
             }
             Ok(None) => {}
-            Err(error) => return Err(error),
+            Err(error) => auth_v2_error = Some(error),
         }
     }
-    Ok(legacy_auth_credential())
+    // A broken auth.v2 (expired session, failed refresh) must not hide a
+    // usable legacy credential; only surface the refresh error when there
+    // is nothing else to fall back on.
+    if let Some(legacy) = legacy_auth_credential() {
+        return Ok(Some(legacy));
+    }
+    if let Some(error) = auth_v2_error {
+        return Err(error);
+    }
+    Ok(None)
 }
 
 fn clamp_finite_percent(percent: f64) -> Option<f64> {

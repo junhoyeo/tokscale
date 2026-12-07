@@ -337,7 +337,7 @@ async fn fetch_subscription_day(
 /// meter's `userTokens` almost exactly. Self-serve Factory orgs are
 /// single-user, so the org total is the user's consumption; in multi-user
 /// orgs the rows are org-wide and the documentation says so.
-fn user_billable_tokens(body: &Value, _user_id: Option<&str>) -> Option<i64> {
+fn billable_tokens(body: &Value) -> Option<i64> {
     body.get("totalUsage")
         .and_then(|total| total.get("billableTokens"))
         .and_then(Value::as_i64)
@@ -348,7 +348,6 @@ fn user_billable_tokens(body: &Value, _user_id: Option<&str>) -> Option<i64> {
 async fn fetch_subscription_rows(
     client: &reqwest::Client,
     token: &str,
-    user_id: Option<&str>,
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<Value>> {
@@ -359,7 +358,7 @@ async fn fetch_subscription_rows(
         match fetch_subscription_day(client, token, date).await {
             Ok(body) => {
                 consecutive_failures = 0;
-                if let Some(tokens) = user_billable_tokens(&body, user_id) {
+                if let Some(tokens) = billable_tokens(&body) {
                     if tokens > 0 {
                         rows.push(serde_json::json!({
                             "date": date.to_string(),
@@ -535,13 +534,18 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             Err(error) => errors.push(format!("analytics: {error:#}")),
         }
     }
+    // Subscription days are fetched one POST per day, so `--full`'s
+    // 2015 start date would mean thousands of requests; billing-period
+    // consumption is only meaningful over the rolling window anyway. The
+    // same window bounds the merge so `--full` never drops accumulated
+    // history it cannot re-fetch.
+    let subscription_start = end - Duration::days(REFRESH_WINDOW_DAYS);
     let mut subscription_rows: Option<Vec<Value>> = None;
     if let Some(auth) = &user_auth {
         match fetch_subscription_rows(
             &client,
             &auth.access_token,
-            auth.user_id.as_deref(),
-            start,
+            subscription_start,
             end,
         )
         .await
@@ -581,7 +585,9 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             None => previous_items,
         };
         let subscription_items = match subscription_rows {
-            Some(fresh) => merge_subscription_rows(&previous_subscription, fresh, start),
+            Some(fresh) => {
+                merge_subscription_rows(&previous_subscription, fresh, subscription_start)
+            }
             None => previous_subscription,
         };
         let user_ids = analytics
@@ -1033,13 +1039,13 @@ mod tests {
             "codingUsage": [{"userId": "user_a", "billableTokens": 0, "droidCommits": 1}],
             "totalUsage": {"billableTokens": 633297}
         });
-        assert_eq!(user_billable_tokens(&body, Some("user_a")), Some(633297));
+        assert_eq!(billable_tokens(&body), Some(633297));
     }
 
     #[test]
     fn billable_tokens_missing_when_no_total() {
         let body = serde_json::json!({"codingUsage": []});
-        assert_eq!(user_billable_tokens(&body, Some("user_a")), None);
+        assert_eq!(billable_tokens(&body), None);
     }
 
     #[test]
