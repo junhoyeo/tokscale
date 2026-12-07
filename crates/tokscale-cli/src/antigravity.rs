@@ -3923,36 +3923,127 @@ mod tests {
         ));
     }
 
+    /// Spawns a `sleep` process carrying the given variables so
+    /// `process_env_csrf_token` has a real `/proc/<pid>/environ` to read.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn process_env_csrf_token_reads_candidate_environment() {
+    fn spawn_csrf_sleeper(envs: &[(&str, &str)]) -> KillOnDrop {
         use std::process::Command;
-        let sleeper = Command::new("sleep")
-            .arg("30")
-            .env(
-                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
-                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
-            )
-            .spawn()
-            .expect("spawn sleeper");
-        let pid = sleeper.id();
-        let _guard = KillOnDrop(sleeper);
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        for (name, value) in envs {
+            cmd.env(name, value);
+        }
+        KillOnDrop(cmd.spawn().expect("spawn sleeper"))
+    }
 
-        // /proc/<pid>/environ can read back empty until the child's exec
-        // settles after posix_spawn, so poll briefly like a real sync would
-        // across refreshes instead of asserting on the first instant.
-        let mut token = process_env_csrf_token(pid);
+    /// /proc/<pid>/environ can read back empty until the child's exec
+    /// settles after posix_spawn, so poll until a marker variable is
+    /// visible instead of asserting on the first instant.
+    #[cfg(target_os = "linux")]
+    fn wait_for_sleeper_environ(guard: &KillOnDrop) -> bool {
+        let needle = b"TOKSCALE_TEST_ENV_SETTLED=1";
         for _ in 0..50 {
-            if token.is_some() {
-                break;
+            if let Ok(environ) = std::fs::read(format!("/proc/{}/environ", guard.0.id())) {
+                if environ
+                    .split(|byte| *byte == 0)
+                    .any(|entry| entry == needle)
+                {
+                    return true;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
-            token = process_env_csrf_token(pid);
         }
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_reads_server_token_from_environment() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            (
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            ),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
         assert_eq!(
-            token.as_deref(),
+            process_env_csrf_token(guard.0.id()).as_deref(),
             Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_falls_back_to_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_prefers_server_token_over_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            (
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            ),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_rejects_short_and_non_hex_values() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "too-short"),
+            (
+                "ANTIGRAVITY_CSRF_TOKEN",
+                "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+            ),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_skips_invalid_server_token_for_valid_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "too-short"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_ignores_unrelated_variables() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("OTHER_TOKEN", "48bae936-eab4-4b1d-afdb-3d20ca8ec785"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -3962,6 +4053,7 @@ mod tests {
     impl Drop for KillOnDrop {
         fn drop(&mut self) {
             let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 
