@@ -152,6 +152,7 @@ describe("SettingsClient profile display name editor", () => {
       );
     });
 
+    expect(input.value).toBe("Custom Miguel");
     expect(saveButton.disabled).toBe(true);
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/settings/profile",

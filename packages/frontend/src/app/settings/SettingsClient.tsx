@@ -1009,7 +1009,6 @@ export default function SettingsClient() {
         throw new Error(data.error || "Failed to update display name");
       }
 
-      const previousDisplayName = user?.displayName ?? "";
       setUser({
         id: data.user.id,
         username: data.user.username,
@@ -1018,11 +1017,7 @@ export default function SettingsClient() {
         avatarUrl: data.user.avatarUrl,
         email: data.user.email,
       });
-      setDisplayNameInput((current) =>
-        current === previousDisplayName
-          ? (data.user.displayName ?? "")
-          : current
-      );
+      setDisplayNameInput(data.user.displayName ?? "");
       setDisplayNameMessage(
         data.user.displayNameCustom
           ? "Display name updated."
