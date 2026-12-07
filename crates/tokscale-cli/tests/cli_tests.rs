@@ -6431,6 +6431,22 @@ fn test_graph_empty_contributions() {
 
 // ── No-spinner flag tests ──────────────────────────────────────────────────
 
+/// `tokscale tui` drives the alternate screen through a raw-mode terminal. With
+/// piped stdio it must explain that instead of failing with a bare errno such as
+/// "No such device or address (os error 6)".
+#[test]
+fn test_tui_without_a_terminal_reports_a_usage_error() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .arg("tui")
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("interactive terminal")
+                .and(predicate::str::contains("--light or --json")),
+        );
+}
+
 #[test]
 fn test_models_no_spinner_flag() {
     let tmp = create_temp_fixture_dir();
