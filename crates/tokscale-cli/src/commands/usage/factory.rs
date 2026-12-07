@@ -224,11 +224,14 @@ fn subscription_metrics(usage: &Value) -> Vec<UsageMetric> {
     let end_reset = usage
         .get("endDate")
         .and_then(Value::as_i64)
-        .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms))
+        .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|time| time.to_rfc3339());
     for (key, label) in [("standard", "Std allowance"), ("premium", "Prem allowance")] {
         let Some(tier) = usage.get(key) else { continue };
-        let user_tokens = tier.get("userTokens").and_then(Value::as_f64).unwrap_or(0.0);
+        let user_tokens = tier
+            .get("userTokens")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         let allowance = tier
             .get("totalAllowance")
             .and_then(Value::as_f64)
@@ -467,7 +470,10 @@ mod tests {
         assert_eq!(metric.used_percent, 50.0);
         assert_eq!(metric.remaining_percent, 50.0);
         assert_eq!(metric.remaining_label.as_deref(), Some("100M/200M"));
-        assert!(metric.resets_at.is_some(), "billing period end carries over");
+        assert!(
+            metric.resets_at.is_some(),
+            "billing period end carries over"
+        );
     }
 
     #[test]
@@ -525,7 +531,8 @@ mod tests {
     #[test]
     fn compose_output_errors_when_both_sources_empty() {
         let limits = serde_json::json!({"limits": {}, "hasActiveSubscription": true});
-        let empty_usage = serde_json::json!({"usage": {"standard": {"userTokens": 0, "totalAllowance": 0}}});
+        let empty_usage =
+            serde_json::json!({"usage": {"standard": {"userTokens": 0, "totalAllowance": 0}}});
         assert!(compose_output(Some(&limits), Some(&empty_usage), "test").is_err());
         assert!(compose_output(None, None, "test").is_err());
     }

@@ -196,7 +196,6 @@ fn usage_cache_age() -> Option<std::time::Duration> {
         .and_then(|modified| modified.elapsed().ok())
 }
 
-
 fn http_client() -> Result<reqwest::Client> {
     tokscale_core::http::client_builder()
         .timeout(HTTP_TIMEOUT)
@@ -371,15 +370,11 @@ async fn fetch_subscription_rows(
             }
             Err(error) => {
                 if format!("{error:#}").contains("unauthorized") {
-                    anyhow::bail!(
-                        "Factory rejected the user session token for subscription usage"
-                    );
+                    anyhow::bail!("Factory rejected the user session token for subscription usage");
                 }
                 consecutive_failures += 1;
                 if consecutive_failures >= 5 {
-                    anyhow::bail!(
-                        "Factory subscription usage requests keep failing: {error:#}"
-                    );
+                    anyhow::bail!("Factory subscription usage requests keep failing: {error:#}");
                 }
             }
         }
@@ -471,10 +466,7 @@ fn cache_identity(
 ) -> String {
     match (analytics, user_auth) {
         (Some(credentials), _) => credentials_identity(credentials),
-        (None, Some(auth)) => format!(
-            "user:{}",
-            auth.user_id.as_deref().unwrap_or("unknown")
-        ),
+        (None, Some(auth)) => format!("user:{}", auth.user_id.as_deref().unwrap_or("unknown")),
         (None, None) => "unscoped".to_string(),
     }
 }
@@ -572,8 +564,8 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
     }
 
     let write_result = lock_usage_cache().and_then(|_lock| {
-        let previous = load_usage_cache()
-            .filter(|cache| cache.identity.as_deref() == Some(identity.as_str()));
+        let previous =
+            load_usage_cache().filter(|cache| cache.identity.as_deref() == Some(identity.as_str()));
         let previous_items = previous
             .as_ref()
             .map(|cache| cache.items.clone())
@@ -889,7 +881,10 @@ pub fn run_factory_cloud_sync(json: bool, full: bool) -> Result<()> {
         }
         println!("{}", summary.green());
         if let Some(error) = result.error.as_deref().filter(|e| !e.is_empty()) {
-            println!("{}", format!("  Factory Cloud partial sync: {error}").yellow());
+            println!(
+                "{}",
+                format!("  Factory Cloud partial sync: {error}").yellow()
+            );
         }
     }
     if result.synced {

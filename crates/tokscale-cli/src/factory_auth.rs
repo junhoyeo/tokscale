@@ -91,13 +91,18 @@ fn parse_blob(content: &str) -> Result<([u8; 16], [u8; 16], Vec<u8>)> {
         let raw = B64
             .decode(part.ok_or_else(|| anyhow!("auth.v2 blob missing {what} segment"))?)
             .with_context(|| format!("auth.v2 blob {what} segment is not valid base64"))?;
-        raw.try_into()
-            .map_err(|v: Vec<u8>| anyhow!("auth.v2 blob {what} segment is {} bytes, want 16", v.len()))
+        raw.try_into().map_err(|v: Vec<u8>| {
+            anyhow!("auth.v2 blob {what} segment is {} bytes, want 16", v.len())
+        })
     };
     let iv = decode16(parts.next(), "iv")?;
     let tag = decode16(parts.next(), "tag")?;
     let ct = B64
-        .decode(parts.next().ok_or_else(|| anyhow!("auth.v2 blob missing ciphertext segment"))?)
+        .decode(
+            parts
+                .next()
+                .ok_or_else(|| anyhow!("auth.v2 blob missing ciphertext segment"))?,
+        )
         .context("auth.v2 blob ciphertext is not valid base64")?;
     if parts.next().is_some() {
         return Err(anyhow!("auth.v2 blob has more than three segments"));
@@ -148,7 +153,10 @@ fn jwt_claims(token: &str) -> (Option<i64>, Option<String>, Option<String>, Opti
         None => return (None, None, None, None),
     };
     let exp = payload.get("exp").and_then(Value::as_i64);
-    let sub = payload.get("sub").and_then(Value::as_str).map(str::to_string);
+    let sub = payload
+        .get("sub")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let org = payload
         .get("org_id")
         .and_then(Value::as_str)
@@ -217,8 +225,8 @@ fn backend_key(factory_home: &Path, backend: AuthBackend) -> Result<[u8; 32]> {
 }
 
 fn decrypt_blob(path: &Path, key: &[u8; 32], backend: AuthBackend) -> Result<AuthV2> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let (iv, tag, ct) = parse_blob(&content)?;
     let plaintext_bytes = decrypt(key, &iv, &tag, &ct)?;
     let plaintext = parse_plaintext(&plaintext_bytes)?;
@@ -480,12 +488,22 @@ mod tests {
     fn parse_blob_rejects_missing_segments() {
         assert!(parse_blob("").is_err());
         assert!(parse_blob("AAAA").is_err());
-        assert!(parse_blob(&format!("{}:{}", B64.encode([0u8; 16]), B64.encode([0u8; 16]))).is_err());
+        assert!(parse_blob(&format!(
+            "{}:{}",
+            B64.encode([0u8; 16]),
+            B64.encode([0u8; 16])
+        ))
+        .is_err());
     }
 
     #[test]
     fn parse_blob_rejects_wrong_iv_len() {
-        let bad = format!("{}:{}:{}", B64.encode([0u8; 12]), B64.encode([0u8; 16]), B64.encode(b"x"));
+        let bad = format!(
+            "{}:{}:{}",
+            B64.encode([0u8; 12]),
+            B64.encode([0u8; 16]),
+            B64.encode(b"x")
+        );
         assert!(parse_blob(&bad).is_err());
     }
 
@@ -583,7 +601,13 @@ mod tests {
         assert!(parse_refresh_response(&serde_json::json!({"access_token": "at"})).is_err());
     }
 
-    fn write_backend(dir: &Path, backend: AuthBackend, key: &[u8; 32], access: &str, refresh: &str) {
+    fn write_backend(
+        dir: &Path,
+        backend: AuthBackend,
+        key: &[u8; 32],
+        access: &str,
+        refresh: &str,
+    ) {
         std::fs::create_dir_all(dir).unwrap();
         let pt = plaintext_json(access, refresh);
         let blob = make_blob(key, &pt, [3u8; 16]);
@@ -648,11 +672,18 @@ mod tests {
         assert_eq!(reread.refresh_token.as_deref(), Some("rt-new"));
         // Unrelated fields survive the rotation untouched.
         assert_eq!(
-            reread.plaintext.get("active_organization_id").and_then(Value::as_str),
+            reread
+                .plaintext
+                .get("active_organization_id")
+                .and_then(Value::as_str),
             Some("ext-org-123")
         );
         assert_eq!(
-            reread.plaintext.get("whoami").and_then(|w| w.get("isEnterprise")).and_then(Value::as_bool),
+            reread
+                .plaintext
+                .get("whoami")
+                .and_then(|w| w.get("isEnterprise"))
+                .and_then(Value::as_bool),
             Some(false)
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -663,7 +694,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("tokscale-test-perm-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("tokscale-test-perm-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let key = test_key();
             let old = fake_jwt(1_000_000_000, "user_abc", "org", "client");
@@ -671,7 +703,11 @@ mod tests {
             std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
             let auth = load_auth_v2(&dir).expect("loads");
             write_back(&auth, &old, "rt-new").unwrap();
-            let mode = std::fs::metadata(auth.blob_path).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(auth.blob_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600, "blob must stay owner-only");
             let _ = std::fs::remove_dir_all(&dir);
         }

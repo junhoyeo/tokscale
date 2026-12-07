@@ -333,7 +333,7 @@ fn subscription_row_to_message(row: &FactoryCloudSubscriptionRow) -> Option<Unif
     let mut message = UnifiedMessage::new(
         CLIENT_ID,
         SUBSCRIPTION_MODEL,
-        CLIENT_ID.to_string(),
+        CLIENT_ID,
         session_id,
         timestamp,
         breakdown,
