@@ -69,18 +69,15 @@ impl ClientPickerDialog {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        if self.filtered_indices.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let max = self.filtered_indices.len() as isize;
-        let mut next = self.selected as isize + delta;
-        if next < 0 {
-            next = max - 1;
-        } else if next >= max {
-            next = 0;
-        }
-        self.selected = next as usize;
+        let last = self.filtered_indices.len().saturating_sub(1);
+        self.selected = self.selected.saturating_add_signed(delta).min(last);
+    }
+
+    fn scroll_start(&self, visible_height: usize) -> usize {
+        let center_row = visible_height.saturating_sub(1) / 2;
+        self.selected
+            .saturating_sub(center_row)
+            .min(self.filtered_indices.len().saturating_sub(visible_height))
     }
 
     /// Toggle the currently highlighted source. Refuses to disable the
@@ -181,21 +178,15 @@ impl DialogContent for ClientPickerDialog {
 
         let list_area = rows[2];
         let visible_height = list_area.height as usize;
-        let scroll = if self.selected >= visible_height && visible_height > 0 {
-            self.selected.saturating_sub(visible_height - 1)
-        } else {
-            0
-        };
-
+        let scroll = self.scroll_start(visible_height);
         let mut items: Vec<ListItem> = Vec::new();
-        for (flat_idx, &idx) in self.filtered_indices.iter().enumerate() {
-            if flat_idx < scroll {
-                continue;
-            }
-            if items.len() >= visible_height {
-                break;
-            }
-
+        for (flat_idx, &idx) in self
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(visible_height)
+        {
             let source = self.sources[idx];
             let is_selected = flat_idx == self.selected;
             let is_enabled = self.enabled.borrow().contains(&source);
@@ -236,7 +227,12 @@ impl DialogContent for ClientPickerDialog {
         frame.render_widget(List::new(items), list_area);
 
         let hint_text = if self.searching {
-            tr(self.lang, MessageKey::HelpBack).to_string()
+            let back = tr(self.lang, MessageKey::HelpBack);
+            let separator = glyphs.spaced_separator;
+            format!(
+                "{}{separator}Enter{separator}{back}",
+                glyphs.vertical_navigation
+            )
         } else {
             tr_with_glyphs(self.lang, MessageKey::ClientDialogHint, glyphs)
         };
@@ -348,5 +344,70 @@ mod tests {
         assert!(!enabled.borrow().contains(&command_code));
         assert!(*needs_reload.borrow());
         assert!(matches!(picker.handle_escape(), DialogResult::Close));
+    }
+    #[test]
+    fn substring_matches_can_be_toggled_with_arrows_and_enter() {
+        let claude = ClientFilter::from_client_id(tokscale_core::ClientId::Claude);
+        let command = ClientFilter::from_client_id(client_ui::from_hotkey('d').unwrap());
+        let codex = ClientFilter::from_client_id(tokscale_core::ClientId::Codex);
+        let enabled = Rc::new(RefCell::new(HashSet::from([codex, claude])));
+        let mut picker = ClientPickerDialog::new(
+            Rc::clone(&enabled),
+            Rc::new(RefCell::new(false)),
+            TuiLanguage::En,
+        );
+
+        picker.handle_key(KeyCode::Char('/'));
+        for c in "CoD".chars() {
+            picker.handle_key(KeyCode::Char(c));
+        }
+        let matches: Vec<_> = picker
+            .filtered_indices
+            .iter()
+            .map(|&idx| picker.sources[idx])
+            .collect();
+        assert!(matches.contains(&claude));
+        assert!(matches.contains(&command));
+        assert!(matches.contains(&codex));
+
+        for target in [command, claude] {
+            let row = matches.iter().position(|&item| item == target).unwrap();
+            for _ in picker.selected..row {
+                picker.handle_key(KeyCode::Down);
+            }
+            for _ in row..picker.selected {
+                picker.handle_key(KeyCode::Up);
+            }
+            picker.handle_key(KeyCode::Enter);
+        }
+
+        assert_eq!(*enabled.borrow(), HashSet::from([codex, command]));
+        assert_eq!(picker.filter, "CoD");
+        assert!(picker.searching);
+    }
+
+    #[test]
+    fn selection_stays_centered_until_the_list_reaches_an_edge() {
+        let mut picker = ClientPickerDialog::new(
+            Rc::new(RefCell::new(HashSet::new())),
+            Rc::new(RefCell::new(false)),
+            TuiLanguage::En,
+        );
+        picker.filtered_indices.truncate(12);
+
+        for (selected, expected_scroll) in
+            [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 7].into_iter().enumerate()
+        {
+            assert_eq!(picker.selected, selected);
+            assert_eq!(picker.scroll_start(5), expected_scroll);
+            picker.handle_key(KeyCode::Down);
+        }
+        assert_eq!(picker.selected, 11);
+        assert_eq!(picker.scroll_start(20), 0);
+        for _ in 0..13 {
+            picker.handle_key(KeyCode::Up);
+        }
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.scroll_start(5), 0);
     }
 }
