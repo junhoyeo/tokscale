@@ -29,9 +29,10 @@ export const WITHHOLDING_MAX_TOKENS_PER_MESSAGE = 100_000_000;
  * zero, so its first such snapshot is one message carrying accumulated tokens.
  * Claude and cc-mirror variants merge count-neutral advisor/tool-result tokens
  * into model buckets that can also contain counted assistant messages. Devin
- * Cloud Analytics rows are grouped by UTC day, session, and model rather than
- * by individual inference. Once aggregated, those supplementary tokens cannot
- * be subtracted reliably.
+ * Cloud Analytics rows are grouped by UTC day, session, and model, and Factory
+ * Cloud Analytics rows by UTC day and model, rather than by individual
+ * inference. Once aggregated, those supplementary tokens cannot be subtracted
+ * reliably.
  *
  * Daily and lifetime token ceilings still apply to these clients, but dividing
  * their cumulative token bucket by `messages` does not measure a single LLM
@@ -48,6 +49,7 @@ export const NON_PER_INFERENCE_MESSAGE_CLIENTS = [
   "devin-cloud",
   "devin-desktop",
   "droid",
+  "factory-cloud",
   "fx",
   "goose",
   "grok",

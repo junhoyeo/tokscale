@@ -1102,7 +1102,7 @@ mod tests {
         home: Option<OsString>,
         config_dir: Option<OsString>,
         capy_api_key: Option<OsString>,
-        devin_api_key: Option<OsString>,
+        factory_api_key: Option<OsString>,
     }
 
     impl CacheEnv {
@@ -1111,7 +1111,7 @@ mod tests {
                 home: env::var_os("HOME"),
                 config_dir: env::var_os("TOKSCALE_CONFIG_DIR"),
                 capy_api_key: env::var_os("CAPY_API_KEY"),
-                devin_api_key: env::var_os("DEVIN_API_KEY"),
+                factory_api_key: env::var_os("FACTORY_API_KEY"),
             }
         }
 
@@ -1121,7 +1121,7 @@ mod tests {
                 env::set_var("HOME", root);
                 env::set_var("TOKSCALE_CONFIG_DIR", root.join("config"));
                 env::remove_var("CAPY_API_KEY");
-                env::remove_var("DEVIN_API_KEY");
+                env::remove_var("FACTORY_API_KEY");
             }
             saved
         }
@@ -1142,9 +1142,9 @@ mod tests {
                     Some(value) => env::set_var("CAPY_API_KEY", value),
                     None => env::remove_var("CAPY_API_KEY"),
                 }
-                match &self.devin_api_key {
-                    Some(value) => env::set_var("DEVIN_API_KEY", value),
-                    None => env::remove_var("DEVIN_API_KEY"),
+                match &self.factory_api_key {
+                    Some(value) => env::set_var("FACTORY_API_KEY", value),
+                    None => env::remove_var("FACTORY_API_KEY"),
                 }
             }
         }
@@ -1451,6 +1451,53 @@ mod tests {
 
         unsafe {
             env::set_var("DEVIN_API_KEY", "devin_cloud_scope_b_synthetic");
+        }
+        let result = classify_cached_payload(
+            payload,
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(result, CacheResult::Miss));
+    }
+
+
+    #[test]
+    #[serial]
+    fn a_cache_from_another_factory_cloud_scope_misses() {
+        let temp = TempDir::new().unwrap();
+        let _env = CacheEnv::redirect(temp.path());
+        let factory_cloud_dir = crate::factory_cloud::get_factory_cloud_cache_dir();
+        fs::create_dir_all(&factory_cloud_dir).unwrap();
+        fs::write(
+            factory_cloud_dir.join("usage.json"),
+            r#"{"identity":"stale-factory-cloud-scope","items":[]}"#,
+        )
+        .unwrap();
+        unsafe {
+            env::set_var("FACTORY_API_KEY", "factory_cloud_scope_a_synthetic");
+        }
+
+        let clients = make_filters(&[ClientFilter::FactoryCloud], false);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&with_current_generation(LEGACY_FALLBACK_PAYLOAD)).unwrap();
+        value["enabledClients"] = serde_json::json!(["factory-cloud"]);
+        value["factoryCloudScopeIdentity"] =
+            serde_json::json!(factory_cloud_scope_identity(&clients));
+        let payload: CachedTUIData = serde_json::from_value(value).unwrap();
+        let matching = classify_cached_payload(
+            payload.clone(),
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(
+            matching,
+            CacheResult::Fresh(_) | CacheResult::Stale(_)
+        ));
+
+        unsafe {
+            env::set_var("FACTORY_API_KEY", "factory_cloud_scope_b_synthetic");
         }
         let result = classify_cached_payload(
             payload,

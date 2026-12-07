@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use chrono::{Duration, NaiveDate};
 use colored::Colorize;
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -96,6 +97,20 @@ fn write_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+fn lock_usage_cache() -> Result<fs::File> {
+    ensure_cache_dir()?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(get_factory_cloud_cache_dir().join("usage.lock"))
+        .context("Failed to open Factory Cloud cache lock")?;
+    lock.lock_exclusive()
+        .context("Failed to lock Factory Cloud cache")?;
+    Ok(lock)
+}
+
 fn env_api_key() -> Option<String> {
     std::env::var(FACTORY_API_KEY_ENV)
         .ok()
@@ -148,6 +163,18 @@ fn http_client() -> Result<reqwest::Client> {
         .context("Failed to build Factory Cloud HTTP client")
 }
 
+fn row_token_count(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|count| count.is_finite())
+                .map(|count| count.round() as i64)
+        })
+        .map(|count| count.max(0))
+}
+
 fn row_token_total(row: &Value) -> i64 {
     [
         "input_tokens",
@@ -156,8 +183,12 @@ fn row_token_total(row: &Value) -> i64 {
         "output_tokens",
     ]
     .iter()
-    .map(|field| row.get(field).and_then(Value::as_i64).unwrap_or(0).max(0))
-    .sum()
+    .try_fold(0_i64, |total, field| {
+        row.get(field)
+            .and_then(row_token_count)
+            .map(|count| total.saturating_add(count))
+    })
+    .unwrap_or(0)
 }
 
 fn cache_token_rows(items: &[Value]) -> usize {
@@ -238,12 +269,10 @@ fn merge_rows(previous: &[Value], mut fresh: Vec<Value>, refresh_start: NaiveDat
 async fn fetch_usage(
     credentials: &FactoryCloudCredentials,
     full: bool,
-) -> Result<FactoryCloudUsageCache> {
+) -> Result<(FactoryCloudUsageCache, NaiveDate)> {
     let client = http_client()?;
     let end = chrono::Utc::now().date_naive();
     let identity = credentials_identity(credentials);
-    let previous =
-        load_usage_cache().filter(|cache| cache.identity.as_deref() == Some(identity.as_str()));
     let start = end
         - Duration::days(if full {
             FULL_WINDOW_DAYS
@@ -252,28 +281,17 @@ async fn fetch_usage(
         });
     let fresh = fetch_rows(&client, &credentials.api_key, start, end).await?;
     let billing_strategy = Some("byok_only".to_string());
-    let items = if full {
-        let mut rows = fresh;
-        rows.sort_by_key(row_key);
-        rows
-    } else {
-        merge_rows(
-            &previous
-                .as_ref()
-                .map(|cache| cache.items.clone())
-                .unwrap_or_default(),
-            fresh,
-            start,
-        )
-    };
-    Ok(FactoryCloudUsageCache {
-        version: 1,
-        synced_at: chrono::Utc::now().to_rfc3339(),
-        identity: Some(identity),
-        user_ids: credentials.user_ids.clone(),
-        billing_strategy,
-        items,
-    })
+    Ok((
+        FactoryCloudUsageCache {
+            version: 1,
+            synced_at: chrono::Utc::now().to_rfc3339(),
+            identity: Some(identity),
+            user_ids: credentials.user_ids.clone(),
+            billing_strategy,
+            items: fresh,
+        },
+        start,
+    ))
 }
 
 pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
@@ -290,11 +308,25 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
         };
     };
     match fetch_usage(&credentials, full).await {
-        Ok(cache) => {
+        Ok((mut cache, refresh_start)) => {
+            let write_result = lock_usage_cache().and_then(|_lock| {
+                let identity = cache.identity.clone();
+                let previous = load_usage_cache()
+                    .filter(|cache| cache.identity.as_deref() == identity.as_deref());
+                cache.items = merge_rows(
+                    &previous
+                        .as_ref()
+                        .map(|cache| cache.items.clone())
+                        .unwrap_or_default(),
+                    std::mem::take(&mut cache.items),
+                    refresh_start,
+                );
+                write_secret_json(&usage_path(), &cache)
+            });
             let rows = cache.items.len();
             let token_rows = cache_token_rows(&cache.items);
             let billing_strategy = cache.billing_strategy.clone();
-            if let Err(error) = write_secret_json(&usage_path(), &cache) {
+            if let Err(error) = write_result {
                 return SyncFactoryCloudResult {
                     synced: false,
                     rows,
@@ -545,4 +577,67 @@ pub fn run_factory_cloud_sync(json: bool, full: bool) -> Result<()> {
         "Factory Cloud sync failed: {}",
         result.error.as_deref().unwrap_or("unknown error")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_row(date: &str, model: &str, input: i64) -> Value {
+        serde_json::json!({
+            "date": date,
+            "group_key": model,
+            "input_tokens": input,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 1
+        })
+    }
+
+    #[test]
+    fn full_refresh_merge_preserves_and_deduplicates_overlapping_rows() {
+        let refresh_start = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let previous = vec![
+            token_row("2025-12-31", "claude-opus-4-6", 10),
+            token_row("2026-11-02", "claude-opus-4-6", 20),
+        ];
+        let fresh = vec![token_row("2026-11-02", "claude-opus-4-6", 30)];
+
+        let merged = merge_rows(&previous, fresh, refresh_start);
+
+        assert_eq!(merged.len(), 2);
+        assert!(merged
+            .iter()
+            .any(|row| { row.get("date").and_then(Value::as_str) == Some("2025-12-31") }));
+        let overlap = merged
+            .iter()
+            .find(|row| row.get("date").and_then(Value::as_str) == Some("2026-11-02"))
+            .unwrap();
+        assert_eq!(
+            overlap.get("input_tokens").and_then(Value::as_i64),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn incomplete_or_null_raw_token_rows_are_not_counted() {
+        let complete = token_row("2026-11-14", "claude-opus-4-6", 1);
+        assert_eq!(cache_token_rows(&[complete]), 1);
+
+        for row in [
+            serde_json::json!({
+                "date":"2026-11-14","group_key":"claude-opus-4-6",
+                "input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0
+            }),
+            serde_json::json!({
+                "date":"2026-11-14","group_key":"claude-opus-4-6",
+                "input_tokens":1,"cache_read_tokens":null,"cache_write_tokens":0,"output_tokens":1
+            }),
+            serde_json::json!({
+                "date":"2026-11-14","group_key":"claude-opus-4-6","billable_tokens":900000
+            }),
+        ] {
+            assert_eq!(cache_token_rows(&[row]), 0);
+        }
+    }
 }
