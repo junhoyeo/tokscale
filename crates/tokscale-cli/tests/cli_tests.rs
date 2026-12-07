@@ -6449,6 +6449,27 @@ fn test_graph_no_spinner_flag() {
         .success();
 }
 
+/// `--no-spinner` is documented for agents and scripts, which usually append
+/// flags to the subcommand. It must be accepted there for every command, not
+/// just the report commands that declared it locally.
+#[test]
+fn test_clients_no_spinner_flag_after_subcommand() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .args(["clients", "--no-spinner"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn test_usage_no_spinner_flag_after_subcommand() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .args(["usage", "--light", "--no-spinner"])
+        .assert()
+        .success();
+}
+
 // ── Graph with client filter tests ─────────────────────────────────────────
 
 #[test]

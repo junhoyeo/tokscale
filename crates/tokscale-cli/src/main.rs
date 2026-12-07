@@ -112,7 +112,11 @@ struct Cli {
     )]
     merge_worktrees: bool,
 
-    #[arg(long, help = "Disable spinner (for AI agents and scripts)")]
+    #[arg(
+        long,
+        global = true,
+        help = "Disable spinner (for AI agents and scripts)"
+    )]
     no_spinner: bool,
 }
 
