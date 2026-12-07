@@ -365,6 +365,21 @@ fn is_migration_emitted_message_line(entry_type: &str, value: &Value) -> bool {
     }
 }
 
+/// Timestamp-boundary decision for a count-less ledger, shared by the `user`
+/// and `assistant` fallback predicates. A row stamped before `imported_at` is
+/// still imported; a row stamped at or after it proves the native tail. A row
+/// without a timestamp proves nothing either way and stays suppressed:
+/// exiting on it would estimate the rest of the imported history, which is
+/// the inflation this suppression exists to prevent. A ledger with no usable
+/// `imported_at` cannot bound the prefix at all, so it suppresses nothing.
+fn timestamp_boundary_exits_prefix(record: &QoderMigrationImport, row_ts: Option<i64>) -> bool {
+    if record.imported_at_ms > 0 {
+        row_ts.is_some_and(|ts| ts >= record.imported_at_ms)
+    } else {
+        true
+    }
+}
+
 fn find_non_null_usage<'a>(value: &'a Value, message_val: Option<&'a Value>) -> Option<&'a Value> {
     [
         message_val.and_then(|m| m.get("usage")),
@@ -964,8 +979,7 @@ pub fn parse_qoder_file_with_migration_ledger(
                             false
                         } else {
                             let row_ts = value.get("timestamp").and_then(parse_timestamp_value);
-                            !(record.imported_at_ms > 0
-                                && row_ts.is_some_and(|ts| ts < record.imported_at_ms))
+                            timestamp_boundary_exits_prefix(record, row_ts)
                         }
                     }
                 }
@@ -974,8 +988,7 @@ pub fn parse_qoder_file_with_migration_ledger(
                         imported_msg_lines_seen > record.emitted_line_count
                     } else {
                         let row_ts = value.get("timestamp").and_then(parse_timestamp_value);
-                        !(record.imported_at_ms > 0
-                            && row_ts.is_some_and(|ts| ts < record.imported_at_ms))
+                        timestamp_boundary_exits_prefix(record, row_ts)
                     }
                 }
                 _ => false,
@@ -2181,5 +2194,49 @@ mod tests {
         assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_z_nat"));
         assert_eq!(msgs[0].tokens.input, 30);
         assert_eq!(msgs[0].tokens.output, 5);
+    }
+
+    #[test]
+    fn test_qoder_imported_prefix_missing_timestamp_fails_closed() {
+        // A count-less ledger has only the imported_at boundary. A row without
+        // a timestamp proves nothing either way; while the ledger names this
+        // file as an import, an unknown row must stay suppressed instead of
+        // exiting the prefix and estimating the rest of the imported history.
+        let dir = TempDir::new().unwrap();
+        let imported_at_ms: i64 = 1_795_564_800_000; // 2026-11-25T00:00:00Z
+
+        let mut ledger = QoderMigrationLedger::default();
+        ledger.record_row(
+            Some("codex"),
+            Some("sess-missing-ts"),
+            None,
+            imported_at_ms,
+            Some("imported"),
+            0,
+        );
+
+        let path = dir.path().join("sess-missing-ts.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","uuid":"mu1","sessionId":"sess-missing-ts","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"imported prompt"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ma1","sessionId":"sess-missing-ts","message":{"id":"msg_m_imp1","role":"assistant","model":"auto","content":[{"type":"text","text":"imported, no timestamp"}]}}"#, "\n",
+                r#"{"type":"user","uuid":"mu2","sessionId":"sess-missing-ts","timestamp":"2026-11-21T10:00:00.000Z","message":{"role":"user","content":"more imported history"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"ma2","sessionId":"sess-missing-ts","timestamp":"2026-11-22T10:00:00.000Z","message":{"id":"msg_m_imp2","role":"assistant","model":"auto","content":[{"type":"text","text":"imported tail"}]}}"#, "\n",
+                r#"{"type":"user","uuid":"mn1","sessionId":"sess-missing-ts","timestamp":"2026-11-26T10:00:00.000Z","message":{"role":"user","content":"native question"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"mn2","sessionId":"sess-missing-ts","timestamp":"2026-11-26T10:00:02.000Z","message":{"id":"msg_m_nat","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"native reply"}],"usage":{"input_tokens":70,"output_tokens":9}}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let msgs = parse_qoder_file_with_migration_ledger(&path, &ledger);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "only the native turn may be counted: {msgs:?}"
+        );
+        assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_m_nat"));
+        assert_eq!(msgs[0].tokens.input, 70);
+        assert_eq!(msgs[0].tokens.output, 9);
     }
 }
