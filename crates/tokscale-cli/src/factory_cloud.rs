@@ -123,9 +123,12 @@ fn sync_failure_marker_path() -> PathBuf {
     get_factory_cloud_cache_dir().join("sync-failed-at")
 }
 
-fn record_sync_failure(now: chrono::DateTime<chrono::Utc>) {
+fn record_sync_failure(now: chrono::DateTime<chrono::Utc>, identity: &str) {
     if ensure_cache_dir().is_ok() {
-        let _ = fs::write(sync_failure_marker_path(), now.to_rfc3339());
+        let _ = fs::write(
+            sync_failure_marker_path(),
+            format!("{identity}\n{}", now.to_rfc3339()),
+        );
     }
 }
 
@@ -133,10 +136,15 @@ fn clear_sync_failure() {
     let _ = fs::remove_file(sync_failure_marker_path());
 }
 
-/// `Some` while the last recorded failure is inside the retry cooldown.
-fn recent_sync_failure(now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+/// `Some` while the last failure recorded BY THIS CREDENTIAL is inside the
+/// retry cooldown; a marker from another API key must not block a new key.
+fn recent_sync_failure(now: chrono::DateTime<chrono::Utc>, identity: &str) -> Option<String> {
     let content = fs::read_to_string(sync_failure_marker_path()).ok()?;
-    let failure = chrono::DateTime::parse_from_rfc3339(content.trim()).ok()?;
+    let (marker_identity, timestamp) = content.split_once('\n')?;
+    if marker_identity.trim() != identity {
+        return None;
+    }
+    let failure = chrono::DateTime::parse_from_rfc3339(timestamp.trim()).ok()?;
     let elapsed = now.signed_duration_since(failure);
     (elapsed < chrono::Duration::minutes(SYNC_RETRY_COOLDOWN_MINUTES)).then(|| failure.to_rfc3339())
 }
@@ -210,6 +218,13 @@ fn row_token_count(value: &Value) -> Option<i64> {
 /// fields are unreported on those rows and count as zero. `None` when the
 /// row is credits-only or lacks a raw field.
 fn row_token_total(row: &Value) -> Option<i64> {
+    // Mirror row_to_message: a row only imports with a valid date and a
+    // non-empty group_key, so the summary never counts rows the parser drops.
+    row_date(row)?;
+    let model = row.get("group_key")?.as_str()?.trim();
+    if model.is_empty() {
+        return None;
+    }
     let input = row.get("input_tokens").and_then(row_token_count)?;
     let output = row.get("output_tokens").and_then(row_token_count)?;
     let cache_read = row
@@ -279,7 +294,7 @@ async fn fetch_rows(
 }
 
 fn row_date(row: &Value) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(row.get("date")?.as_str()?, "%Y-%m-%d").ok()
+    NaiveDate::parse_from_str(row.get("date")?.as_str()?.trim(), "%Y-%m-%d").ok()
 }
 
 fn row_key(row: &Value) -> Option<String> {
@@ -353,6 +368,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             ),
         };
     };
+    let identity = credentials_identity(&credentials);
     match fetch_usage(&credentials, full).await {
         Ok((mut cache, refresh_start)) => {
             let write_result = lock_usage_cache().and_then(|_lock| {
@@ -373,7 +389,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             let token_rows = cache_token_rows(&cache.items);
             let billing_strategy = cache.billing_strategy.clone();
             if let Err(error) = write_result {
-                record_sync_failure(chrono::Utc::now());
+                record_sync_failure(chrono::Utc::now(), &identity);
                 return SyncFactoryCloudResult {
                     synced: false,
                     rows,
@@ -392,7 +408,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             }
         }
         Err(error) => {
-            record_sync_failure(chrono::Utc::now());
+            record_sync_failure(chrono::Utc::now(), &identity);
             SyncFactoryCloudResult {
                 synced: false,
                 rows: 0,
@@ -422,7 +438,8 @@ pub fn auto_sync_for_local_report() -> Option<String> {
     if cache_is_current(cache_identity.as_deref(), usage_cache_age(), &credentials) {
         return None;
     }
-    if recent_sync_failure(chrono::Utc::now()).is_some() {
+    let identity = credentials_identity(&credentials);
+    if recent_sync_failure(chrono::Utc::now(), &identity).is_some() {
         // A failure was recorded moments ago; reports proceed on cached data
         // instead of stalling on the failing endpoint. Explicit
         // `tokscale factory-cloud sync` still retries and clears the marker.
@@ -689,15 +706,28 @@ mod tests {
         let _env = EnvVarGuard::set_path("TOKSCALE_CONFIG_DIR", temp.path());
         let now = chrono::Utc::now();
 
-        assert!(recent_sync_failure(now).is_none());
+        assert!(recent_sync_failure(now, "identity_a").is_none());
 
-        record_sync_failure(now);
-        assert!(recent_sync_failure(now + chrono::Duration::minutes(5)).is_some());
+        record_sync_failure(now, "identity_a");
+        assert!(recent_sync_failure(now + chrono::Duration::minutes(5), "identity_a").is_some());
         // Cooldown elapsed: reports may retry.
-        assert!(recent_sync_failure(now + chrono::Duration::minutes(31)).is_none());
+        assert!(recent_sync_failure(now + chrono::Duration::minutes(31), "identity_a").is_none());
 
         clear_sync_failure();
-        assert!(recent_sync_failure(now).is_none());
+        assert!(recent_sync_failure(now, "identity_a").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn failure_marker_is_scoped_to_the_recording_credential() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _env = EnvVarGuard::set_path("TOKSCALE_CONFIG_DIR", temp.path());
+        let now = chrono::Utc::now();
+
+        record_sync_failure(now, "identity_a");
+        assert!(recent_sync_failure(now, "identity_a").is_some());
+        // A different logged-in key must not inherit the old key's cooldown.
+        assert!(recent_sync_failure(now, "identity_b").is_none());
     }
 
     #[test]
@@ -707,7 +737,7 @@ mod tests {
         let _env = EnvVarGuard::set_path("TOKSCALE_CONFIG_DIR", temp.path());
         std::fs::create_dir_all(get_factory_cloud_cache_dir()).unwrap();
         std::fs::write(sync_failure_marker_path(), "not a timestamp").unwrap();
-        assert!(recent_sync_failure(chrono::Utc::now()).is_none());
+        assert!(recent_sync_failure(chrono::Utc::now(), "identity_a").is_none());
     }
 
     #[test]
@@ -767,6 +797,24 @@ mod tests {
         ] {
             assert_eq!(cache_token_rows(&[row]), 0);
         }
+    }
+
+    #[test]
+    fn token_rows_summary_matches_the_parser_contract() {
+        // row_to_message imports only rows with a valid date AND a non-empty
+        // group_key; the sync summary must not count rows the parser rejects.
+        let dimensionless = serde_json::json!({
+            "date":"2026-11-02","input_tokens":2400000,"output_tokens":36000
+        });
+        let bad_date = serde_json::json!({
+            "date":"not-a-date","group_key":"claude-opus-5-5",
+            "input_tokens":5,"output_tokens":3
+        });
+        let documented = serde_json::json!({
+            "date":"2026-11-02","group_key":"acme-gateway-model","billable_tokens":250000,
+            "input_tokens":2400000,"output_tokens":36000
+        });
+        assert_eq!(cache_token_rows(&[dimensionless, bad_date, documented]), 1);
     }
 
     #[test]
