@@ -26,9 +26,14 @@ use super::glyph_probe::AmbientWidth;
 use super::i18n::{format_count, tr, MessageKey, TuiLanguage};
 use super::privacy::looks_like_email;
 use super::settings::{CacheMetric, Settings};
+use super::stats::{StatsPicker, StatsState};
 use super::themes::{terminal_prefers_light, Theme, ThemeName};
-use super::ui::dialog::{ClientPickerDialog, ConfirmDialog, DialogStack, LanguagePickerDialog};
-use super::ui::widgets::{get_model_color, get_provider_from_model, get_provider_shade};
+use super::ui::dialog::{
+    ClientPickerDialog, ConfirmDialog, DialogStack, LanguagePickerDialog, StatsPickerDialog,
+};
+use super::ui::widgets::{
+    get_client_display_name, get_model_color, get_provider_from_model, get_provider_shade,
+};
 use crate::ui_glyphs::Glyphs;
 
 /// Configuration for TUI initialization
@@ -217,6 +222,7 @@ pub enum ClickAction {
     Tab(Tab),
     Sort(SortField),
     GraphCell { week: usize, day: usize },
+    StatsPicker { picker: StatsPicker, anchor: Rect },
     UsageRefresh,
     CodexStartLogin,
     CodexDismissLogin,
@@ -359,6 +365,7 @@ pub struct App {
 
     pub selected_graph_cell: Option<(usize, usize)>,
     pub stats_breakdown_total_lines: usize,
+    pub(crate) stats: StatsState,
 
     pub auto_refresh: bool,
     pub auto_refresh_interval: Duration,
@@ -545,6 +552,7 @@ impl App {
             models_list_sort: (SortField::Cost, SortDirection::Descending),
             selected_graph_cell: None,
             stats_breakdown_total_lines: 0,
+            stats: StatsState::default(),
             auto_refresh,
             auto_refresh_interval,
             last_auto_refresh: Instant::now(),
@@ -620,6 +628,7 @@ impl App {
 
     pub fn update_data(&mut self, data: UsageData) {
         self.data = data;
+        self.stats.invalidate();
         self.data_version = self.data_version.saturating_add(1);
         self.last_refresh = Instant::now();
         self.build_model_shade_map();
@@ -1072,6 +1081,15 @@ impl App {
             KeyCode::Char('a') if self.current_tab == Tab::Usage => {
                 self.start_codex_login();
             }
+            KeyCode::Char('m') if self.current_tab == Tab::Stats => {
+                self.open_stats_picker(StatsPicker::Metric, None);
+            }
+            KeyCode::Char('f') if self.current_tab == Tab::Stats => {
+                self.open_stats_picker(StatsPicker::Harness, None);
+            }
+            KeyCode::Char('M') if self.current_tab == Tab::Stats => {
+                self.open_stats_picker(StatsPicker::Model, None);
+            }
             KeyCode::Char('m') if self.current_tab == Tab::Usage => {
                 self.toggle_usage_email_privacy();
             }
@@ -1318,6 +1336,9 @@ impl App {
                 self.stats_breakdown_total_lines = 0;
                 self.selected_index = 0;
                 self.scroll_offset = 0;
+            }
+            ClickAction::StatsPicker { picker, anchor } => {
+                self.open_stats_picker(picker, Some(anchor));
             }
             ClickAction::UsageRefresh => {
                 self.last_auto_refresh = Instant::now();
@@ -2131,6 +2152,35 @@ impl App {
         } else {
             self.set_status(&format!("Light mode: {}", state));
         }
+    }
+
+    fn open_stats_picker(&mut self, picker: StatsPicker, anchor: Option<Rect>) {
+        let values = match picker {
+            StatsPicker::Metric => Vec::new(),
+            StatsPicker::Harness => self
+                .stats
+                .harness_options(&self.data)
+                .into_iter()
+                .map(|id| {
+                    let label = get_client_display_name(&id);
+                    (id, label)
+                })
+                .collect(),
+            StatsPicker::Model => self
+                .stats
+                .model_options(&self.data)
+                .into_iter()
+                .map(|model| (model.clone(), model))
+                .collect(),
+        };
+
+        self.dialog_stack.show(Box::new(StatsPickerDialog::new(
+            picker,
+            Rc::clone(&self.stats.selection),
+            anchor,
+            self.settings.tui_language,
+            values,
+        )));
     }
 
     fn open_client_picker(&mut self) {

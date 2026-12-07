@@ -5,6 +5,7 @@ pub mod overlay;
 pub mod session_detail;
 pub mod source_picker;
 pub mod stack;
+mod stats_picker;
 
 use crossterm::event::{KeyCode, MouseEvent};
 use ratatui::{layout::Rect, Frame};
@@ -18,6 +19,7 @@ pub use language_picker::LanguagePickerDialog;
 pub use session_detail::SessionDetailDialog;
 pub use source_picker::ClientPickerDialog;
 pub use stack::DialogStack;
+pub(crate) use stats_picker::StatsPickerDialog;
 
 /// Result of handling a dialog event
 pub enum DialogResult {
@@ -34,6 +36,11 @@ pub enum DialogResult {
 
 /// Trait for dialog content that can be rendered and handle events
 pub trait DialogContent {
+    /// Anchor an inline picker to the control that opened it.
+    fn anchor(&self) -> Option<Rect> {
+        None
+    }
+
     /// Return the desired (width, height) for the dialog
     fn desired_size(&self, viewport: Rect) -> (u16, u16);
 

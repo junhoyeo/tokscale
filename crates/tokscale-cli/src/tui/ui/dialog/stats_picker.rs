@@ -1,0 +1,262 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::prelude::*;
+use ratatui::widgets::{Block, Borders, Paragraph};
+
+use super::{DialogContent, DialogResult};
+use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::stats::{GraphMetric, StatsPicker, StatsSelection};
+use crate::tui::themes::Theme;
+use crate::ui_glyphs::Glyphs;
+
+enum Choice {
+    Metric(GraphMetric),
+    All,
+    Value(String),
+}
+
+pub(crate) struct StatsPickerDialog {
+    picker: StatsPicker,
+    selection: Rc<RefCell<StatsSelection>>,
+    anchor: Option<Rect>,
+    lang: TuiLanguage,
+    choices: Vec<(String, Choice)>,
+    query: String,
+    selected: usize,
+    scroll_offset: usize,
+    visible_rows: Cell<usize>,
+}
+
+impl StatsPickerDialog {
+    pub fn new(
+        picker: StatsPicker,
+        selection: Rc<RefCell<StatsSelection>>,
+        anchor: Option<Rect>,
+        lang: TuiLanguage,
+        values: Vec<(String, String)>,
+    ) -> Self {
+        let choices = if picker == StatsPicker::Metric {
+            GraphMetric::ALL
+                .into_iter()
+                .map(|metric| (tr(lang, metric.label()).to_string(), Choice::Metric(metric)))
+                .collect()
+        } else {
+            std::iter::once((tr(lang, MessageKey::StatsAll).to_string(), Choice::All))
+                .chain(
+                    values
+                        .into_iter()
+                        .map(|(id, label)| (label, Choice::Value(id))),
+                )
+                .collect()
+        };
+        Self {
+            picker,
+            selection,
+            anchor,
+            lang,
+            choices,
+            query: String::new(),
+            selected: 0,
+            scroll_offset: 0,
+            visible_rows: Cell::new(0),
+        }
+    }
+
+    fn is_filter(&self) -> bool {
+        self.picker != StatsPicker::Metric
+    }
+
+    fn filtered_choices(&self) -> impl Iterator<Item = &(String, Choice)> {
+        let query = self.query.to_lowercase();
+        self.choices.iter().filter(move |(label, choice)| {
+            query.is_empty()
+                || matches!(choice, Choice::All)
+                || label.to_lowercase().contains(&query)
+                || matches!(choice, Choice::Value(id) if id.to_lowercase().contains(&query))
+        })
+    }
+
+    fn scroll_start(&self) -> usize {
+        self.scroll_offset.min(
+            self.filtered_choices()
+                .count()
+                .saturating_sub(self.visible_rows.get()),
+        )
+    }
+
+    fn move_selection(&mut self, steps: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(steps)
+            .min(self.filtered_choices().count().saturating_sub(1));
+        let current = self.scroll_start();
+        let rows = self.visible_rows.get().max(1);
+        self.scroll_offset = current
+            .max((self.selected + 1).saturating_sub(rows))
+            .min(self.selected);
+    }
+
+    fn scroll(&mut self, steps: isize) {
+        let rows = self.visible_rows.get().max(1);
+        if !self.is_filter() {
+            self.move_selection(steps);
+            return;
+        }
+        let last = self.filtered_choices().count().saturating_sub(rows);
+        self.scroll_offset = self.scroll_start().saturating_add_signed(steps).min(last);
+        self.selected = self
+            .selected
+            .clamp(self.scroll_offset, self.scroll_offset + rows - 1);
+    }
+
+    fn choose(&self, index: usize) -> DialogResult {
+        let Some((_, choice)) = self.filtered_choices().nth(index) else {
+            return DialogResult::None;
+        };
+        let mut selection = self.selection.borrow_mut();
+        if let Choice::Metric(metric) = choice {
+            selection.metric = *metric;
+            return DialogResult::Close;
+        }
+
+        let values = match self.picker {
+            StatsPicker::Harness => &mut selection.filters.harnesses,
+            StatsPicker::Model => &mut selection.filters.models,
+            StatsPicker::Metric => unreachable!(),
+        };
+        match choice {
+            Choice::All => values.clear(),
+            Choice::Value(id) => {
+                if !values.remove(id) {
+                    values.insert(id.clone());
+                }
+            }
+            Choice::Metric(_) => unreachable!(),
+        }
+        DialogResult::None
+    }
+}
+
+impl DialogContent for StatsPickerDialog {
+    fn anchor(&self) -> Option<Rect> {
+        self.anchor
+    }
+
+    fn desired_size(&self, viewport: Rect) -> (u16, u16) {
+        let chrome_rows = 2 + u16::from(self.is_filter());
+        let rows = self.choices.len().min(10) as u16;
+        (
+            viewport.width.min(42),
+            viewport.height.min(chrome_rows + rows),
+        )
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme, glyphs: Glyphs) {
+        let block = Block::default()
+            .title(tr(self.lang, self.picker.label()))
+            .borders(Borders::ALL)
+            .border_set(glyphs.border)
+            .border_style(Style::default().fg(theme.accent));
+        let mut list = block.inner(area);
+        frame.render_widget(block, area);
+
+        if self.is_filter() && list.height > 0 {
+            let text = if self.query.is_empty() {
+                tr(self.lang, MessageKey::DialogFilterPlaceholder)
+            } else {
+                &self.query
+            };
+            frame.render_widget(
+                Paragraph::new(text).style(theme.secondary_text_style()),
+                Rect::new(list.x, list.y, list.width, 1),
+            );
+            list.y += 1;
+            list.height -= 1;
+        }
+
+        self.visible_rows.set(list.height as usize);
+        let selection = self.selection.borrow();
+        let values = match self.picker {
+            StatsPicker::Harness => Some(&selection.filters.harnesses),
+            StatsPicker::Model => Some(&selection.filters.models),
+            StatsPicker::Metric => None,
+        };
+
+        let start = self.scroll_start();
+        for (index, (label, choice)) in self
+            .filtered_choices()
+            .skip(start)
+            .take(list.height as usize)
+            .enumerate()
+        {
+            let check = match choice {
+                Choice::Metric(metric) if *metric == selection.metric => glyphs.selected_radio,
+                Choice::Metric(_) => "   ",
+                Choice::All if values.is_some_and(|values| values.is_empty()) => {
+                    glyphs.selected_checkbox
+                }
+                Choice::Value(id) if values.is_some_and(|values| values.contains(id)) => {
+                    glyphs.selected_checkbox
+                }
+                _ => "[ ]",
+            };
+            let style = if index + start == self.selected {
+                theme.accent_control_style()
+            } else {
+                Style::default().fg(theme.foreground)
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{check} {label}")).style(style),
+                Rect::new(list.x, list.y + index as u16, list.width, 1),
+            );
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyCode) -> DialogResult {
+        match key {
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-(self.visible_rows.get() as isize)),
+            KeyCode::PageDown => self.move_selection(self.visible_rows.get() as isize),
+            KeyCode::Enter => return self.choose(self.selected),
+            KeyCode::Char(c) if self.is_filter() => {
+                self.query.push(c);
+                self.selected = 0;
+                self.scroll_offset = 0;
+            }
+            KeyCode::Backspace if self.is_filter() => {
+                self.query.pop();
+                self.selected = 0;
+                self.scroll_offset = 0;
+            }
+            _ => {}
+        }
+        DialogResult::None
+    }
+
+    fn handle_mouse(&mut self, event: MouseEvent, area: Rect) -> DialogResult {
+        match event.kind {
+            MouseEventKind::ScrollUp => self.scroll(-1),
+            MouseEventKind::ScrollDown => self.scroll(1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let start_y = area.y.saturating_add(1 + u16::from(self.is_filter()));
+                let inner_x = area.x.saturating_add(1);
+                if let Some(row) = event.row.checked_sub(start_y) {
+                    if (row as usize) < self.visible_rows.get()
+                        && (inner_x..area.right().saturating_sub(1)).contains(&event.column)
+                    {
+                        let index = self.scroll_start() + row as usize;
+                        if index < self.filtered_choices().count() {
+                            self.selected = index;
+                            return self.choose(index);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        DialogResult::None
+    }
+}

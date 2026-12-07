@@ -15,8 +15,9 @@ use tokscale_core::{sessions, GroupBy, ModelPerformance};
 use crate::ClientFilter;
 
 use super::data::{
-    aggregate_monthly_from_daily, AgentUsage, ContributionDay, DailyModelInfo, DailySourceInfo,
-    DailyUsage, GraphData, HourlyModelInfo, HourlyUsage, ModelUsage, TokenBreakdown, UsageData,
+    aggregate_monthly_from_daily, stats_needs_separate_daily, AgentUsage, ContributionDay,
+    DailyModelInfo, DailySourceInfo, DailyUsage, GraphData, HourlyModelInfo, HourlyUsage,
+    ModelUsage, TokenBreakdown, UsageData,
 };
 
 /// Cache staleness threshold: 5 minutes (matches TS implementation)
@@ -132,6 +133,8 @@ struct CachedUsageData {
     #[serde(default)]
     agents: Vec<CachedAgentUsage>,
     daily: Vec<CachedDailyUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stats_daily: Option<Vec<CachedDailyUsage>>,
     #[serde(default)]
     hourly: Vec<CachedHourlyUsage>,
     graph: Option<CachedGraphData>,
@@ -646,6 +649,10 @@ impl From<&UsageData> for CachedUsageData {
             models: u.models.iter().map(|m| m.into()).collect(),
             agents: u.agents.iter().map(|a| a.into()).collect(),
             daily: u.daily.iter().map(|d| d.into()).collect(),
+            stats_daily: u
+                .stats_daily
+                .as_ref()
+                .map(|days| days.iter().map(Into::into).collect()),
             hourly: u.hourly.iter().map(|h| h.into()).collect(),
             graph: u.graph.as_ref().map(|g| g.into()),
             total_tokens: u.total_tokens,
@@ -672,6 +679,14 @@ impl TryFrom<CachedUsageData> for UsageData {
             models: u.models.into_iter().map(|m| m.into()).collect(),
             agents: normalize_cached_agents(u.agents),
             daily,
+            stats_daily: u
+                .stats_daily
+                .map(|days| {
+                    days.into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<Result<_, _>>()
+                })
+                .transpose()?,
             hourly: hourly?,
             // Minutely data is recomputed on each load (high cardinality,
             // not worth round-tripping through the on-disk cache); the
@@ -861,6 +876,12 @@ fn classify_cached_payload(
     }
 
     if cached_group_by.as_ref() != Some(group_by) {
+        return CacheResult::Miss;
+    }
+
+    // Older caches still contain exact Stats rows for the default grouping.
+    // Other groupings need a fresh load before they can offer harness filters.
+    if stats_needs_separate_daily(group_by) && cached.data.stats_daily.is_none() {
         return CacheResult::Miss;
     }
 
