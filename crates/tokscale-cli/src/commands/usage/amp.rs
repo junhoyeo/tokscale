@@ -214,7 +214,7 @@ fn parse_free_percent(line: &str) -> Option<UsageMetric> {
 /// `Individual credits: $17.23 remaining` or `<Workspace>: $5.33 remaining`.
 /// An overdrawn balance prints as `<Workspace>: -$0.02 remaining`.
 fn parse_credit_line(line: &str) -> Option<UsageMetric> {
-    let (name, rest) = line.split_once(": ")?;
+    let (name, rest) = line.rsplit_once(": ")?;
     // The sign precedes the currency symbol in Amp's overdrawn form.
     let (sign, rest) = match rest.strip_prefix('-') {
         Some(rest) => (-1.0, rest),
@@ -446,6 +446,15 @@ mod tests {
         assert_eq!(credits.remaining_label.as_deref(), Some("$-0.02 left"));
         assert_eq!(output.plan.as_deref(), Some("Credits"));
         assert_eq!(output.email.as_deref(), Some("user@example.com"));
+    }
+
+    #[test]
+    fn workspace_labels_containing_colons_remain_intact() {
+        let metrics = parse_display_text("Acme: Prod: -$5.33 remaining");
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Credits (Acme: Prod)");
+        assert_eq!(metrics[0].remaining_percent, 0.0);
+        assert_eq!(metrics[0].remaining_label.as_deref(), Some("$-5.33 left"));
     }
 
     #[test]
