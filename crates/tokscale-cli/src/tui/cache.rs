@@ -15,9 +15,10 @@ use tokscale_core::{sessions, GroupBy, ModelPerformance};
 use crate::ClientFilter;
 
 use super::data::{
-    aggregate_monthly_from_daily, stats_needs_separate_daily, AgentUsage, ContributionDay,
-    DailyModelInfo, DailySourceInfo, DailyUsage, GraphData, HourlyModelInfo, HourlySourceUsage,
-    HourlyUsage, ModelUsage, TokenBreakdown, UsageData,
+    aggregate_monthly_from_daily, build_contribution_graph_for_today, stats_needs_separate_daily,
+    AgentUsage, ContributionDay, DailyModelInfo, DailySourceInfo, DailyUsage, GraphData,
+    HourlyModelInfo, HourlySourceUsage, HourlyUsage, ModelUsage, StatsWindow, TokenBreakdown,
+    UsageData,
 };
 
 /// Cache staleness threshold: 5 minutes (matches TS implementation)
@@ -637,20 +638,6 @@ impl From<&ContributionDay> for CachedContributionDay {
     }
 }
 
-impl TryFrom<CachedContributionDay> for ContributionDay {
-    type Error = chrono::ParseError;
-
-    fn try_from(c: CachedContributionDay) -> Result<Self, Self::Error> {
-        use chrono::NaiveDate;
-        Ok(Self {
-            date: NaiveDate::parse_from_str(&c.date, "%Y-%m-%d")?,
-            tokens: c.tokens,
-            cost: c.cost,
-            intensity: c.intensity,
-        })
-    }
-}
-
 impl From<&GraphData> for CachedGraphData {
     fn from(g: &GraphData) -> Self {
         Self {
@@ -664,23 +651,6 @@ impl From<&GraphData> for CachedGraphData {
                 })
                 .collect(),
         }
-    }
-}
-
-impl TryFrom<CachedGraphData> for GraphData {
-    type Error = chrono::ParseError;
-
-    fn try_from(g: CachedGraphData) -> Result<Self, Self::Error> {
-        let weeks: Result<Vec<Vec<Option<ContributionDay>>>, _> = g
-            .weeks
-            .into_iter()
-            .map(|week| {
-                week.into_iter()
-                    .map(|day| day.map(|d| d.try_into()).transpose())
-                    .collect()
-            })
-            .collect();
-        Ok(Self { weeks: weeks? })
     }
 }
 
@@ -712,8 +682,13 @@ impl TryFrom<CachedUsageData> for UsageData {
         let daily: Result<Vec<DailyUsage>, _> = u.daily.into_iter().map(|d| d.try_into()).collect();
         let hourly: Result<Vec<HourlyUsage>, _> =
             u.hourly.into_iter().map(|h| h.try_into()).collect();
-        let graph: Option<Result<GraphData, _>> = u.graph.map(|g| g.try_into());
         let daily = daily?;
+        // The persisted calendar may come from yesterday or from the older,
+        // Sunday-extended window. Rebuild it from the cached daily aggregates.
+        let stats_window = StatsWindow::default();
+        let graph = (u.graph.is_some() || !daily.is_empty())
+            .then(|| build_contribution_graph_for_today(&daily, stats_window.end));
+        let (current_streak, longest_streak) = stats_window.streaks(&daily);
         let monthly = aggregate_monthly_from_daily(&daily);
 
         Ok(Self {
@@ -745,14 +720,15 @@ impl TryFrom<CachedUsageData> for UsageData {
             // first background refresh after cache hit will populate them.
             projects: Vec::new(),
             sessions_rolled: Vec::new(),
-            graph: graph.transpose()?,
+            graph,
+            stats_window,
             total_tokens: u.total_tokens,
             undated_tokens: u.undated_tokens,
             total_cost: u.total_cost,
             loading: false,
             error: None,
-            current_streak: u.current_streak,
-            longest_streak: u.longest_streak,
+            current_streak,
+            longest_streak,
         })
     }
 }
@@ -1145,6 +1121,51 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use std::{env, fs};
     use tempfile::TempDir;
+
+    #[test]
+    fn warm_start_rebuilds_the_calendar_and_streaks_from_dated_usage() {
+        let window = StatsWindow::default();
+        let day = DailyUsage {
+            date: window.end,
+            tokens: TokenBreakdown {
+                input: 10,
+                ..Default::default()
+            },
+            cost: 1.0,
+            source_breakdown: Default::default(),
+            message_count: 1,
+            turn_count: 0,
+        };
+        let previously = window.end - chrono::Duration::days(364);
+        let data = UsageData {
+            graph: Some(build_contribution_graph_for_today(&[], previously)),
+            daily: vec![
+                day.clone(),
+                DailyUsage {
+                    date: previously,
+                    ..day
+                },
+            ],
+            current_streak: 90,
+            longest_streak: 90,
+            ..Default::default()
+        };
+        let restored: UsageData = CachedUsageData::from(&data).try_into().unwrap();
+        assert_eq!(restored.stats_days().len(), 1);
+        assert_eq!((restored.current_streak, restored.longest_streak), (1, 1));
+        let cells: Vec<_> = restored
+            .graph
+            .as_ref()
+            .unwrap()
+            .weeks
+            .iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert_eq!(cells.len(), 364);
+        assert_eq!(cells.last().unwrap().date, restored.stats_window.end);
+        assert_eq!(cells.iter().map(|day| day.tokens).sum::<u64>(), 10);
+    }
 
     /// Redirect `$HOME` **and** the canonical cache dir at a scratch root.
     ///

@@ -154,7 +154,12 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Total tokens
-    let total_tokens = app.data.total_tokens;
+    let stats = (app.current_tab == Tab::Stats).then(|| app.stats.scope(&app.data));
+    let (total_tokens, total_cost) = stats
+        .as_ref()
+        .map_or((app.data.total_tokens, app.data.total_cost), |scope| {
+            (scope.tokens.total(), scope.cost)
+        });
     right_spans.push(Span::styled(
         format_tokens(total_tokens),
         app.theme.count_style(),
@@ -175,7 +180,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Total cost
     right_spans.push(Span::styled(
-        format_cost(app.data.total_cost),
+        format_cost(total_cost),
         Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
@@ -190,7 +195,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
         ));
     }
 
-    if !is_very_narrow && app.data.undated_tokens > 0 {
+    if stats.is_none() && !is_very_narrow && app.data.undated_tokens > 0 {
         let annotation = Span::styled(
             format!(
                 " ({} {})",

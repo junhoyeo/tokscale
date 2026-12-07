@@ -228,6 +228,8 @@ pub struct SessionUsage {
     /// Distinct models used across messages in this session, in first-seen
     /// order. Most sessions use a single model; a few switch mid-conversation.
     pub models: Vec<SessionModel>,
+    /// Models with a dated message in the Stats window, on flat session rows only.
+    pub stats_models: Vec<String>,
     pub tokens: TokenBreakdown,
     pub cost: f64,
     pub message_count: u32,
@@ -254,6 +256,7 @@ impl SessionUsage {
             project_group_key: None,
             agents: Vec::new(),
             models: Vec::new(),
+            stats_models: Vec::new(),
             tokens: TokenBreakdown::default(),
             cost: 0.0,
             message_count: 0,
@@ -448,6 +451,43 @@ pub struct GraphData {
     pub weeks: Vec<Vec<Option<ContributionDay>>>,
 }
 
+/// The rolling calendar includes today and the preceding 363 local dates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StatsWindow {
+    pub end: NaiveDate,
+}
+
+impl Default for StatsWindow {
+    fn default() -> Self {
+        Self {
+            end: Local::now().date_naive(),
+        }
+    }
+}
+
+impl StatsWindow {
+    pub const DAYS: u32 = 52 * 7;
+
+    fn start(self) -> NaiveDate {
+        self.end - chrono::Duration::days(i64::from(Self::DAYS - 1))
+    }
+
+    pub(super) fn streaks(self, daily: &[DailyUsage]) -> (u32, u32) {
+        calculate_streaks_for_today(self.slice(daily, |day| day.date), self.end)
+    }
+
+    fn contains(self, date: NaiveDate) -> bool {
+        (self.start()..=self.end).contains(&date)
+    }
+
+    // Daily and hourly aggregates are both stored newest first.
+    fn slice<T>(self, rows: &[T], date: impl Fn(&T) -> NaiveDate) -> &[T] {
+        let start = self.start();
+        &rows[rows.partition_point(|row| date(row) > self.end)
+            ..rows.partition_point(|row| date(row) >= start)]
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UsageData {
     pub models: Vec<ModelUsage>,
@@ -456,6 +496,7 @@ pub struct UsageData {
     /// Stats needs the client and normalized model even when the active
     /// grouping replaces either one with a machine, workspace or provider.
     pub stats_daily: Option<Vec<DailyUsage>>,
+    pub(crate) stats_window: StatsWindow,
     pub hourly: Vec<HourlyUsage>,
     pub minutely: Vec<MinutelyUsage>,
     pub monthly: Vec<MonthlyUsage>,
@@ -484,7 +525,15 @@ pub(super) fn stats_needs_separate_daily(group_by: &GroupBy) -> bool {
 
 impl UsageData {
     pub fn stats_days(&self) -> &[DailyUsage] {
-        self.stats_daily.as_deref().unwrap_or(&self.daily)
+        self.stats_window
+            .slice(self.stats_daily.as_deref().unwrap_or(&self.daily), |day| {
+                day.date
+            })
+    }
+
+    pub(super) fn stats_hours(&self) -> &[HourlyUsage] {
+        self.stats_window
+            .slice(&self.hourly, |hour| hour.datetime.date())
     }
 }
 
@@ -842,6 +891,15 @@ impl DataLoader {
         messages: Vec<UnifiedMessage>,
         group_by: &GroupBy,
     ) -> Result<UsageData> {
+        self.aggregate_messages_in_window(messages, group_by, StatsWindow::default())
+    }
+
+    fn aggregate_messages_in_window(
+        &self,
+        messages: Vec<UnifiedMessage>,
+        group_by: &GroupBy,
+        stats_window: StatsWindow,
+    ) -> Result<UsageData> {
         let mut model_map: HashMap<String, ModelUsage> = HashMap::new();
         let mut agent_map: HashMap<String, AgentUsage> = HashMap::new();
         let mut agent_clients: HashMap<String, BTreeSet<tokscale_core::SharedStr>> = HashMap::new();
@@ -1062,7 +1120,8 @@ impl DataLoader {
                 .performance
                 .record_message(positive_unified_token_total(&msg.tokens), msg.duration_ms);
 
-            if let Some(date) = parse_date(&msg.date) {
+            let message_date = parse_date(&msg.date);
+            if let Some(date) = message_date {
                 let model_day = model_days
                     .entry(key.clone())
                     .or_default()
@@ -1127,7 +1186,7 @@ impl DataLoader {
                 }
             }
 
-            if let Some(date) = parse_date(&msg.date) {
+            if let Some(date) = message_date {
                 daily_entry(&mut daily_map, date).record(
                     msg,
                     msg_cost,
@@ -1300,6 +1359,11 @@ impl DataLoader {
                 let session_entry = session_map
                     .entry(session_key)
                     .or_insert_with(|| SessionUsage::new(&msg.client, &msg.session_id));
+                if message_date.is_some_and(|date| stats_window.contains(date))
+                    && !session_entry.stats_models.contains(&normalized_model)
+                {
+                    session_entry.stats_models.push(normalized_model.clone());
+                }
                 accumulate_session_entry(
                     session_entry,
                     msg,
@@ -1546,14 +1610,15 @@ impl DataLoader {
             .map(|m| if m.cost.is_finite() { m.cost } else { 0.0 })
             .sum();
 
-        let graph = build_contribution_graph(&daily);
-        let (current_streak, longest_streak) = calculate_streaks(&daily);
+        let graph = build_contribution_graph_for_today(&daily, stats_window.end);
+        let (current_streak, longest_streak) = stats_window.streaks(&daily);
 
         Ok(UsageData {
             models,
             agents,
             daily,
             stats_daily,
+            stats_window,
             hourly,
             minutely,
             monthly,
@@ -1746,25 +1811,21 @@ fn minute_bucket_with_fallback(timestamp_ms: i64, date_str: &str) -> Option<Naiv
     parse_date(date_str).and_then(|d| d.and_hms_opt(0, 0, 0))
 }
 
-fn build_contribution_graph(daily: &[DailyUsage]) -> GraphData {
-    build_contribution_graph_for_today(daily, Local::now().date_naive())
-}
-
-fn build_contribution_graph_for_today(daily: &[DailyUsage], today: NaiveDate) -> GraphData {
-    if daily.is_empty() {
-        return GraphData { weeks: vec![] };
-    }
-
-    let days_to_sunday = today.weekday().num_days_from_sunday();
+pub(super) fn build_contribution_graph_for_today(
+    daily: &[DailyUsage],
+    today: NaiveDate,
+) -> GraphData {
+    let window = StatsWindow { end: today };
+    let start_date = window.start();
     let end_date = today;
-    let start_date = end_date - chrono::Duration::days(364 + days_to_sunday as i64);
+    let daily = window.slice(daily, |day| day.date);
 
     let daily_map: HashMap<NaiveDate, &DailyUsage> = daily.iter().map(|d| (d.date, d)).collect();
 
     let max_cost = daily.iter().map(|d| d.cost).fold(0.0_f64, |a, b| a.max(b));
 
     let mut weeks: Vec<Vec<Option<ContributionDay>>> = Vec::new();
-    let mut current_week: Vec<Option<ContributionDay>> = Vec::new();
+    let mut current_week = vec![None; start_date.weekday().num_days_from_sunday() as usize];
 
     let mut current_date = start_date;
     while current_date <= end_date {
@@ -1807,10 +1868,6 @@ fn build_contribution_graph_for_today(daily: &[DailyUsage], today: NaiveDate) ->
     GraphData { weeks }
 }
 
-pub(super) fn calculate_streaks(daily: &[DailyUsage]) -> (u32, u32) {
-    calculate_streaks_for_today(daily, Local::now().date_naive())
-}
-
 pub fn aggregate_monthly_from_daily(daily: &[DailyUsage]) -> Vec<MonthlyUsage> {
     let mut monthly_map: HashMap<String, MonthlyUsage> = HashMap::new();
 
@@ -1837,7 +1894,7 @@ pub fn aggregate_monthly_from_daily(daily: &[DailyUsage]) -> Vec<MonthlyUsage> {
     monthly
 }
 
-fn calculate_streaks_for_today(daily: &[DailyUsage], today: NaiveDate) -> (u32, u32) {
+pub(super) fn calculate_streaks_for_today(daily: &[DailyUsage], today: NaiveDate) -> (u32, u32) {
     if daily.is_empty() {
         return (0, 0);
     }
@@ -2714,7 +2771,23 @@ mod tests {
     fn test_build_contribution_graph_uses_provided_today() {
         let today = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
         let graph = build_contribution_graph_for_today(&[], today);
-        assert!(graph.weeks.is_empty());
+        let dates: Vec<_> = graph
+            .weeks
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|day| day.date)
+            .collect();
+        assert_eq!(dates.len(), 364);
+        assert_eq!(dates[0], today - chrono::Duration::days(363));
+        assert_eq!(dates.last(), Some(&today));
+        for week in &graph.weeks {
+            for (weekday, day) in week.iter().enumerate() {
+                if let Some(day) = day {
+                    assert_eq!(day.date.weekday().num_days_from_sunday() as usize, weekday);
+                }
+            }
+        }
 
         let daily = vec![DailyUsage {
             date: NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
@@ -2976,6 +3049,71 @@ mod tests {
     }
 
     #[test]
+    fn stats_window_limits_options_totals_sessions_streaks_and_peak_hour() {
+        use crate::tui::stats::StatsState;
+        use chrono::TimeZone;
+
+        let end = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let window = StatsWindow { end };
+        let make = |offset: i64, hour, client, model, id, input| {
+            let date = end - chrono::Duration::days(offset);
+            let mut m = make_workspace_message(client, model, "test", id, input as f64, None, None);
+            m.date = date.to_string().into();
+            m.timestamp = Local
+                .from_local_datetime(&date.and_hms_opt(hour, 0, 0).unwrap())
+                .earliest()
+                .unwrap()
+                .timestamp_millis();
+            m.tokens.input = input;
+            m.tokens.output = 0;
+            m
+        };
+        let messages = vec![
+            make(364, 2, "pi", "old", "shared", 1_000),
+            make(364, 2, "codex", "inside", "outside-only", 2_000),
+            make(363, 3, "pi", "inside", "shared", 10),
+            make(362, 3, "pi", "inside", "shared", 20),
+            make(0, 4, "claude", "today", "shared", 5),
+            make(-1, 1, "codex", "future", "future-only", 3_000),
+        ];
+        let usage = DataLoader::new(None)
+            .aggregate_messages_in_window(messages, &GroupBy::ClientProviderModel, window)
+            .unwrap();
+        let mut stats = StatsState::default();
+        assert_eq!(
+            stats.harness_options(&usage),
+            ["pi".into(), "claude".into()].into()
+        );
+        assert_eq!(stats.model_options(&usage), ["inside", "today"]);
+        let scope = stats.scope(&usage);
+        assert_eq!(scope.tokens.total(), 35);
+        assert_eq!(scope.cost, 35.0);
+        assert_eq!(scope.active_days, 3);
+        assert_eq!(scope.max_tokens, 20);
+        assert_eq!(scope.max_cost, 20.0);
+        assert_eq!(
+            scope.favorite_model.as_ref().unwrap().display_name,
+            "inside"
+        );
+        assert_eq!(scope.streaks, (1, 2));
+        assert_eq!(scope.sessions, Some(2));
+        assert_eq!(find_peak_hour(usage.stats_hours()).unwrap().0, 3);
+        assert_eq!(usage.total_tokens, 6035);
+        stats
+            .selection
+            .borrow_mut()
+            .filters
+            .models
+            .insert("inside".into());
+        assert_eq!(stats.scope(&usage).sessions, Some(1));
+        stats.selection.borrow_mut().filters.models = ["old".into()].into();
+        let scope = stats.scope(&usage);
+        assert_eq!(scope.tokens.total(), 0);
+        assert_eq!(scope.sessions, Some(0));
+        assert!(scope.favorite_model.is_none());
+    }
+
+    #[test]
     fn stats_keeps_harness_and_model_under_each_grouping() {
         let loader = DataLoader::new(None);
         for group_by in [
@@ -2985,7 +3123,13 @@ mod tests {
             GroupBy::ClientProviderModel,
         ] {
             let usage = loader
-                .aggregate_messages(two_machine_messages(), &group_by)
+                .aggregate_messages_in_window(
+                    two_machine_messages(),
+                    &group_by,
+                    StatsWindow {
+                        end: NaiveDate::from_ymd_opt(2025, 1, 2).unwrap(),
+                    },
+                )
                 .unwrap();
             let stats = &usage.stats_days()[0];
             assert_eq!(

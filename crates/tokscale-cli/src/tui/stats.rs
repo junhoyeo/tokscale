@@ -7,8 +7,8 @@ use chrono::{NaiveDate, Timelike};
 use tokscale_core::GroupBy;
 
 use super::data::{
-    calculate_streaks, DailySourceInfo, DailyUsage, HourlyUsage, SessionModel, TokenBreakdown,
-    UsageData,
+    calculate_streaks_for_today, DailySourceInfo, DailyUsage, HourlyUsage, SessionModel,
+    TokenBreakdown, UsageData,
 };
 use super::i18n::MessageKey;
 
@@ -158,6 +158,9 @@ impl StatsState {
 
 pub(crate) struct StatsScope {
     daily: Option<Vec<DailyUsage>>,
+    pub tokens: TokenBreakdown,
+    pub cost: f64,
+    pub active_days: u32,
     pub max_cost: f64,
     pub max_tokens: u64,
     pub cache_scale: Option<CacheRateScale>,
@@ -185,28 +188,36 @@ impl StatsScope {
             }))
         });
         let streaks = if filters.is_active() {
-            calculate_streaks(days)
+            calculate_streaks_for_today(days, data.stats_window.end)
         } else {
             (data.current_streak, data.longest_streak)
         };
+        let mut tokens = TokenBreakdown::default();
+        let mut cost = 0.0;
+        let mut active_days = 0;
+        for day in days {
+            tokens.merge(&day.tokens);
+            cost += day.cost;
+            active_days += u32::from(day.tokens.total() > 0);
+        }
 
         let favorite_model = favorite_model(days);
 
         // Session rows are only available after the background scan. Model
         // session counts overlap when a conversation switches models, so they
         // cannot be summed to obtain a unique count, even without filters.
-        let sessions = (!data.sessions.is_empty()
+        let sessions = (days.is_empty()
+            || !data.sessions.is_empty()
             || data.models.iter().all(|model| model.session_count == 0))
         .then(|| {
             data.sessions
                 .iter()
                 .filter(|session| {
                     filters.includes_harness(&session.client)
-                        && (filters.models.is_empty()
-                            || session
-                                .models
-                                .iter()
-                                .any(|model| filters.includes_model(&model.display_name)))
+                        && session
+                            .stats_models
+                            .iter()
+                            .any(|model| filters.includes_model(model))
                 })
                 .map(|session| (session.client.as_str(), session.session_id.as_str()))
                 .collect::<BTreeSet<_>>()
@@ -214,6 +225,9 @@ impl StatsScope {
         });
 
         Self {
+            tokens,
+            cost,
+            active_days,
             // Keep the color scale comparable across all Stats filters.
             max_cost: all.iter().map(|day| day.cost).fold(0.0, f64::max),
             max_tokens: all.iter().map(|day| day.tokens.total()).max().unwrap_or(0),
@@ -382,6 +396,12 @@ mod tests {
     use super::*;
     use crate::tui::data::DailyModelInfo;
 
+    fn test_window() -> crate::tui::data::StatsWindow {
+        crate::tui::data::StatsWindow {
+            end: NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+        }
+    }
+
     fn sample_day(day: u32, rows: &[(&str, &str, u64, u64, bool)]) -> DailyUsage {
         let mut daily = DailyUsage {
             date: NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
@@ -466,6 +486,7 @@ mod tests {
                 sample_day(2, &[("codex", "gpt", 10, 0, false)]),
                 sample_day(1, &[("pi", "gpt", 0, 100, false)]),
             ],
+            stats_window: test_window(),
             ..UsageData::default()
         };
         let mut stats = StatsState::default();
@@ -509,6 +530,7 @@ mod tests {
                     &[("pi", "gpt-4o", 6, 0, false), ("pi", "other", 1, 0, false)],
                 ),
             ],
+            stats_window: test_window(),
             ..UsageData::default()
         };
         let winner = |harnesses: &[&str], models: &[&str]| {
@@ -548,6 +570,7 @@ mod tests {
                 color_key: name.to_string(),
             })
             .collect();
+        session.stats_models = vec!["gpt".into(), "other".into()];
         let models = ["gpt", "other"]
             .into_iter()
             .map(|name| ModelUsage {
@@ -568,7 +591,9 @@ mod tests {
             .collect();
         let mut data = UsageData {
             models,
+            daily: vec![sample_day(1, &[("codex", "gpt", 10, 0, false)])],
             sessions: vec![session.clone()],
+            stats_window: test_window(),
             ..UsageData::default()
         };
         let mut filters = StatsFilters::default();
@@ -581,7 +606,9 @@ mod tests {
         assert_eq!(StatsScope::new(&data, &filters).sessions, Some(1));
 
         // Identical IDs in two harnesses are two sessions.
-        data.sessions.push(SessionUsage::new("pi", "shared-id"));
+        let mut pi = session.clone();
+        pi.client = "pi".into();
+        data.sessions.push(pi);
         data.sessions.push(session);
         assert_eq!(
             StatsScope::new(&data, &StatsFilters::default()).sessions,
@@ -664,6 +691,7 @@ mod tests {
                 1,
                 &[("pi", "gpt", 10, 0, false), ("codex", "gpt", 10, 0, true)],
             )],
+            stats_window: test_window(),
             ..UsageData::default()
         };
         let mut stats = StatsState::default();
@@ -678,6 +706,56 @@ mod tests {
         let day = scope.day(&data, data.daily[0].date).unwrap();
         assert_eq!(day.tokens.cache_hit_rate(), Some(0.0));
     }
+    #[test]
+    fn compact_stats_keeps_filtered_hit_rate_and_footer_total_visible() {
+        use crate::tui::{
+            app::{App, Tab, TuiConfig},
+            i18n::TuiLanguage,
+            ui,
+        };
+        use ratatui::{backend::TestBackend, Terminal};
+        let data = UsageData {
+            daily: vec![sample_day(
+                3,
+                &[("pi", "gpt", 5, 95, false), ("codex", "gpt", 30, 70, false)],
+            )],
+            stats_window: test_window(),
+            total_tokens: 9999,
+            undated_tokens: 777,
+            ..Default::default()
+        };
+        let mut app = App::new_with_cached_data(
+            TuiConfig {
+                initial_tab: Some(Tab::Stats),
+                ..Default::default()
+            },
+            Some(data),
+        )
+        .unwrap();
+        app.settings.tui_language = TuiLanguage::En;
+        {
+            let mut selection = app.stats.selection.borrow_mut();
+            selection.metric = GraphMetric::CacheHitRate;
+            selection.filters.harnesses.insert("pi".into());
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+        let lines: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect();
+        assert!(lines
+            .iter()
+            .any(|row| row.contains("Cache hit rate 95.00%") && row.contains("Harness: Pi")));
+        assert!(lines
+            .iter()
+            .any(|row| row.contains("100 tokens") && row.contains("$100.00")));
+        assert!(!lines.iter().any(|row| row.contains("undated")));
+    }
+
     #[test]
     fn mouse_pickers_filter_the_rendered_day_detail() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -707,6 +785,7 @@ mod tests {
             graph: Some(GraphData {
                 weeks: vec![vec![Some(graph_day)]],
             }),
+            stats_window: test_window(),
             ..UsageData::default()
         };
         let mut app = App::new_with_cached_data(

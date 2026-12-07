@@ -6,7 +6,7 @@ use super::widgets::{
     truncate_ellipsis_to_width_with_marker, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, ClickAction};
-use crate::tui::data::{find_peak_hour, ContributionDay, TokenBreakdown};
+use crate::tui::data::{find_peak_hour, ContributionDay, StatsWindow};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 use crate::tui::settings::CacheMetric;
 use crate::tui::stats::{GraphMetric, Outlier, StatsPicker, StatsScope};
@@ -158,6 +158,7 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope
         frame,
         app,
         Rect::new(inner.x, inner.y, inner.width, inner.height.min(1)),
+        scope,
     );
     let graph = match &app.data.graph {
         Some(g) => g,
@@ -204,7 +205,9 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope
             let cell = Paragraph::new(cell_str).style(style);
             frame.render_widget(cell, Rect::new(x, y, CELL_WIDTH, 1));
 
-            click_areas_to_add.push((Rect::new(x, y, CELL_WIDTH, 1), actual_week_idx, day_idx));
+            if day_opt.is_some() {
+                click_areas_to_add.push((Rect::new(x, y, CELL_WIDTH, 1), actual_week_idx, day_idx));
+            }
         }
     }
 
@@ -216,7 +219,7 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope
         if month_y >= inner.bottom() {
             break;
         }
-        if let Some(Some(day)) = week.first() {
+        if let Some(day) = week.iter().flatten().next() {
             let month = day
                 .date
                 .format("%m")
@@ -254,7 +257,7 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope
     }
 }
 
-fn render_controls(frame: &mut Frame, app: &mut App, area: Rect) {
+fn render_controls(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope) {
     if area.is_empty() {
         return;
     }
@@ -271,7 +274,15 @@ fn render_controls(frame: &mut Frame, app: &mut App, area: Rect) {
     let buttons = [
         (
             StatsPicker::Metric,
-            tr(lang, selection.metric.label()).to_string(),
+            if selection.metric == GraphMetric::CacheHitRate {
+                format!(
+                    "{} {}",
+                    tr(lang, selection.metric.label()),
+                    CacheMetric::HitRate.format(&scope.tokens, app.glyphs)
+                )
+            } else {
+                tr(lang, selection.metric.label()).to_string()
+            },
         ),
         (
             StatsPicker::Harness,
@@ -470,32 +481,10 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
     }
 
     let is_narrow = app.is_narrow();
-    let graph_days = app
-        .data
-        .graph
-        .iter()
-        .flat_map(|graph| graph.weeks.iter().flatten().flatten());
-    let mut total_tokens = 0u64;
-    let mut total_cost = 0.0;
-    let mut active_days = 0u32;
-    let mut total_days = 0u32;
-    let mut cache_tokens = TokenBreakdown::default();
-
-    for day in graph_days {
-        total_days += 1;
-        let daily = scope.day(&app.data, day.date);
-        let (tokens, cost) = if scope.is_filtered() {
-            daily.map_or((0, 0.0), |daily| (daily.tokens.total(), daily.cost))
-        } else {
-            (day.tokens, day.cost)
-        };
-        total_tokens = total_tokens.saturating_add(tokens);
-        total_cost += cost;
-        active_days += u32::from(tokens > 0);
-        if let Some(daily) = daily {
-            cache_tokens.merge(&daily.tokens);
-        }
-    }
+    let total_tokens = scope.tokens.total();
+    let total_cost = scope.cost;
+    let active_days = scope.active_days;
+    let total_days = StatsWindow::DAYS;
     let (favorite_model_name, model_color) = scope.favorite_model.as_ref().map_or_else(
         || ("N/A", app.model_color("N/A")),
         |model| {
@@ -513,11 +502,11 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
             .selection
             .borrow()
             .filters
-            .harness_peak_hour(&app.data.hourly, &app.group_by.borrow())
+            .harness_peak_hour(app.data.stats_hours(), &app.group_by.borrow())
             .map(|hour| format!("{hour:02}:00"))
             .unwrap_or_else(|| app.glyphs.missing.to_string())
     } else {
-        find_peak_hour(&app.data.hourly)
+        find_peak_hour(app.data.stats_hours())
             .map(|(hour, _, _)| format!("{hour:02}:00"))
             .unwrap_or_else(|| "N/A".to_string())
     };
@@ -689,7 +678,7 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
         ),
         Span::raw(" "),
         Span::styled(
-            CacheMetric::HitRate.format(&cache_tokens, app.glyphs),
+            CacheMetric::HitRate.format(&scope.tokens, app.glyphs),
             app.theme.count_style(),
         ),
     ]);
@@ -1098,7 +1087,7 @@ fn truncate_model_name(s: &str, max_chars: usize, marker: &str) -> String {
 mod tests {
     use super::*;
     use crate::tui::app::TuiConfig;
-    use crate::tui::data::{ContributionDay, GraphData};
+    use crate::tui::data::{DailyUsage, TokenBreakdown};
     use chrono::NaiveDate;
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1119,30 +1108,25 @@ mod tests {
         app
     }
 
-    fn corrupt_day(date: NaiveDate) -> ContributionDay {
-        ContributionDay {
-            date,
-            tokens: u64::MAX,
-            cost: 0.0,
-            intensity: 1.0,
-        }
-    }
-
     #[test]
-    fn saturated_graph_days_render_without_overflowing_total() {
+    fn saturated_daily_tokens_render_without_overflowing_total() {
         let mut app = make_app();
-        // Three days each at u64::MAX: no single day overflows, but a plain
-        // `.sum()` across them does. render_stats_panel must saturate
-        // instead of panicking (debug) or wrapping (release).
-        app.data.graph = Some(GraphData {
-            weeks: vec![vec![
-                Some(corrupt_day(NaiveDate::from_ymd_opt(2026, 5, 27).unwrap())),
-                Some(corrupt_day(NaiveDate::from_ymd_opt(2026, 5, 28).unwrap())),
-                Some(corrupt_day(NaiveDate::from_ymd_opt(2026, 5, 29).unwrap())),
-            ]],
-        });
-
+        let today = app.data.stats_window.end;
+        app.data.daily = (0..3)
+            .map(|n| DailyUsage {
+                date: today - chrono::Duration::days(n),
+                tokens: TokenBreakdown {
+                    input: u64::MAX,
+                    ..Default::default()
+                },
+                cost: 0.0,
+                source_breakdown: Default::default(),
+                message_count: 1,
+                turn_count: 0,
+            })
+            .collect();
         let scope = app.stats.scope(&app.data);
+        assert_eq!(scope.tokens.total(), u64::MAX);
         let backend = TestBackend::new(80, 20);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -1180,7 +1164,8 @@ mod tests {
             message_count: 1,
             turn_count: 1,
         };
-        app.data.hourly = vec![hour(9, 10), hour(14, 500), hour(21, 40)];
+        app.data.stats_window = StatsWindow { end: date };
+        app.data.hourly = vec![hour(21, 40), hour(14, 500), hour(9, 10)];
 
         let scope = app.stats.scope(&app.data);
         let backend = TestBackend::new(100, 16);
