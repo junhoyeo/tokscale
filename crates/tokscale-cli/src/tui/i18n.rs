@@ -2052,7 +2052,7 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatsHarness => "来源",
         MessageKey::StatsAll => "全部",
         MessageKey::StatsCacheHitRate => "缓存命中率",
-        MessageKey::StatsObservedRange => "全库",
+        MessageKey::StatsObservedRange => "观测范围",
         MessageKey::StatsLess => "少",
         MessageKey::StatsMore => "多",
 
@@ -2470,7 +2470,7 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatsMetric => "Indicateur",
         MessageKey::StatsHarness => "Client",
         MessageKey::StatsAll => "Tous",
-        MessageKey::StatsCacheHitRate => "Taux de cache",
+        MessageKey::StatsCacheHitRate => "Taux de réussite du cache",
         MessageKey::StatsObservedRange => "Observé",
         MessageKey::StatsLess => "Moins",
         MessageKey::StatsMore => "Plus",
