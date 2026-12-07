@@ -5078,6 +5078,15 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     exists: path.exists(),
                 });
             }
+            if client == ClientId::Grok {
+                if let Some(grok_home) = Path::new(&sessions_path).parent() {
+                    let agent_host_sessions = grok_home.join("agent-host").join("sessions");
+                    additional_paths.push(AdditionalPath {
+                        path: agent_host_sessions.to_string_lossy().to_string(),
+                        exists: agent_host_sessions.exists(),
+                    });
+                }
+            }
             if client == ClientId::OpenClaw {
                 // Current OpenClaw keeps live transcripts in per-agent
                 // SQLite stores beside the legacy JSONL session dirs.
