@@ -922,7 +922,7 @@ In the TUI, navigate to the **Usage** tab to see subscription data. Use `[Refres
 | **Amp** | API key (`~/.local/share/amp/secrets.json`) | Free tier balance, Credits | Run `amp` to log in |
 | **GitHub Copilot** | GitHub token (keychain or `~/.config/gh/hosts.yml`) | Premium interactions, Chat quotas | Run `gh auth login` |
 | **Cursor** | Desktop `state.vscdb` JWT (or macOS Keychain `cursor-access-token`, or JWT inside a saved `tokscale cursor login` session) | Cursor Models and Other Models plan quotas (one Weekly pool on unified plans) | Sign in to Cursor desktop, or run `tokscale cursor login` |
-| **Factory** | API key (`FACTORY_API_KEY` or Droid auth) | Standard/Core 5-hour, Weekly, Monthly rate-limit windows | Create a key in Factory Settings → API keys and set `FACTORY_API_KEY`, or sign in to Droid |
+| **Factory** | API key or bearer token (`FACTORY_API_KEY` / `FACTORY_BEARER_TOKEN`) | Standard/Core 5-hour, Weekly, Monthly rate-limit windows | Create a key in Factory Settings → API keys and set `FACTORY_API_KEY` or `FACTORY_BEARER_TOKEN` |
 | **Grok Bot** | Cursor desktop JWT (with macOS Keychain refresh when available) | Weekly personal quota | Sign in to Cursor desktop; shown when a personal quota is available |
 | **Grok** | OAuth (`~/.grok/auth.json`) | Included credits (weekly or monthly), subscription plan | Run `grok login` |
 | **Kimi** | OAuth (`~/.kimi/credentials/kimi-code.json`) | Session, Weekly quotas | Run `kimi` to log in |

@@ -68,9 +68,16 @@ pub fn has_credentials() -> bool {
     credentials().is_some()
 }
 
+fn clamp_finite_percent(percent: f64) -> Option<f64> {
+    percent.is_finite().then_some(percent.clamp(0.0, 100.0))
+}
+
 fn window_metric(prefix: &str, label: &str, window: Option<&Value>) -> Option<UsageMetric> {
     let window = window?;
-    let used_percent = window.get("usedPercent")?.as_f64()?.clamp(0.0, 100.0);
+    let used_percent = window
+        .get("usedPercent")?
+        .as_f64()
+        .and_then(clamp_finite_percent)?;
     let unlimited = window.get("unlimited").and_then(Value::as_bool) == Some(true);
     let remaining_percent = if unlimited {
         100.0
@@ -135,7 +142,7 @@ async fn fetch_limits(credentials: &FactoryCredentials) -> Result<Value> {
 
 pub fn fetch() -> Result<UsageOutput> {
     let credentials = credentials()
-        .context("No Factory credential found. Set FACTORY_API_KEY or sign in to Droid.")?;
+        .context("No Factory credential found. Set FACTORY_API_KEY or FACTORY_BEARER_TOKEN.")?;
     let runtime = tokio::runtime::Runtime::new()?;
     let body = runtime.block_on(fetch_limits(&credentials))?;
     let metrics = body
@@ -185,5 +192,11 @@ mod tests {
         assert_eq!(metrics[1].remaining_percent, 78.0);
         assert_eq!(metrics[3].label, "Core Weekly");
         assert_eq!(metrics[3].remaining_label.as_deref(), Some("Unlimited"));
+    }
+    #[test]
+    fn rejects_non_finite_used_percent() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(clamp_finite_percent(value), None);
+        }
     }
 }
