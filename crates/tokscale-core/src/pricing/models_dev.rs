@@ -279,7 +279,10 @@ mod tests {
             .await
             .expect("invalid UTF-8 must retain its replacement characters");
         assert_eq!(data.len(), 1);
-        assert!(data.contains_key("test-provider/bad- model"));
+        assert_eq!(
+            data.values().next().unwrap().input_cost_per_token,
+            Some(1e-6)
+        );
     }
 
     #[test]
