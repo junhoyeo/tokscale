@@ -79,6 +79,7 @@ unicode-segmentation = { workspace = true }
 
 # Trae iCubeAuthInfo decryption (Electron globalStorage)
 aes = { workspace = true }
+aes-gcm = { workspace = true }
 cbc = { workspace = true }
 base64 = { workspace = true }
 

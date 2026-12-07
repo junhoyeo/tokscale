@@ -64,8 +64,40 @@ fn credentials() -> Option<FactoryCredentials> {
     env_credential().or_else(legacy_auth_credential)
 }
 
+/// Synchronous probe for the usage-card filter: env vars, a decryptable
+/// auth.v2 blob, or the legacy auth.json all count, since auth.v2 refresh
+/// failures only surface when the card is actually fetched.
 pub fn has_credentials() -> bool {
-    credentials().is_some()
+    if credentials().is_some() {
+        return true;
+    }
+    crate::factory_auth::factory_home_dir()
+        .and_then(|home| crate::factory_auth::load_auth_v2(&home))
+        .is_some()
+}
+
+/// Resolve a bearer token for the user-facing Factory APIs. Env vars win as
+/// before; then auth.v2 (decrypted locally, refreshed through WorkOS and
+/// persisted back when expired); finally the legacy auth.json copy. auth.v2
+/// takes precedence over auth.json because Droid maintains it — the legacy
+/// file is only read from installs old enough to still write it.
+async fn async_credentials() -> Result<Option<FactoryCredentials>> {
+    if let Some(credentials) = env_credential() {
+        return Ok(Some(credentials));
+    }
+    if let Some(home) = crate::factory_auth::factory_home_dir() {
+        match crate::factory_auth::resolve_user_token(&home).await {
+            Ok(Some(auth)) => {
+                return Ok(Some(FactoryCredentials {
+                    token: auth.access_token,
+                    source: "~/.factory/auth.v2",
+                }));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(legacy_auth_credential())
 }
 
 fn clamp_finite_percent(percent: f64) -> Option<f64> {
@@ -153,20 +185,122 @@ fn rejected_credential_error(
     )
 }
 
-fn parse_limits(limits: &Value, credential_source: &str) -> Result<UsageOutput> {
-    let metrics = limits
-        .get("limits")
+const SUBSCRIPTION_USAGE_URL: &str =
+    "https://api.factory.ai/api/organization/subscription/usage?useCache=true";
+
+/// Compact token magnitudes for the 11-column remaining-label slot:
+/// `950` -> "950", `45_200` -> "45.2K", `200_000_000` -> "200M".
+fn compact_tokens(tokens: f64) -> String {
+    let abs = tokens.abs();
+    let (divisor, suffix) = if abs >= 1e9 {
+        (1e9, "B")
+    } else if abs >= 1e6 {
+        (1e6, "M")
+    } else if abs >= 1e3 {
+        (1e3, "K")
+    } else {
+        return format!("{}", tokens.round() as i64);
+    };
+    let scaled = tokens / divisor;
+    if scaled.abs() >= 100.0 {
+        format!("{}{suffix}", scaled.round() as i64)
+    } else {
+        let rounded = (scaled * 10.0).round() / 10.0;
+        if rounded == rounded.trunc() {
+            format!("{}{suffix}", rounded as i64)
+        } else {
+            format!("{rounded:.1}{suffix}")
+        }
+    }
+}
+
+/// Billing-period consumption rows from `subscription/usage`, one per tier
+/// with real usage. Unlike the rate-limit windows these are absolute billable
+/// token totals measured against the plan allowance; heavy users legitimately
+/// exceed 100%, so the bar saturates while the label keeps the honest
+/// `used/allowance` figures.
+fn subscription_metrics(usage: &Value) -> Vec<UsageMetric> {
+    let mut metrics = Vec::new();
+    let end_reset = usage
+        .get("endDate")
+        .and_then(Value::as_i64)
+        .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms))
+        .map(|time| time.to_rfc3339());
+    for (key, label) in [("standard", "Std allowance"), ("premium", "Prem allowance")] {
+        let Some(tier) = usage.get(key) else { continue };
+        let user_tokens = tier.get("userTokens").and_then(Value::as_f64).unwrap_or(0.0);
+        let allowance = tier
+            .get("totalAllowance")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if user_tokens <= 0.0 && allowance <= 0.0 {
+            continue;
+        }
+        let ratio = if allowance > 0.0 {
+            user_tokens / allowance
+        } else {
+            1.0
+        };
+        let used_percent = (ratio * 100.0).clamp(0.0, 100.0);
+        metrics.push(UsageMetric {
+            label: label.to_string(),
+            used_percent,
+            remaining_percent: 100.0 - used_percent,
+            remaining_label: Some(format!(
+                "{}/{}",
+                compact_tokens(user_tokens),
+                compact_tokens(allowance)
+            )),
+            resets_at: end_reset.clone(),
+        });
+    }
+    metrics
+}
+
+async fn fetch_subscription_usage(credentials: &FactoryCredentials) -> Result<Value> {
+    let client = tokscale_core::http::client_builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("failed to build Factory HTTP client")?;
+    let response = client
+        .get(SUBSCRIPTION_USAGE_URL)
+        .bearer_auth(&credentials.token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .context("Factory subscription usage request failed")?;
+    if !response.status().is_success() {
+        anyhow::bail!("HTTP {}", response.status());
+    }
+    response
+        .json::<Value>()
+        .await
+        .context("Factory subscription usage returned invalid JSON")
+}
+
+fn compose_output(
+    limits: Option<&Value>,
+    subscription_usage: Option<&Value>,
+    credential_source: &str,
+) -> Result<UsageOutput> {
+    let mut metrics = limits
+        .and_then(|body| body.get("limits"))
         .map(metrics_from_limits)
         .unwrap_or_default();
+    if let Some(body) = subscription_usage {
+        if let Some(usage) = body.get("usage") {
+            metrics.extend(subscription_metrics(usage));
+        }
+    }
     if metrics.is_empty() {
-        anyhow::bail!("Factory returned no active subscription rate-limit windows");
+        anyhow::bail!("Factory returned no subscription usage or rate-limit windows");
     }
     Ok(UsageOutput {
         provider: "Factory".to_string(),
         account: None,
         credential_source: Some(credential_source.to_string()),
         plan: limits
-            .get("hasActiveSubscription")
+            .and_then(|body| body.get("hasActiveSubscription"))
             .and_then(Value::as_bool)
             .and_then(|active| active.then(|| "Paid subscription".to_string())),
         email: None,
@@ -178,12 +312,35 @@ fn parse_limits(limits: &Value, credential_source: &str) -> Result<UsageOutput> 
     })
 }
 
+#[cfg(test)]
+fn parse_limits(limits: &Value, credential_source: &str) -> Result<UsageOutput> {
+    compose_output(Some(limits), None, credential_source)
+}
+
 pub fn fetch() -> Result<UsageOutput> {
-    let credentials = credentials()
-        .context("No Factory credential found. Set FACTORY_API_KEY or FACTORY_BEARER_TOKEN.")?;
     let runtime = tokio::runtime::Runtime::new()?;
-    let body = runtime.block_on(fetch_limits(&credentials))?;
-    parse_limits(&body, credentials.source)
+    let credentials = runtime
+        .block_on(async_credentials())?
+        .context("No Factory credential found. Set FACTORY_API_KEY or FACTORY_BEARER_TOKEN, or sign in with the Droid CLI.")?;
+    let (limits_result, usage_result) = runtime.block_on(async {
+        // The subscription usage endpoint only accepts user session tokens —
+        // enterprise `fk-` keys are rejected there while still working for
+        // rate limits, so the two requests degrade independently.
+        tokio::join!(
+            fetch_limits(&credentials),
+            fetch_subscription_usage(&credentials)
+        )
+    });
+    match (&limits_result, &usage_result) {
+        (Err(limits_err), Err(usage_err)) => anyhow::bail!(
+            "Factory usage requests failed; rate limits: {limits_err:#}; subscription usage: {usage_err:#}"
+        ),
+        _ => compose_output(
+            limits_result.ok().as_ref(),
+            usage_result.ok().as_ref(),
+            credentials.source,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -243,7 +400,7 @@ mod tests {
         let body = serde_json::json!({"limits": {}, "hasActiveSubscription": true});
         let error = parse_limits(&body, "FACTORY_API_KEY").unwrap_err();
         let message = format!("{error:#}");
-        assert!(message.contains("no active subscription rate-limit windows"));
+        assert!(message.contains("no subscription usage or rate-limit windows"));
     }
 
     #[test]
@@ -266,6 +423,111 @@ mod tests {
         assert_eq!(output.plan.as_deref(), Some("Paid subscription"));
         assert_eq!(output.metrics.len(), 1);
         assert_eq!(output.metrics[0].label, "Standard Weekly");
+    }
+
+    #[test]
+    fn compact_tokens_scales() {
+        assert_eq!(compact_tokens(0.0), "0");
+        assert_eq!(compact_tokens(950.0), "950");
+        assert_eq!(compact_tokens(45_200.0), "45.2K");
+        assert_eq!(compact_tokens(200_000_000.0), "200M");
+        assert_eq!(compact_tokens(1_717_434_491.0), "1.7B");
+        assert_eq!(compact_tokens(633_297.0), "633K");
+    }
+
+    fn sample_subscription_usage() -> Value {
+        serde_json::json!({
+            "usage": {
+                "startDate": 1789360565166i64,
+                "endDate": 1791952565166i64,
+                "standard": {
+                    "userTokens": 100_000_000,
+                    "orgTotalTokensUsed": 100_000_000,
+                    "orgOverageUsed": 0,
+                    "basicAllowance": 200_000_000,
+                    "totalAllowance": 200_000_000,
+                    "orgOverageLimit": 0,
+                    "usedRatio": 0.5
+                },
+                "premium": {
+                    "userTokens": 0, "orgTotalTokensUsed": 0, "orgOverageUsed": 0,
+                    "basicAllowance": 0, "totalAllowance": 0, "orgOverageLimit": 0, "usedRatio": 0
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn subscription_metrics_under_allowance() {
+        let usage = sample_subscription_usage();
+        let metrics = subscription_metrics(usage.get("usage").unwrap());
+        assert_eq!(metrics.len(), 1, "premium all-zero tier is skipped");
+        let metric = &metrics[0];
+        assert_eq!(metric.label, "Std allowance");
+        assert_eq!(metric.used_percent, 50.0);
+        assert_eq!(metric.remaining_percent, 50.0);
+        assert_eq!(metric.remaining_label.as_deref(), Some("100M/200M"));
+        assert!(metric.resets_at.is_some(), "billing period end carries over");
+    }
+
+    #[test]
+    fn subscription_metrics_overage_saturates_bar_but_keeps_honest_label() {
+        let mut usage = sample_subscription_usage();
+        usage["usage"]["standard"]["userTokens"] = serde_json::json!(1_717_434_491i64);
+        let metrics = subscription_metrics(usage.get("usage").unwrap());
+        let metric = &metrics[0];
+        assert_eq!(metric.used_percent, 100.0, "bar saturates beyond allowance");
+        assert_eq!(metric.remaining_percent, 0.0);
+        assert_eq!(metric.remaining_label.as_deref(), Some("1.7B/200M"));
+    }
+
+    #[test]
+    fn subscription_metrics_zero_allowance_with_usage_saturates() {
+        let mut usage = sample_subscription_usage();
+        usage["usage"]["standard"]["totalAllowance"] = serde_json::json!(0);
+        let metrics = subscription_metrics(usage.get("usage").unwrap());
+        assert_eq!(metrics[0].used_percent, 100.0);
+    }
+
+    #[test]
+    fn subscription_metrics_premium_only_user() {
+        let mut usage = sample_subscription_usage();
+        usage["usage"]["standard"]["userTokens"] = serde_json::json!(0);
+        usage["usage"]["standard"]["totalAllowance"] = serde_json::json!(0);
+        usage["usage"]["premium"]["userTokens"] = serde_json::json!(5_000_000i64);
+        usage["usage"]["premium"]["totalAllowance"] = serde_json::json!(10_000_000i64);
+        let metrics = subscription_metrics(usage.get("usage").unwrap());
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].label, "Prem allowance");
+    }
+
+    #[test]
+    fn compose_output_appends_consumption_after_rate_windows() {
+        let limits = serde_json::json!({
+            "hasActiveSubscription": true,
+            "limits": {"standard": {"weekly": {"usedPercent": 22, "windowEnd": "2026-12-10T08:00:00Z"}}}
+        });
+        let usage = sample_subscription_usage();
+        let output = compose_output(Some(&limits), Some(&usage), "test").unwrap();
+        assert_eq!(output.metrics.len(), 2);
+        assert_eq!(output.metrics[0].label, "Standard Weekly");
+        assert_eq!(output.metrics[1].label, "Std allowance");
+    }
+
+    #[test]
+    fn compose_output_survives_without_rate_limits() {
+        let usage = sample_subscription_usage();
+        let output = compose_output(None, Some(&usage), "test").unwrap();
+        assert_eq!(output.metrics.len(), 1);
+        assert_eq!(output.metrics[0].label, "Std allowance");
+    }
+
+    #[test]
+    fn compose_output_errors_when_both_sources_empty() {
+        let limits = serde_json::json!({"limits": {}, "hasActiveSubscription": true});
+        let empty_usage = serde_json::json!({"usage": {"standard": {"userTokens": 0, "totalAllowance": 0}}});
+        assert!(compose_output(Some(&limits), Some(&empty_usage), "test").is_err());
+        assert!(compose_output(None, None, "test").is_err());
     }
 
     /// Process-global env restore for the credential-resolution tests, mirroring
