@@ -6,7 +6,7 @@ use super::widgets::{
     truncate_ellipsis_to_width_with_marker, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, ClickAction};
-use crate::tui::data::{find_peak_hour, ContributionDay, StatsWindow};
+use crate::tui::data::{ContributionDay, StatsWindow};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 use crate::tui::settings::CacheMetric;
 use crate::tui::stats::{GraphMetric, Outlier, StatsPicker, StatsScope};
@@ -497,19 +497,17 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
     let sessions = scope
         .sessions
         .map_or_else(|| app.glyphs.missing.to_string(), |count| count.to_string());
-    let peak_hour = if scope.is_filtered() {
-        app.stats
-            .selection
-            .borrow()
-            .filters
-            .harness_peak_hour(app.data.stats_hours(), &app.group_by.borrow())
-            .map(|hour| format!("{hour:02}:00"))
-            .unwrap_or_else(|| app.glyphs.missing.to_string())
-    } else {
-        find_peak_hour(app.data.stats_hours())
-            .map(|(hour, _, _)| format!("{hour:02}:00"))
-            .unwrap_or_else(|| "N/A".to_string())
-    };
+    let peak_hour = scope.peak_hour.map_or_else(
+        || {
+            if scope.is_filtered() {
+                app.glyphs.missing
+            } else {
+                "N/A"
+            }
+            .to_string()
+        },
+        |hour| format!("{hour:02}:00"),
+    );
 
     let col1_width = if is_narrow { 36u16 } else { 60u16 };
     let col2_x = inner.x + col1_width;
@@ -1160,6 +1158,7 @@ mod tests {
             cost: 1.0,
             clients: BTreeSet::new(),
             models: BTreeMap::new(),
+            client_model_tokens: BTreeMap::new(),
             source_breakdown: BTreeMap::new(),
             message_count: 1,
             turn_count: 1,

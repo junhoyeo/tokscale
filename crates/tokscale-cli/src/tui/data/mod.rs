@@ -39,15 +39,19 @@ pub struct TokenBreakdown {
 
 impl TokenBreakdown {
     fn add_message(&mut self, message: &UnifiedMessage) {
+        self.merge(&Self::from_message(message));
+    }
+
+    fn from_message(message: &UnifiedMessage) -> Self {
         let tokens = &message.tokens;
-        self.merge(&Self {
+        Self {
             input: tokens.input.max(0) as u64,
             output: tokens.output.max(0) as u64,
             cache_read: tokens.cache_read.max(0) as u64,
             cache_write: tokens.cache_write.max(0) as u64,
             reasoning: tokens.reasoning.max(0) as u64,
             cache_hit_rate_incomplete: message.cache_hit_rate_incomplete,
-        });
+        }
     }
 
     pub(super) fn merge(&mut self, other: &Self) {
@@ -181,6 +185,8 @@ pub struct HourlyUsage {
     pub models: BTreeMap<String, HourlyModelInfo>,
     /// Same client or machine keys as `clients`.
     pub source_breakdown: BTreeMap<String, HourlySourceUsage>,
+    /// Stats filters always use the original client and normalized model.
+    pub client_model_tokens: BTreeMap<String, BTreeMap<String, u64>>,
     pub message_count: u32,
     pub turn_count: u32,
 }
@@ -1232,12 +1238,21 @@ impl DataLoader {
                     cost: 0.0,
                     clients: BTreeSet::new(),
                     models: BTreeMap::new(),
+                    client_model_tokens: BTreeMap::new(),
                     source_breakdown: BTreeMap::new(),
                     message_count: 0,
                     turn_count: 0,
                 });
 
-                hourly_entry.tokens.add_message(msg);
+                let tokens = TokenBreakdown::from_message(msg);
+                hourly_entry.tokens.merge(&tokens);
+                let model_total = hourly_entry
+                    .client_model_tokens
+                    .entry(msg.client.to_string())
+                    .or_default()
+                    .entry(normalized_model.clone())
+                    .or_default();
+                *model_total = model_total.saturating_add(tokens.total());
                 let h_cost = if msg.cost.is_finite() && msg.cost >= 0.0 {
                     msg.cost
                 } else {
@@ -1253,7 +1268,7 @@ impl DataLoader {
                     .source_breakdown
                     .entry(period_source.to_string())
                     .or_default();
-                source.tokens.add_message(msg);
+                source.tokens.merge(&tokens);
                 source.cost += h_cost;
                 source.message_count = source
                     .message_count
@@ -1278,7 +1293,7 @@ impl DataLoader {
                         tokens: TokenBreakdown::default(),
                         cost: 0.0,
                     });
-                h_model.tokens.add_message(msg);
+                h_model.tokens.merge(&tokens);
                 h_model.cost += h_cost;
             }
 
@@ -2126,6 +2141,7 @@ mod tests {
             cost: 1.0,
             clients: BTreeSet::new(),
             models: BTreeMap::new(),
+            client_model_tokens: BTreeMap::new(),
             source_breakdown: BTreeMap::new(),
             message_count: 1,
             turn_count: 1,
@@ -3097,7 +3113,7 @@ mod tests {
         );
         assert_eq!(scope.streaks, (1, 2));
         assert_eq!(scope.sessions, Some(2));
-        assert_eq!(find_peak_hour(usage.stats_hours()).unwrap().0, 3);
+        assert_eq!(scope.peak_hour, Some(3));
         assert_eq!(usage.total_tokens, 6035);
         stats
             .selection
@@ -3106,11 +3122,13 @@ mod tests {
             .models
             .insert("inside".into());
         assert_eq!(stats.scope(&usage).sessions, Some(1));
+        assert_eq!(stats.scope(&usage).peak_hour, Some(3));
         stats.selection.borrow_mut().filters.models = ["old".into()].into();
         let scope = stats.scope(&usage);
         assert_eq!(scope.tokens.total(), 0);
         assert_eq!(scope.sessions, Some(0));
         assert!(scope.favorite_model.is_none());
+        assert_eq!(scope.peak_hour, None);
     }
 
     #[test]
@@ -3131,6 +3149,14 @@ mod tests {
                     },
                 )
                 .unwrap();
+            assert_eq!(
+                usage.hourly[0].client_model_tokens["claude"]["claude-sonnet-4-5"],
+                15
+            );
+            assert_eq!(
+                usage.hourly[0].client_model_tokens["pi"]["claude-sonnet-4-5"],
+                15
+            );
             let stats = &usage.stats_days()[0];
             assert_eq!(
                 stats

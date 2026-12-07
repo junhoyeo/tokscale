@@ -573,6 +573,7 @@ mod tests {
             cost: 1.0,
             clients,
             models: BTreeMap::new(),
+            client_model_tokens: BTreeMap::new(),
             source_breakdown: BTreeMap::new(),
             message_count: 5,
             turn_count: 2,

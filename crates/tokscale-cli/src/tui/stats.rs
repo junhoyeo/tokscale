@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use chrono::{NaiveDate, Timelike};
-use tokscale_core::GroupBy;
 
 use super::data::{
     calculate_streaks_for_today, DailySourceInfo, DailyUsage, HourlyUsage, SessionModel,
@@ -68,33 +67,31 @@ impl StatsFilters {
         self.models.is_empty() || self.models.contains(model)
     }
 
-    /// Hourly source totals retain harness identity except in machine grouping.
-    /// They do not retain the harness/model intersection, so do not guess a
-    /// peak hour when a model filter is active.
-    pub fn harness_peak_hour(&self, hourly: &[HourlyUsage], group_by: &GroupBy) -> Option<u32> {
-        if self.harnesses.is_empty()
-            || !self.models.is_empty()
-            || matches!(group_by, GroupBy::MachineModel)
-        {
-            return None;
+    fn peak_hour(&self, hourly: &[HourlyUsage]) -> Option<u32> {
+        if !self.is_active() {
+            return super::data::find_peak_hour(hourly).map(|(hour, _, _)| hour);
         }
 
-        let mut totals = BTreeMap::<u32, u64>::new();
+        let mut totals = [None::<u64>; 24];
         for entry in hourly {
-            for (harness, usage) in &entry.source_breakdown {
-                if self.includes_harness(harness) {
-                    let total = totals.entry(entry.datetime.hour()).or_default();
-                    *total = total.saturating_add(usage.tokens.total());
+            for (client, models) in &entry.client_model_tokens {
+                if self.includes_harness(client) {
+                    for (model, tokens) in models {
+                        if self.includes_model(model) {
+                            let total = totals[entry.datetime.hour() as usize].get_or_insert(0);
+                            *total = total.saturating_add(*tokens);
+                        }
+                    }
                 }
             }
         }
 
         totals
             .into_iter()
-            .max_by(|(hour_a, tokens_a), (hour_b, tokens_b)| {
-                tokens_a.cmp(tokens_b).then(hour_b.cmp(hour_a))
-            })
-            .map(|(hour, _)| hour)
+            .enumerate()
+            .filter_map(|(hour, tokens)| tokens.map(|tokens| (tokens, Reverse(hour))))
+            .max()
+            .map(|(_, Reverse(hour))| hour as u32)
     }
 }
 
@@ -167,6 +164,7 @@ pub(crate) struct StatsScope {
     pub streaks: (u32, u32),
     pub favorite_model: Option<SessionModel>,
     pub sessions: Option<usize>,
+    pub peak_hour: Option<u32>,
 }
 
 impl StatsScope {
@@ -236,6 +234,7 @@ impl StatsScope {
             streaks,
             favorite_model,
             sessions,
+            peak_hour: filters.peak_hour(data.stats_hours()),
         }
     }
 
@@ -626,62 +625,46 @@ mod tests {
     }
 
     #[test]
-    fn harness_peak_hour_uses_only_matching_source_tokens_and_earliest_tie() {
-        use crate::tui::data::HourlySourceUsage;
-
-        let hour = |day, h, codex, pi| {
-            let source = |input| HourlySourceUsage {
-                tokens: TokenBreakdown {
-                    input,
-                    ..TokenBreakdown::default()
-                },
-                ..HourlySourceUsage::default()
-            };
-            HourlyUsage {
-                datetime: NaiveDate::from_ymd_opt(2026, 12, day)
-                    .unwrap()
-                    .and_hms_opt(h, 0, 0)
-                    .unwrap(),
-                tokens: TokenBreakdown {
-                    input: codex + pi,
-                    ..TokenBreakdown::default()
-                },
-                cost: 0.0,
-                clients: BTreeSet::from(["codex".to_string(), "pi".to_string()]),
-                models: BTreeMap::new(),
-                source_breakdown: BTreeMap::from([
-                    ("codex".to_string(), source(codex)),
-                    ("pi".to_string(), source(pi)),
-                ]),
-                message_count: 0,
-                turn_count: 0,
-            }
+    fn filtered_peak_hour_uses_the_client_model_intersection_and_earliest_tie() {
+        let hour = |day, h, codex, pi, other| HourlyUsage {
+            datetime: NaiveDate::from_ymd_opt(2026, 12, day)
+                .unwrap()
+                .and_hms_opt(h, 0, 0)
+                .unwrap(),
+            tokens: TokenBreakdown {
+                input: codex + pi + other,
+                ..Default::default()
+            },
+            cost: 0.0,
+            clients: BTreeSet::new(),
+            models: BTreeMap::new(),
+            source_breakdown: BTreeMap::new(),
+            client_model_tokens: BTreeMap::from([
+                (
+                    "codex".into(),
+                    BTreeMap::from([("shared".into(), codex), ("other".into(), other)]),
+                ),
+                ("pi".into(), BTreeMap::from([("shared".into(), pi)])),
+            ]),
+            message_count: 1,
+            turn_count: 1,
         };
-        let hourly = vec![
-            hour(1, 14, 10, 0),
-            hour(2, 14, 20, 0),
-            hour(2, 15, 30, 1000),
+        let hourly = [
+            hour(1, 14, 10, 0, 0),
+            hour(2, 14, 20, 0, 0),
+            hour(2, 15, 30, 1000, 0),
+            hour(2, 16, 5, 0, 200),
         ];
         let mut filters = StatsFilters::default();
-        filters.harnesses.insert("codex".to_string());
-        assert_eq!(
-            filters.harness_peak_hour(&hourly, &GroupBy::ClientModel),
-            Some(14)
-        );
-        assert_eq!(
-            filters.harness_peak_hour(&hourly, &GroupBy::MachineModel),
-            None
-        );
-        filters.harnesses.insert("pi".to_string());
-        assert_eq!(
-            filters.harness_peak_hour(&hourly, &GroupBy::ClientModel),
-            Some(15)
-        );
-        filters.models.insert("gpt".to_string());
-        assert_eq!(
-            filters.harness_peak_hour(&hourly, &GroupBy::ClientModel),
-            None
-        );
+        filters.harnesses.insert("codex".into());
+        assert_eq!(filters.peak_hour(&hourly), Some(16));
+        filters.models.insert("shared".into());
+        assert_eq!(filters.peak_hour(&hourly), Some(14));
+        filters.harnesses.clear();
+        assert_eq!(filters.peak_hour(&hourly), Some(15));
+        filters.harnesses.insert("pi".into());
+        filters.models = ["other".into()].into();
+        assert_eq!(filters.peak_hour(&hourly), None);
     }
 
     #[test]

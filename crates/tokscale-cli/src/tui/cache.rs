@@ -265,8 +265,10 @@ struct CachedHourlyUsage {
     cost: f64,
     clients: Vec<String>,
     models: Vec<(String, CachedHourlyModelInfo)>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    // Both fields are required. Older hourly rows cannot populate the
+    // expanded table or answer client/model filters until the next scan.
     source_breakdown: BTreeMap<String, CachedHourlySourceUsage>,
+    client_model_tokens: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
     message_count: u32,
     #[serde(default)]
@@ -519,6 +521,7 @@ impl From<&HourlyUsage> for CachedHourlyUsage {
                     )
                 })
                 .collect(),
+            client_model_tokens: h.client_model_tokens.clone(),
             message_count: h.message_count,
             turn_count: h.turn_count,
         }
@@ -558,6 +561,7 @@ impl TryFrom<CachedHourlyUsage> for HourlyUsage {
                     )
                 })
                 .collect(),
+            client_model_tokens: h.client_model_tokens,
             message_count: h.message_count,
             turn_count: h.turn_count,
         })
@@ -2199,7 +2203,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_load_cache_stale_legacy_hourly_models_without_display_fields() {
+    fn hourly_cache_requires_source_and_model_totals_for_warm_start() {
         let temp_dir = TempDir::new().unwrap();
         let _env = CacheEnv::redirect(temp_dir.path());
 
@@ -2209,7 +2213,7 @@ mod tests {
             &cache_path,
             with_current_generation(
                 r#"{
-  "schemaVersion": 5,
+  "schemaVersion": 12,
   "timestamp": 9999999999999,
   "enabledClients": ["claude"],
   "includeSynthetic": false,
@@ -2229,6 +2233,11 @@ mod tests {
       },
       "cost": 1.25,
       "clients": ["claude"],
+      "clientModelTokens": {"claude": {"claude-sonnet-4-5": 15}},
+      "sourceBreakdown": {"claude": {
+        "tokens": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0},
+        "cost": 1.25, "messageCount": 1, "turnCount": 1
+      }},
       "models": [[
         "claude-sonnet-4-5",
         {
@@ -2258,12 +2267,32 @@ mod tests {
 
         let clients = make_filters(&[ClientFilter::Claude], false);
         match load_cache(&clients, &GroupBy::Model, &CacheReportScope::default()) {
-            CacheResult::Fresh(data) | CacheResult::Stale(data) => {
+            CacheResult::Fresh(data) => {
+                assert_eq!(data.hourly[0].source_breakdown["claude"].tokens.total(), 15);
+                assert_eq!(
+                    data.hourly[0].client_model_tokens["claude"]["claude-sonnet-4-5"],
+                    15
+                );
                 let hourly_model = data.hourly[0].models.get("claude-sonnet-4-5").unwrap();
                 assert_eq!(hourly_model.display_name, "claude-sonnet-4-5");
                 assert_eq!(hourly_model.color_key, "claude-sonnet-4-5");
             }
             other => panic!("expected cache data, got {:?}", other_variant_name(&other)),
+        }
+        let complete: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        for field in ["sourceBreakdown", "clientModelTokens"] {
+            let mut incomplete = complete.clone();
+            incomplete["data"]["hourly"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            fs::write(&cache_path, incomplete.to_string()).unwrap();
+            assert!(matches!(
+                load_cache(&clients, &GroupBy::Model, &CacheReportScope::default()),
+                CacheResult::Miss
+            ));
         }
     }
 
