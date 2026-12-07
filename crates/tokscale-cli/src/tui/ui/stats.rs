@@ -496,25 +496,15 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
             cache_tokens.merge(&daily.tokens);
         }
     }
-    let favorite_model = app
-        .data
-        .models
-        .iter()
-        .max_by(|a, b| a.cost.total_cmp(&b.cost));
-    let (favorite_model_name, model_color) = if scope.is_filtered() {
-        let name = scope.favorite_model.as_deref().unwrap_or("N/A");
-        (name, app.model_color(name))
-    } else {
-        favorite_model.map_or_else(
-            || ("N/A", app.model_color("N/A")),
-            |model| {
-                (
-                    model.model.as_str(),
-                    app.model_color_for(&model.provider, &model.color_key),
-                )
-            },
-        )
-    };
+    let (favorite_model_name, model_color) = scope.favorite_model.as_ref().map_or_else(
+        || ("N/A", app.model_color("N/A")),
+        |model| {
+            (
+                model.display_name.as_str(),
+                app.model_color_for(&model.provider, &model.color_key),
+            )
+        },
+    );
     let sessions = scope
         .sessions
         .map_or_else(|| app.glyphs.missing.to_string(), |count| count.to_string());

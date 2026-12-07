@@ -7,7 +7,8 @@ use chrono::{NaiveDate, Timelike};
 use tokscale_core::GroupBy;
 
 use super::data::{
-    calculate_streaks, DailySourceInfo, DailyUsage, HourlyUsage, TokenBreakdown, UsageData,
+    calculate_streaks, DailySourceInfo, DailyUsage, HourlyUsage, SessionModel, TokenBreakdown,
+    UsageData,
 };
 use super::i18n::MessageKey;
 
@@ -161,7 +162,7 @@ pub(crate) struct StatsScope {
     pub max_tokens: u64,
     pub cache_scale: Option<CacheRateScale>,
     pub streaks: (u32, u32),
-    pub favorite_model: Option<String>,
+    pub favorite_model: Option<SessionModel>,
     pub sessions: Option<usize>,
 }
 
@@ -189,24 +190,7 @@ impl StatsScope {
             (data.current_streak, data.longest_streak)
         };
 
-        let favorite_model = if filters.is_active() {
-            let mut model_costs = BTreeMap::<&str, f64>::new();
-            for day in days {
-                for source in day.source_breakdown.values() {
-                    for (model, usage) in &source.models {
-                        *model_costs.entry(model).or_default() += usage.cost;
-                    }
-                }
-            }
-            model_costs
-                .into_iter()
-                .max_by(|(name_a, cost_a), (name_b, cost_b)| {
-                    cost_a.total_cmp(cost_b).then_with(|| name_b.cmp(name_a))
-                })
-                .map(|(name, _)| name.to_string())
-        } else {
-            None
-        };
+        let favorite_model = favorite_model(days);
 
         // Session rows are only available after the background scan. Model
         // session counts overlap when a conversation switches models, so they
@@ -252,6 +236,29 @@ impl StatsScope {
             .ok()?;
         days.get(index)
     }
+}
+
+fn favorite_model(days: &[DailyUsage]) -> Option<SessionModel> {
+    let mut totals = BTreeMap::new();
+    for day in days {
+        for source in day.source_breakdown.values() {
+            for (name, model) in &source.models {
+                let (cost, _) = totals.entry(name).or_insert((0.0_f64, model));
+                *cost += model.cost;
+            }
+        }
+    }
+
+    totals
+        .into_iter()
+        .max_by(|(name_a, (cost_a, _)), (name_b, (cost_b, _))| {
+            cost_a.total_cmp(cost_b).then_with(|| name_b.cmp(name_a))
+        })
+        .map(|(_, (_, model))| SessionModel {
+            display_name: model.display_name.clone(),
+            provider: model.provider.clone(),
+            color_key: model.color_key.clone(),
+        })
 }
 
 fn filter_days(days: &[DailyUsage], filters: &StatsFilters) -> Vec<DailyUsage> {
@@ -487,6 +494,48 @@ mod tests {
     }
 
     #[test]
+    fn favorite_model_sums_cost_within_the_harness_and_model_selection() {
+        let data = UsageData {
+            daily: vec![
+                sample_day(
+                    2,
+                    &[
+                        ("codex", "gpt-4o", 6, 0, false),
+                        ("codex", "gpt-5", 10, 0, false),
+                    ],
+                ),
+                sample_day(
+                    1,
+                    &[("pi", "gpt-4o", 6, 0, false), ("pi", "other", 1, 0, false)],
+                ),
+            ],
+            ..UsageData::default()
+        };
+        let winner = |harnesses: &[&str], models: &[&str]| {
+            let filters = StatsFilters {
+                harnesses: harnesses.iter().map(|s| s.to_string()).collect(),
+                models: models.iter().map(|s| s.to_string()).collect(),
+            };
+            StatsScope::new(&data, &filters)
+                .favorite_model
+                .map(|model| model.display_name)
+        };
+
+        assert_eq!(winner(&[], &[]).as_deref(), Some("gpt-4o"));
+        assert_eq!(winner(&["codex", "pi"], &[]), winner(&[], &[]));
+        assert_eq!(
+            winner(&["codex", "pi"], &["gpt-5", "gpt-4o"]).as_deref(),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            winner(&["codex"], &["gpt-5", "gpt-4o"]).as_deref(),
+            Some("gpt-5")
+        );
+        assert_eq!(winner(&[], &["other"]).as_deref(), Some("other"));
+        assert_eq!(winner(&["codex"], &["other"]), None);
+    }
+
+    #[test]
     fn session_count_is_unique_with_or_without_filters() {
         use crate::tui::data::{ModelUsage, SessionModel, SessionUsage};
 
@@ -526,7 +575,9 @@ mod tests {
         assert_eq!(StatsScope::new(&data, &filters).sessions, Some(1));
         filters.harnesses.insert("codex".to_string());
         assert_eq!(StatsScope::new(&data, &filters).sessions, Some(1));
-        filters.models.extend(["gpt".to_string(), "other".to_string()]);
+        filters
+            .models
+            .extend(["gpt".to_string(), "other".to_string()]);
         assert_eq!(StatsScope::new(&data, &filters).sessions, Some(1));
 
         // Identical IDs in two harnesses are two sessions.
