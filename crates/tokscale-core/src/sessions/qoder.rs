@@ -188,6 +188,11 @@ impl QoderMigrationLedger {
                 && columns.contains("target_jsonl_path")
                 && columns.contains("imported_at"))
             {
+                // The table exists but not in a shape this parser can read,
+                // so its provenance rows are unknown. Fail closed like an
+                // unreadable database: estimates made while the ledger cannot
+                // be interpreted must not be persisted.
+                ledger.complete = false;
                 continue;
             }
 
@@ -2238,5 +2243,41 @@ mod tests {
         assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_m_nat"));
         assert_eq!(msgs[0].tokens.input, 70);
         assert_eq!(msgs[0].tokens.output, 9);
+    }
+
+    #[test]
+    fn test_qoder_unsupported_migration_ledger_schema_is_incomplete() {
+        // A ledger whose table exists but lacks a required column (a renamed
+        // or restructured schema from another Qoder build) cannot be
+        // interpreted. Its provenance rows are unknown, so estimates made
+        // while it is unreadable must not be cached: fail closed, like an
+        // unreadable or partially scanned database.
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("renamed-schema.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE migration_ledger (
+                source_product TEXT NOT NULL,
+                target_session TEXT NOT NULL,
+                target_jsonl_path TEXT NOT NULL,
+                imported_at INTEGER NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO migration_ledger VALUES ('codex', 'sess-renamed', '/p/sess-renamed.jsonl', 1795564800000)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ledger = QoderMigrationLedger::load(&[db_path]);
+        assert!(
+            !ledger.is_complete(),
+            "an unsupported schema must not count as verified provenance"
+        );
+        assert!(ledger.lookup_by_session_id("sess-renamed").is_none());
     }
 }
