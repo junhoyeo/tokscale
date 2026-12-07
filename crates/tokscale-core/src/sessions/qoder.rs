@@ -2280,4 +2280,58 @@ mod tests {
         );
         assert!(ledger.lookup_by_session_id("sess-renamed").is_none());
     }
+
+    #[test]
+    fn test_qoder_imported_history_stays_in_native_estimate_baseline() {
+        // The estimator models each usage-less turn's real model input as the
+        // transcript so far. An imported conversation is genuinely part of the
+        // context a native continuation call carries (it is in the transcript
+        // Qoder sends), so the imported characters stay in the baseline.
+        // Imported rows themselves emit nothing, so the history is not double
+        // counted; excluding it would understate the native turn's input.
+        let dir = TempDir::new().unwrap();
+        let imported_at_ms: i64 = 1_795_564_800_000; // 2026-11-25T00:00:00Z
+
+        let mut ledger = QoderMigrationLedger::default();
+        ledger.record_row(
+            Some("codex"),
+            Some("sess-baseline"),
+            None,
+            imported_at_ms,
+            Some("imported"),
+            2,
+        );
+
+        let big_prompt = "x".repeat(4000); // ~1000 estimated input tokens
+        let path = dir.path().join("sess-baseline.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                concat!(
+                    r#"{{"type":"user","uuid":"bu1","sessionId":"sess-baseline","timestamp":"2026-11-20T10:00:00.000Z","message":{{"role":"user","content":"{big_prompt}"}}}}"#, "\n",
+                    r#"{{"type":"assistant","uuid":"ba1","sessionId":"sess-baseline","timestamp":"2026-11-20T10:00:02.000Z","message":{{"id":"msg_b_imp","role":"assistant","model":"auto","content":[{{"type":"text","text":"imported answer"}}]}}}}"#, "\n",
+                    r#"{{"type":"user","uuid":"bn1","sessionId":"sess-baseline","businessModelKey":"qwen3.8-max","timestamp":"2026-11-25T10:00:00.000Z","message":{{"role":"user","content":"continue natively"}}}}"#, "\n",
+                    r#"{{"type":"assistant","uuid":"bn2","sessionId":"sess-baseline","timestamp":"2026-11-25T10:00:03.000Z","message":{{"id":"msg_b_nat","role":"assistant","model":"auto","content":[{{"type":"text","text":"native reply"}}]}}}}"#, "\n"
+                ),
+                big_prompt = big_prompt,
+            ),
+        )
+        .unwrap();
+
+        let msgs = parse_qoder_file_with_migration_ledger(&path, &ledger);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "only the native turn may be counted: {msgs:?}"
+        );
+        assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_b_nat"));
+        // The usage-less native turn is estimated, and its estimate includes
+        // the imported context it really carried.
+        assert_eq!(msgs[0].cost_source, CostSource::Estimated);
+        assert!(
+            msgs[0].tokens.input >= 1000,
+            "native estimate must include the imported context it carried: {}",
+            msgs[0].tokens.input
+        );
+    }
 }
