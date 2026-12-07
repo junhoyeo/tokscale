@@ -171,6 +171,9 @@ pub struct ScanResult {
     /// BB (`get-bb/bb`) SQLite databases (`bb.db`) discovered under `~/.bb`,
     /// `~/.bb-dev/*/`, or configured extra scan roots.
     pub bb_dbs: Vec<PathBuf>,
+    /// Qoder Desktop session migration ledgers (`sessionMigration.sqlite`)
+    /// discovered under Electron userData directories (`com.qoder.*` / `com.qodercn.*`).
+    pub qoder_migration_dbs: Vec<PathBuf>,
 }
 
 impl Default for ScanResult {
@@ -199,6 +202,7 @@ impl Default for ScanResult {
             devin_session_unreadable: 0,
             copilot_vscode_sessions: Vec::new(),
             bb_dbs: Vec::new(),
+            qoder_migration_dbs: Vec::new(),
         }
     }
 }
@@ -1978,6 +1982,69 @@ pub fn devin_cli_additional_roots(home_dir: &str, use_env_roots: bool) -> Vec<Pa
     roots
 }
 
+fn is_qoder_desktop_user_data_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("com.qoder.") || lower.starts_with("com.qodercn.")
+}
+
+/// Discover Qoder Desktop's `sessionMigration.sqlite` ledgers across macOS,
+/// Windows, and Linux Electron `userData` roots (`com.qoder.*` / `com.qodercn.*`).
+///
+/// Mirrors how other Desktop clients resolve OS app-data roots so `--home`
+/// tests stay isolated from host environment variables (`use_env_roots = false`).
+fn discover_qoder_migration_dbs(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let home = Path::new(home_dir);
+    let mut app_data_roots: Vec<PathBuf> = vec![
+        join_native_path(home, "Library/Application Support"),
+        join_native_path(home, "AppData/Roaming"),
+        join_native_path(home, ".config"),
+    ];
+
+    if cfg!(target_os = "windows") && use_env_roots {
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+            app_data_roots.push(PathBuf::from(app_data));
+        }
+    }
+    if cfg!(all(unix, not(target_os = "macos"))) && use_env_roots {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            app_data_roots.push(xdg);
+        }
+    }
+
+    let mut dbs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for root in app_data_roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_qoder_desktop_user_data_dir_name(&name) {
+                continue;
+            }
+            let db_path = entry.path().join("sessionMigration.sqlite");
+            if !db_path.is_file() {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&db_path).unwrap_or(db_path);
+            if seen.insert(canonical.clone()) {
+                // Keep the canonicalized path so SQLite and `-wal` fingerprint
+                // checks resolve the same real file when the ledger is a symlink.
+                dbs.push(canonical);
+            }
+        }
+    }
+
+    dbs.sort();
+    dbs
+}
+
 // Goose CLI uses the native roaming directory; Desktop synthesizes APPDATA
 // from HOME when it is absent. Keep selection independent of the system lookup
 // so both layouts can be tested without fixtures in the real Windows profile.
@@ -3076,6 +3143,10 @@ fn scan_all_clients_with_env_strategy_inner(
 
     if enabled.contains(&ClientId::Bb) {
         result.bb_dbs = discover_bb_dbs(home_dir, use_env_roots, bb_roots);
+    }
+
+    if enabled.contains(&ClientId::Qoder) {
+        result.qoder_migration_dbs = discover_qoder_migration_dbs(home_dir, use_env_roots);
     }
 
     if enabled.contains(&ClientId::Hermes) {

@@ -531,6 +531,44 @@ fn devin_desktop_lookup_cell_for_snapshot(
     )
 }
 
+/// Snapshot of Qoder Desktop's `sessionMigration.sqlite` ledgers (and WALs).
+/// Per-transcript `.meta.json` fingerprints are excluded so every Qoder file
+/// observing the same ledger state shares one SQLite load on a cold scan.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct QoderMigrationLookupSnapshot {
+    db_paths: Vec<PathBuf>,
+    related_files: Vec<message_cache::RelatedFileFingerprint>,
+}
+
+type QoderMigrationLookupCache = Mutex<
+    HashMap<QoderMigrationLookupSnapshot, Arc<OnceLock<sessions::qoder::QoderMigrationLedger>>>,
+>;
+
+fn qoder_migration_lookup_cell_for_snapshot(
+    lookup_cache: &QoderMigrationLookupCache,
+    db_paths: &[PathBuf],
+    fingerprint: &message_cache::SourceFingerprint,
+) -> Arc<OnceLock<sessions::qoder::QoderMigrationLedger>> {
+    let related_files = fingerprint
+        .related_files
+        .iter()
+        .filter(|related| related.suffix.starts_with("qoder-migration-db-"))
+        .cloned()
+        .collect();
+    let snapshot = QoderMigrationLookupSnapshot {
+        db_paths: db_paths.to_vec(),
+        related_files,
+    };
+    let mut lookups = lookup_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        lookups
+            .entry(snapshot)
+            .or_insert_with(|| Arc::new(OnceLock::new())),
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LocalParseOptions {
     pub home_dir: Option<String>,
@@ -5107,17 +5145,69 @@ fn parse_all_messages_streaming<S: MessageSink>(
     );
 
     // Parse Qoder and Qoder CN JSONL transcripts
-    parse_cached_lane_deduped_with_fingerprint(
-        &scan_result,
-        &mut source_cache,
-        pricing,
-        &mut all_messages,
-        &machine_labeler,
-        ClientId::Qoder,
-        |_| true,
-        message_cache::SourceFingerprint::check_qoder_path_with_meta_samples_only,
-        sessions::qoder::parse_qoder_file,
-    );
+    let qoder_migration_lookups = QoderMigrationLookupCache::default();
+    let qoder_outcomes: Vec<CachedParseOutcome> = scan_result
+        .get(ClientId::Qoder)
+        .par_iter()
+        .map(|path| {
+            let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
+                message_cache::CacheIdentity::for_client(ClientId::Qoder),
+                path,
+                &source_cache,
+                pricing,
+                HistoryRetention::LiveFileOnly,
+                |path, cached| {
+                    message_cache::SourceFingerprint::check_qoder_path_with_meta_and_migration_dbs_samples_only(
+                        path,
+                        &scan_result.qoder_migration_dbs,
+                        cached,
+                    )
+                },
+                |path, fingerprint| {
+                    if scan_result.qoder_migration_dbs.is_empty() {
+                        (sessions::qoder::parse_qoder_file(path), true)
+                    } else if let Some(fingerprint) = fingerprint {
+                        let lookup_cell = qoder_migration_lookup_cell_for_snapshot(
+                            &qoder_migration_lookups,
+                            &scan_result.qoder_migration_dbs,
+                            fingerprint,
+                        );
+                        let ledger = lookup_cell.get_or_init(|| {
+                            sessions::qoder::QoderMigrationLedger::load(
+                                &scan_result.qoder_migration_dbs,
+                            )
+                        });
+                        (
+                            sessions::qoder::parse_qoder_file_with_migration_ledger(path, ledger),
+                            ledger.is_complete(),
+                        )
+                    } else {
+                        let ledger = sessions::qoder::QoderMigrationLedger::load(
+                            &scan_result.qoder_migration_dbs,
+                        );
+                        (
+                            sessions::qoder::parse_qoder_file_with_migration_ledger(path, &ledger),
+                            ledger.is_complete(),
+                        )
+                    }
+                },
+            );
+            machine_labeler.label_messages(path, &mut outcome.messages);
+            outcome
+        })
+        .collect();
+    let mut qoder_seen: HashSet<String> = HashSet::new();
+    for outcome in qoder_outcomes {
+        all_messages.extend(
+            outcome
+                .messages
+                .into_iter()
+                .filter(|message| should_keep_deduped_message(&mut qoder_seen, message)),
+        );
+        if let Some(entry) = outcome.cache_entry {
+            source_cache.insert(entry);
+        }
+    }
 
     let roocode_outcomes: Vec<CachedParseOutcome> = scan_result
         .get(ClientId::RooCode)
@@ -9007,10 +9097,17 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::Qwen, qwen_count);
     messages.extend(qwen_msgs);
 
+    let qoder_migration_ledger = if scan_result.qoder_migration_dbs.is_empty() {
+        sessions::qoder::QoderMigrationLedger::default()
+    } else {
+        sessions::qoder::QoderMigrationLedger::load(&scan_result.qoder_migration_dbs)
+    };
     let qoder_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Qoder)
         .par_iter()
-        .flat_map(|path| sessions::qoder::parse_qoder_file(path))
+        .flat_map(|path| {
+            sessions::qoder::parse_qoder_file_with_migration_ledger(path, &qoder_migration_ledger)
+        })
         .collect();
     let mut qoder_seen: HashSet<String> = HashSet::new();
     let qoder_msgs: Vec<ParsedMessage> = qoder_msgs_raw
