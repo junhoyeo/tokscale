@@ -114,7 +114,11 @@ struct Cli {
     )]
     merge_worktrees: bool,
 
-    #[arg(long, help = "Disable spinner (for AI agents and scripts)")]
+    #[arg(
+        long,
+        global = true,
+        help = "Disable spinner (for AI agents and scripts)"
+    )]
     no_spinner: bool,
 }
 
@@ -340,7 +344,11 @@ enum Commands {
     Headless {
         #[arg(help = "Source CLI ('codex' or 'mcode')")]
         source: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            help = "Arguments passed to the source CLI; put -- before a leading flag both Tokscale and the source accept"
+        )]
         args: Vec<String>,
         #[arg(long, help = "Override output format (json or jsonl)")]
         format: Option<String>,

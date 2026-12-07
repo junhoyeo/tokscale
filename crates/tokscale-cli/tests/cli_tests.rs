@@ -306,6 +306,46 @@ fn headless_capture_mcode_injects_stream_json_after_exec() {
     );
 }
 
+/// A tokscale-shaped flag can still reach the wrapped CLI through the `--`
+/// sentinel. `--no-spinner` is a global tokscale argument, so placed directly
+/// after the source it configures tokscale instead of the source (the
+/// already-global `--home` and `--offline` behave the same way); `--` hands it
+/// to the source verbatim.
+#[test]
+fn headless_capture_double_dash_passes_no_spinner_to_source() {
+    let fake_bin = create_fake_codex_bin();
+    let output_dir = TempDir::new().expect("failed to create output dir");
+    let output_path = output_dir.path().join("sentinel.jsonl");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let joined_path = std::env::join_paths(
+        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+
+    cargo_bin_cmd!("tokscale")
+        .env("HOME", fake_bin.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "args")
+        .env("PATH", joined_path)
+        .args([
+            "headless",
+            "--output",
+            output_path.to_str().unwrap(),
+            "--no-auto-flags",
+            "codex",
+            "--",
+            "--no-spinner",
+            "exec",
+            "review this change",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(output_path).unwrap(),
+        "--no-spinner\nexec\nreview this change"
+    );
+}
+
 /// The parent deadline the two `fast` tests give `tokscale`, and the elapsed
 /// bound they assert against it.
 ///
@@ -2257,11 +2297,11 @@ fn test_tui_command_help() {
 #[test]
 fn test_headless_command_help() {
     let mut cmd = cargo_bin_cmd!("tokscale");
-    cmd.arg("headless")
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Capture subprocess output"));
+    cmd.arg("headless").arg("--help").assert().success().stdout(
+        predicate::str::contains("Capture subprocess output").and(predicate::str::contains(
+            "put -- before a leading flag both Tokscale and the source accept",
+        )),
+    );
 }
 
 #[test]
@@ -6461,6 +6501,27 @@ fn test_graph_no_spinner_flag() {
     let tmp = create_temp_fixture_dir();
     cmd_with_home(tmp.path())
         .args(["graph", "--client", "opencode", "--no-spinner"])
+        .assert()
+        .success();
+}
+
+/// `--no-spinner` is documented for agents and scripts, which usually append
+/// flags to the subcommand. It must be accepted there for every command, not
+/// just the report commands that declared it locally.
+#[test]
+fn test_clients_no_spinner_flag_after_subcommand() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .args(["clients", "--no-spinner"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn test_usage_no_spinner_flag_after_subcommand() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .args(["usage", "--light", "--no-spinner"])
         .assert()
         .success();
 }
