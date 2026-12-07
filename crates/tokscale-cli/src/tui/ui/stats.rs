@@ -347,17 +347,20 @@ fn graph_cell(
     };
     let daily = scope.day(&app.data, day.date);
     let intensity = match metric {
-        GraphMetric::Cost if !scope.is_filtered() => {
-            if day.cost <= 0.0 {
+        GraphMetric::Cost => {
+            let cost = if scope.is_filtered() {
+                let Some(daily) = daily else {
+                    return contribution_cell(app, colors[0], selected, true);
+                };
+                daily.cost
+            } else {
+                day.cost
+            };
+            if cost <= 0.0 || scope.max_cost <= 0.0 {
                 return contribution_cell(app, colors[0], selected, daily.is_none());
             }
-            day.intensity
+            cost / scope.max_cost
         }
-        GraphMetric::Cost => match daily {
-            Some(daily) if scope.max_cost > 0.0 => daily.cost / scope.max_cost,
-            Some(_) => 0.0,
-            None => return contribution_cell(app, colors[0], selected, true),
-        },
         GraphMetric::Tokens => {
             let tokens = if scope.is_filtered() {
                 daily.map_or(0, |daily| daily.tokens.total())
@@ -516,7 +519,13 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
         .sessions
         .map_or_else(|| app.glyphs.missing.to_string(), |count| count.to_string());
     let peak_hour = if scope.is_filtered() {
-        app.glyphs.missing.to_string()
+        app.stats
+            .selection
+            .borrow()
+            .filters
+            .harness_peak_hour(&app.data.hourly, &app.group_by.borrow())
+            .map(|hour| format!("{hour:02}:00"))
+            .unwrap_or_else(|| app.glyphs.missing.to_string())
     } else {
         find_peak_hour(&app.data.hourly)
             .map(|(hour, _, _)| format!("{hour:02}:00"))

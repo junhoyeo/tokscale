@@ -9,7 +9,7 @@ use super::widgets::{
     display_width, format_cost, format_cost_per_million, format_tokens, period_source_header,
     prefix_to_width, total_tokens_cell, truncate_to_width, viewport_scrollbar_state,
 };
-use crate::tui::app::{App, ClickAction, HourlyViewMode, SortDirection, SortField};
+use crate::tui::app::{App, ClickAction, HourlyRow, HourlyViewMode, SortDirection, SortField};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 use crate::tui::settings::CacheMetric;
 
@@ -161,6 +161,43 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// Return the first row that does not fit, using the same separator rules as
+/// the table renderer. The final separator may be dropped to show a data row.
+fn visible_end(rows: &[HourlyRow<'_>], start: usize, height: usize) -> usize {
+    let mut lines = 0;
+    let mut previous_date = None;
+    let mut end = start;
+    while end < rows.len() && lines < height {
+        let date = rows[end].hour.datetime.date();
+        if previous_date != Some(date) && lines + 1 < height {
+            lines += 1;
+        }
+        previous_date = Some(date);
+        lines += 1;
+        end += 1;
+    }
+    end
+}
+
+/// Sorting (or resizing) can change the number of date separators in the
+/// window. Keep the selection visible, and backfill a short final page.
+fn window_start(rows: &[HourlyRow<'_>], start: usize, selected: usize, height: usize) -> usize {
+    if height == 0 || rows.is_empty() {
+        return 0;
+    }
+    let selected = selected.min(rows.len() - 1);
+    let mut start = start.min(selected).max(selected.saturating_sub(height - 1));
+    while visible_end(rows, start, height) <= selected {
+        start += 1;
+    }
+    if visible_end(rows, start, height) == rows.len() {
+        while start > 0 && visible_end(rows, start - 1, height) == rows.len() {
+            start -= 1;
+        }
+    }
+    start
+}
+
 fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let lang = app.settings.tui_language;
     let block = Block::default()
@@ -183,9 +220,8 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     // visible_height here. Separators make the effective page smaller than the
     // raw height, so the real page size is set at the end of the render loop
     // (data rows actually shown). Clamping with visible_height up front would
-    // over-restrict scroll and make the last rows unreachable. Scroll/selection
-    // are kept valid by the nav handlers and update_data(); a resize only ever
-    // shrinks the window from the same start, which stays in-bounds.
+    // over-restrict scroll and make the last rows unreachable. Normalize the
+    // starting row using the actual line budget before rendering the table.
 
     let hourly = app.get_hourly_rows();
     if hourly.is_empty() {
@@ -201,8 +237,8 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let has_turn_data = app.data.hourly.iter().any(|h| h.turn_count > 0);
     let sort_field = app.sort_field;
     let sort_direction = app.sort_direction;
-    let scroll_offset = app.scroll_offset;
-    let selected_index = app.selected_index;
+    let selected_index = app.selected_index.min(hourly.len() - 1);
+    let scroll_offset = window_start(&hourly, app.scroll_offset, selected_index, visible_height);
     let theme_accent = app.theme.accent;
     let selection_style = app.theme.selection_style();
     let metric_input_style = app.theme.metric_input_style();
@@ -475,6 +511,8 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     // the next frame. `hourly` is no longer borrowed past this point, so the
     // mutable field write is sound.
     let data_rows_shown = data_idx - start;
+    app.selected_index = selected_index;
+    app.scroll_offset = scroll_offset;
     app.hourly_page_full = lines_used == visible_height;
     app.set_max_visible_items(data_rows_shown.max(1));
     for (rect, row) in click_rows {
@@ -775,6 +813,34 @@ mod tests {
             body.contains("23:00"),
             "selected row (05/28 23:00) must stay visible in a one-line viewport\n{body}"
         );
+    }
+
+    #[test]
+    fn reversing_hourly_sort_keeps_selection_and_fills_the_last_page() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = make_app(120);
+        let selected_hour = app.data.hourly[0].datetime;
+        render_lines(&mut app, 120, 20);
+        assert_eq!(app.max_visible_items, 5);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let body = render_lines(&mut app, 120, 20).join("\n");
+        assert_eq!(app.selected_index, 4);
+        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.max_visible_items, 5);
+        assert_eq!(
+            app.get_hourly_rows()[app.selected_index].hour.datetime,
+            selected_hour
+        );
+        for hour in ["22:00", "23:00", "12:00", "13:00", "14:00"] {
+            assert!(body.contains(hour), "{body}");
+        }
+
+        // The selected last row must also remain visible in a shorter window.
+        let body = render_lines(&mut app, 120, 6).join("\n");
+        assert!(body.contains("14:00"), "{body}");
+        assert!(app.max_visible_items > 1, "{body}");
     }
 
     #[test]

@@ -3,9 +3,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Timelike};
+use tokscale_core::GroupBy;
 
-use super::data::{calculate_streaks, DailySourceInfo, DailyUsage, TokenBreakdown, UsageData};
+use super::data::{
+    calculate_streaks, DailySourceInfo, DailyUsage, HourlyUsage, TokenBreakdown, UsageData,
+};
 use super::i18n::MessageKey;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +65,35 @@ impl StatsFilters {
 
     fn includes_model(&self, model: &str) -> bool {
         self.models.is_empty() || self.models.contains(model)
+    }
+
+    /// Hourly source totals retain harness identity except in machine grouping.
+    /// They do not retain the harness/model intersection, so do not guess a
+    /// peak hour when a model filter is active.
+    pub fn harness_peak_hour(&self, hourly: &[HourlyUsage], group_by: &GroupBy) -> Option<u32> {
+        if self.harnesses.is_empty()
+            || !self.models.is_empty()
+            || matches!(group_by, GroupBy::MachineModel)
+        {
+            return None;
+        }
+
+        let mut totals = BTreeMap::<u32, u64>::new();
+        for entry in hourly {
+            for (harness, usage) in &entry.source_breakdown {
+                if self.includes_harness(harness) {
+                    let total = totals.entry(entry.datetime.hour()).or_default();
+                    *total = total.saturating_add(usage.tokens.total());
+                }
+            }
+        }
+
+        totals
+            .into_iter()
+            .max_by(|(hour_a, tokens_a), (hour_b, tokens_b)| {
+                tokens_a.cmp(tokens_b).then(hour_b.cmp(hour_a))
+            })
+            .map(|(hour, _)| hour)
     }
 }
 
@@ -157,7 +189,7 @@ impl StatsScope {
             (data.current_streak, data.longest_streak)
         };
 
-        let (favorite_model, sessions) = if filters.is_active() {
+        let favorite_model = if filters.is_active() {
             let mut model_costs = BTreeMap::<&str, f64>::new();
             for day in days {
                 for source in day.source_breakdown.values() {
@@ -166,44 +198,41 @@ impl StatsScope {
                     }
                 }
             }
-            let model = model_costs
+            model_costs
                 .into_iter()
                 .max_by(|(name_a, cost_a), (name_b, cost_b)| {
                     cost_a.total_cmp(cost_b).then_with(|| name_b.cmp(name_a))
                 })
-                .map(|(name, _)| name.to_string());
-            // Session rows only become available after the background scan.
-            let count = (!data.sessions.is_empty()
-                || data.models.iter().all(|model| model.session_count == 0))
-            .then(|| {
-                data.sessions
-                    .iter()
-                    .filter(|session| {
-                        filters.includes_harness(&session.client)
-                            && (filters.models.is_empty()
-                                || session
-                                    .models
-                                    .iter()
-                                    .any(|model| filters.includes_model(&model.display_name)))
-                    })
-                    .count()
-            });
-            (model, count)
+                .map(|(name, _)| name.to_string())
         } else {
-            (
-                None,
-                Some(
-                    data.models
-                        .iter()
-                        .map(|model| model.session_count as usize)
-                        .sum(),
-                ),
-            )
+            None
         };
 
+        // Session rows are only available after the background scan. Model
+        // session counts overlap when a conversation switches models, so they
+        // cannot be summed to obtain a unique count, even without filters.
+        let sessions = (!data.sessions.is_empty()
+            || data.models.iter().all(|model| model.session_count == 0))
+        .then(|| {
+            data.sessions
+                .iter()
+                .filter(|session| {
+                    filters.includes_harness(&session.client)
+                        && (filters.models.is_empty()
+                            || session
+                                .models
+                                .iter()
+                                .any(|model| filters.includes_model(&model.display_name)))
+                })
+                .map(|session| (session.client.as_str(), session.session_id.as_str()))
+                .collect::<BTreeSet<_>>()
+                .len()
+        });
+
         Self {
-            max_cost: days.iter().map(|day| day.cost).fold(0.0, f64::max),
-            max_tokens: days.iter().map(|day| day.tokens.total()).max().unwrap_or(0),
+            // Keep the color scale comparable across all Stats filters.
+            max_cost: all.iter().map(|day| day.cost).fold(0.0, f64::max),
+            max_tokens: all.iter().map(|day| day.tokens.total()).max().unwrap_or(0),
             daily,
             cache_scale,
             streaks,
@@ -445,6 +474,8 @@ mod tests {
         assert_eq!(day.cost, 100.0);
         assert_eq!(day.tokens.cache_hit_rate(), Some(0.39));
         assert_eq!(day.source_breakdown.len(), 2);
+        assert_eq!(scope.max_cost, unfiltered.max_cost);
+        assert_eq!(scope.max_tokens, unfiltered.max_tokens);
         assert_eq!(
             scope.cache_scale.unwrap().low,
             unfiltered.cache_scale.unwrap().low
@@ -452,6 +483,126 @@ mod tests {
         assert_eq!(
             scope.cache_scale.unwrap().high,
             unfiltered.cache_scale.unwrap().high
+        );
+    }
+
+    #[test]
+    fn session_count_is_unique_with_or_without_filters() {
+        use crate::tui::data::{ModelUsage, SessionModel, SessionUsage};
+
+        let mut session = SessionUsage::new("codex", "shared-id");
+        session.models = ["gpt", "other"]
+            .into_iter()
+            .map(|name| SessionModel {
+                display_name: name.to_string(),
+                provider: "test".to_string(),
+                color_key: name.to_string(),
+            })
+            .collect();
+        let models = ["gpt", "other"]
+            .into_iter()
+            .map(|name| ModelUsage {
+                model: name.to_string(),
+                color_key: name.to_string(),
+                provider: "test".to_string(),
+                client: "codex".to_string(),
+                workspace_key: None,
+                workspace_label: None,
+                machine: None,
+                tokens: TokenBreakdown::default(),
+                cost: 0.0,
+                performance: Default::default(),
+                session_count: 1,
+                group_key: name.to_string(),
+                daily: Vec::new(),
+            })
+            .collect();
+        let mut data = UsageData {
+            models,
+            sessions: vec![session.clone()],
+            ..UsageData::default()
+        };
+        let mut filters = StatsFilters::default();
+        assert_eq!(StatsScope::new(&data, &filters).sessions, Some(1));
+        filters.harnesses.insert("codex".to_string());
+        assert_eq!(StatsScope::new(&data, &filters).sessions, Some(1));
+        filters.models.extend(["gpt".to_string(), "other".to_string()]);
+        assert_eq!(StatsScope::new(&data, &filters).sessions, Some(1));
+
+        // Identical IDs in two harnesses are two sessions.
+        data.sessions.push(SessionUsage::new("pi", "shared-id"));
+        data.sessions.push(session);
+        assert_eq!(
+            StatsScope::new(&data, &StatsFilters::default()).sessions,
+            Some(2)
+        );
+
+        // A cache containing model aggregates but no session rows cannot
+        // provide a unique count until the background scan has finished.
+        data.sessions.clear();
+        assert_eq!(
+            StatsScope::new(&data, &StatsFilters::default()).sessions,
+            None
+        );
+        assert_eq!(StatsScope::new(&data, &filters).sessions, None);
+    }
+
+    #[test]
+    fn harness_peak_hour_uses_only_matching_source_tokens_and_earliest_tie() {
+        use crate::tui::data::HourlySourceUsage;
+
+        let hour = |day, h, codex, pi| {
+            let source = |input| HourlySourceUsage {
+                tokens: TokenBreakdown {
+                    input,
+                    ..TokenBreakdown::default()
+                },
+                ..HourlySourceUsage::default()
+            };
+            HourlyUsage {
+                datetime: NaiveDate::from_ymd_opt(2026, 12, day)
+                    .unwrap()
+                    .and_hms_opt(h, 0, 0)
+                    .unwrap(),
+                tokens: TokenBreakdown {
+                    input: codex + pi,
+                    ..TokenBreakdown::default()
+                },
+                cost: 0.0,
+                clients: BTreeSet::from(["codex".to_string(), "pi".to_string()]),
+                models: BTreeMap::new(),
+                source_breakdown: BTreeMap::from([
+                    ("codex".to_string(), source(codex)),
+                    ("pi".to_string(), source(pi)),
+                ]),
+                message_count: 0,
+                turn_count: 0,
+            }
+        };
+        let hourly = vec![
+            hour(1, 14, 10, 0),
+            hour(2, 14, 20, 0),
+            hour(2, 15, 30, 1000),
+        ];
+        let mut filters = StatsFilters::default();
+        filters.harnesses.insert("codex".to_string());
+        assert_eq!(
+            filters.harness_peak_hour(&hourly, &GroupBy::ClientModel),
+            Some(14)
+        );
+        assert_eq!(
+            filters.harness_peak_hour(&hourly, &GroupBy::MachineModel),
+            None
+        );
+        filters.harnesses.insert("pi".to_string());
+        assert_eq!(
+            filters.harness_peak_hour(&hourly, &GroupBy::ClientModel),
+            Some(15)
+        );
+        filters.models.insert("gpt".to_string());
+        assert_eq!(
+            filters.harness_peak_hour(&hourly, &GroupBy::ClientModel),
+            None
         );
     }
 

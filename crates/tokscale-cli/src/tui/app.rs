@@ -1934,8 +1934,9 @@ impl App {
         };
         let selected = viewport.selected.as_ref().and_then(find).unwrap_or(0);
         let top = viewport.top.as_ref().and_then(find).unwrap_or(selected);
+        let max_scroll = rows.len().saturating_sub(self.max_visible_items.max(1));
         self.selected_index = selected;
-        self.scroll_offset = top.min(selected);
+        self.scroll_offset = top.min(selected).min(max_scroll);
         if selected >= self.scroll_offset + self.max_visible_items.max(1) {
             self.scroll_offset = selected.saturating_sub(self.max_visible_items.saturating_sub(1));
         }

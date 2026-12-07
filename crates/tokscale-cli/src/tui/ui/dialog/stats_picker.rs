@@ -72,9 +72,9 @@ impl StatsPickerDialog {
         let query = self.query.to_lowercase();
         self.choices.iter().filter(move |(label, choice)| {
             query.is_empty()
-                || matches!(choice, Choice::All)
-                || label.to_lowercase().contains(&query)
-                || matches!(choice, Choice::Value(id) if id.to_lowercase().contains(&query))
+                || (!matches!(choice, Choice::All)
+                    && (label.to_lowercase().contains(&query)
+                        || matches!(choice, Choice::Value(id) if id.to_lowercase().contains(&query))))
         })
     }
 
@@ -258,5 +258,58 @@ impl DialogContent for StatsPickerDialog {
             _ => {}
         }
         DialogResult::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selected_values(
+        selection: &mut StatsSelection,
+        picker: StatsPicker,
+    ) -> &mut std::collections::BTreeSet<String> {
+        match picker {
+            StatsPicker::Harness => &mut selection.filters.harnesses,
+            StatsPicker::Model => &mut selection.filters.models,
+            StatsPicker::Metric => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn searching_then_enter_toggles_first_match_without_clearing_existing_filters() {
+        for picker in [StatsPicker::Harness, StatsPicker::Model] {
+            let selection = Rc::new(RefCell::new(StatsSelection::default()));
+            // Keep a previously selected value while searching for another.
+            selected_values(&mut selection.borrow_mut(), picker).insert("pi".to_string());
+            let mut dialog = StatsPickerDialog::new(
+                picker,
+                Rc::clone(&selection),
+                None,
+                TuiLanguage::En,
+                vec![
+                    ("pi".to_string(), "Pi".to_string()),
+                    ("codex".to_string(), "Codex".to_string()),
+                ],
+            );
+            for c in "cod".chars() {
+                dialog.handle_key(KeyCode::Char(c));
+            }
+            dialog.handle_key(KeyCode::Enter);
+            let expected =
+                std::collections::BTreeSet::from(["pi".to_string(), "codex".to_string()]);
+            assert_eq!(*selected_values(&mut selection.borrow_mut(), picker), expected);
+
+            dialog.handle_key(KeyCode::Char('z'));
+            assert_eq!(dialog.filtered_choices().count(), 0);
+            dialog.handle_key(KeyCode::Enter);
+            assert_eq!(*selected_values(&mut selection.borrow_mut(), picker), expected);
+
+            for _ in 0..4 {
+                dialog.handle_key(KeyCode::Backspace);
+            }
+            dialog.handle_key(KeyCode::Enter);
+            assert!(selected_values(&mut selection.borrow_mut(), picker).is_empty());
+        }
     }
 }
