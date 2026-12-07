@@ -531,7 +531,7 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
 
     frame.render_widget(table, inner);
 
-    if hourly_len > visible_height {
+    if start > 0 || data_idx < hourly_len {
         let scrollbar = app.glyphs.scrollbar();
 
         let mut scrollbar_state =
@@ -773,6 +773,22 @@ mod tests {
             let body = render_lines(&mut app, width, 10).join("\n");
             assert!(body.contains(expected), "{width} columns\n{body}");
         }
+    }
+
+    #[test]
+    fn scrollbar_accounts_for_day_separators() {
+        let mut app = make_app(120);
+        let up = app.glyphs.scrollbar_up;
+        let top = render_lines(&mut app, 120, 8);
+        assert!(top[1].ends_with(up));
+        assert!(!top.join("\n").contains("22:00"));
+        app.scroll_offset = 2;
+        app.selected_index = 4;
+        let bottom = render_lines(&mut app, 120, 8);
+        assert!(bottom[1].ends_with(up));
+        assert!(bottom.join("\n").contains("22:00"));
+        app.scroll_offset = 0;
+        assert!(!render_lines(&mut app, 120, 12)[1].ends_with(up));
     }
 
     #[test]

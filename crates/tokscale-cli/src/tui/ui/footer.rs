@@ -358,7 +358,12 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 app.glyphs.compact_separator,
                 Style::default().fg(app.theme.muted),
             ));
-            spans.push(Span::styled("v", hint_style));
+            let keys = if app.hourly_view_mode == HourlyViewMode::Table {
+                "v/↵"
+            } else {
+                "v"
+            };
+            spans.push(Span::styled(keys, hint_style));
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(
@@ -797,7 +802,9 @@ mod tests {
         );
         let compact = rendered_help_text(&mut app, 80, 80);
         assert!(compact.contains("[%]"), "{compact}");
+        assert!(compact.contains("v/↵"), "{compact}");
         app.hourly_view_mode = HourlyViewMode::Profile;
+        assert!(!rendered_help_text(&mut app, 80, 80).contains('↵'));
         let profile = rendered_help_text(&mut app, 200, 200);
         assert!(!profile.contains("[%:"), "{profile}");
     }
