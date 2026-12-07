@@ -163,6 +163,14 @@ pub struct HourlyModelInfo {
     pub cost: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct HourlySourceUsage {
+    pub tokens: TokenBreakdown,
+    pub cost: f64,
+    pub message_count: u32,
+    pub turn_count: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct HourlyUsage {
     pub datetime: NaiveDateTime,
@@ -171,6 +179,8 @@ pub struct HourlyUsage {
     /// Clients seen, or machine labels for `GroupBy::MachineModel`.
     pub clients: BTreeSet<String>,
     pub models: BTreeMap<String, HourlyModelInfo>,
+    /// Same client or machine keys as `clients`.
+    pub source_breakdown: BTreeMap<String, HourlySourceUsage>,
     pub message_count: u32,
     pub turn_count: u32,
 }
@@ -1163,6 +1173,7 @@ impl DataLoader {
                     cost: 0.0,
                     clients: BTreeSet::new(),
                     models: BTreeMap::new(),
+                    source_breakdown: BTreeMap::new(),
                     message_count: 0,
                     turn_count: 0,
                 });
@@ -1179,6 +1190,18 @@ impl DataLoader {
                     hourly_entry.turn_count += 1;
                 }
                 hourly_entry.clients.insert(period_source.to_string());
+                let source = hourly_entry
+                    .source_breakdown
+                    .entry(period_source.to_string())
+                    .or_default();
+                source.tokens.add_message(msg);
+                source.cost += h_cost;
+                source.message_count = source
+                    .message_count
+                    .saturating_add(msg.message_count.max(0) as u32);
+                source.turn_count = source
+                    .turn_count
+                    .saturating_add(u32::from(msg.is_turn_start));
 
                 let hourly_model_key =
                     hourly_model_key(group_by, &msg.provider_id, &normalized_model);
@@ -2046,6 +2069,7 @@ mod tests {
             cost: 1.0,
             clients: BTreeSet::new(),
             models: BTreeMap::new(),
+            source_breakdown: BTreeMap::new(),
             message_count: 1,
             turn_count: 1,
         };
@@ -3027,6 +3051,15 @@ mod tests {
         assert_eq!(sources, vec!["claude", "pi"]);
         let hourly: Vec<&str> = usage.hourly[0].clients.iter().map(String::as_str).collect();
         assert_eq!(hourly, vec!["claude", "pi"]);
+        let hourly = &usage.hourly[0];
+        assert_eq!(hourly.source_breakdown["claude"].cost, 1.0);
+        assert_eq!(hourly.source_breakdown["pi"].cost, 2.0);
+        let attributed_tokens: u64 = hourly
+            .source_breakdown
+            .values()
+            .map(|row| row.tokens.total())
+            .sum();
+        assert_eq!(attributed_tokens, hourly.tokens.total());
         let minutely: Vec<&str> = usage.minutely[0]
             .clients
             .iter()

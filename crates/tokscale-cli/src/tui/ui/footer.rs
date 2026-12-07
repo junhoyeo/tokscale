@@ -486,6 +486,13 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
                 separator,
                 Style::default().fg(app.theme.muted),
             ));
+            if app.hourly_view_mode == HourlyViewMode::Table {
+                spans.push(Span::styled(tr(lang, MessageKey::HelpDetails), hint_style));
+                spans.push(Span::styled(
+                    separator,
+                    Style::default().fg(app.theme.muted),
+                ));
+            }
         }
         if app.current_tab == Tab::Sessions {
             spans.push(Span::styled(

@@ -16,8 +16,8 @@ use crate::ClientFilter;
 
 use super::data::{
     aggregate_monthly_from_daily, stats_needs_separate_daily, AgentUsage, ContributionDay,
-    DailyModelInfo, DailySourceInfo, DailyUsage, GraphData, HourlyModelInfo, HourlyUsage,
-    ModelUsage, TokenBreakdown, UsageData,
+    DailyModelInfo, DailySourceInfo, DailyUsage, GraphData, HourlyModelInfo, HourlySourceUsage,
+    HourlyUsage, ModelUsage, TokenBreakdown, UsageData,
 };
 
 /// Cache staleness threshold: 5 minutes (matches TS implementation)
@@ -249,12 +249,23 @@ struct CachedHourlyModelInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CachedHourlySourceUsage {
+    tokens: CachedTokenBreakdown,
+    cost: f64,
+    message_count: u32,
+    turn_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CachedHourlyUsage {
     datetime: String, // NaiveDateTime as "YYYY-MM-DD HH:MM:SS"
     tokens: CachedTokenBreakdown,
     cost: f64,
     clients: Vec<String>,
     models: Vec<(String, CachedHourlyModelInfo)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    source_breakdown: BTreeMap<String, CachedHourlySourceUsage>,
     #[serde(default)]
     message_count: u32,
     #[serde(default)]
@@ -492,6 +503,21 @@ impl From<&HourlyUsage> for CachedHourlyUsage {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.into()))
                 .collect(),
+            source_breakdown: h
+                .source_breakdown
+                .iter()
+                .map(|(name, source)| {
+                    (
+                        name.clone(),
+                        CachedHourlySourceUsage {
+                            tokens: (&source.tokens).into(),
+                            cost: source.cost,
+                            message_count: source.message_count,
+                            turn_count: source.turn_count,
+                        },
+                    )
+                })
+                .collect(),
             message_count: h.message_count,
             turn_count: h.turn_count,
         }
@@ -514,6 +540,21 @@ impl TryFrom<CachedHourlyUsage> for HourlyUsage {
                 .map(|(key, value)| {
                     let model_info = hourly_model_info_from_cached(&key, value);
                     (key, model_info)
+                })
+                .collect(),
+            source_breakdown: h
+                .source_breakdown
+                .into_iter()
+                .map(|(name, source)| {
+                    (
+                        name,
+                        HourlySourceUsage {
+                            tokens: source.tokens.into(),
+                            cost: source.cost,
+                            message_count: source.message_count,
+                            turn_count: source.turn_count,
+                        },
+                    )
                 })
                 .collect(),
             message_count: h.message_count,
