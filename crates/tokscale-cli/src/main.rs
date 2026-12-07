@@ -7689,7 +7689,7 @@ fn run_submit_command(
         println!("{}", "  Syncing Devin Cloud usage data...".bright_black());
         let had_devin_cloud_cache = devin_cloud::has_reportable_usage_cache();
         let rt_sync = Runtime::new()?;
-        let sync_result = rt_sync.block_on(devin_cloud::sync_devin_cloud_cache(false));
+        let sync_result = rt_sync.block_on(devin_cloud::sync_devin_cloud_cache(full_history_scan));
         if sync_result.synced {
             println!(
                 "{}",

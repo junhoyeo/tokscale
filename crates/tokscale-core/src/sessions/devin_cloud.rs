@@ -6,7 +6,7 @@
 //! not converted into token history because ACUs and credits are not tokens.
 
 use super::UnifiedMessage;
-use crate::{provider_identity, TokenBreakdown};
+use crate::{provider_identity::inferred_provider_from_model_delimited, TokenBreakdown};
 use chrono::{NaiveDate, NaiveTime};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer as _, Serialize};
@@ -270,7 +270,7 @@ fn row_to_message(row: &DevinCloudUsageRow) -> Option<UnifiedMessage> {
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty())?;
-    let provider = provider_identity::inferred_provider_from_model(model)
+    let provider = inferred_provider_from_model_delimited(model)
         .unwrap_or(CLIENT_ID)
         .to_string();
 
@@ -291,7 +291,9 @@ fn row_to_message(row: &DevinCloudUsageRow) -> Option<UnifiedMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::cell::Cell;
+    use std::io::{Cursor, Read, Write};
+    use std::rc::Rc;
 
     fn parse_json(json: &str) -> Vec<UnifiedMessage> {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -326,9 +328,77 @@ mod tests {
             r#"{"items":[
                 {"timestamp":"2026-11-14","session_id":"sess-1","model_uid":"gpt-5","consumption":{"billed_acus":2.5}},
                 {"timestamp":"2026-11-14","session_id":"sess-1","model_uid":"gpt-5","tokens":{"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0}},
-                {"timestamp":"2026-11-14","session_id":"sess-1","tokens":{"input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1}}
+                {"timestamp":"2026-11-14","session_id":"sess-1","tokens":{"input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1}},
+                {"timestamp":"2026-11-14","session_id":"valid-control","model_uid":"gpt-5","tokens":{"input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1}}
             ]}"#,
         );
-        assert!(messages.is_empty());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].session_id.as_ref(), "valid-control");
+    }
+
+    #[test]
+    fn huge_cache_counts_saturate_instead_of_overflowing() {
+        let messages = parse_json(
+            r#"{"items":[{"timestamp":"2026-11-14","session_id":"sess-1","model_uid":"gpt-5",
+                "tokens":{"input_tokens":0,"cache_read_tokens":1e300,"cache_write_tokens":1e300,"output_tokens":1}}]}"#,
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.cache_read, i64::MAX);
+        assert_eq!(messages[0].tokens.cache_write, i64::MAX);
+    }
+
+    #[test]
+    fn unprefixed_provider_inference_respects_family_boundaries() {
+        for model in ["megpt-1", "groker-1"] {
+            let messages = parse_json(&format!(
+                r#"{{"items":[{{"timestamp":"2026-11-14","session_id":"sess-1","model_uid":"{model}",
+                    "tokens":{{"input_tokens":1,"output_tokens":1}}}}]}}"#
+            ));
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].provider_id.as_ref(), CLIENT_ID, "{model}");
+        }
+        let messages = parse_json(
+            r#"{"items":[{"timestamp":"2026-11-14","session_id":"sess-1","model_uid":"gpt-5.5",
+                "tokens":{"input_tokens":1,"output_tokens":1}}]}"#,
+        );
+        assert_eq!(messages[0].provider_id.as_ref(), "openai");
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: Rc<Cell<usize>>,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.bytes_read.set(self.bytes_read.get() + read);
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn identity_reader_stops_before_large_items_array() {
+        let padding = "x".repeat(2 * 1024 * 1024);
+        let json = format!(
+            r#"{{"version":1,"syncedAt":"synthetic","userIds":[],"identity":"scope-a","items":[{{"padding":"{padding}"}}]}}"#
+        );
+        let bytes_read = Rc::new(Cell::new(0));
+        let reader = CountingReader {
+            inner: Cursor::new(json.as_bytes()),
+            bytes_read: Rc::clone(&bytes_read),
+        };
+
+        assert_eq!(
+            usage_cache_identity_from_reader(reader).as_deref(),
+            Some("scope-a")
+        );
+        assert!(json.len() > 2 * 1024 * 1024);
+        assert!(
+            bytes_read.get() <= IDENTITY_READER_CAPACITY,
+            "identity lookup read {} bytes from a {} byte cache",
+            bytes_read.get(),
+            json.len()
+        );
     }
 }

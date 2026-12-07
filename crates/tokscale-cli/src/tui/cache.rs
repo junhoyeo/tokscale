@@ -1408,6 +1408,51 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn a_cache_from_another_devin_cloud_scope_misses() {
+        let temp = TempDir::new().unwrap();
+        let _env = CacheEnv::redirect(temp.path());
+        let devin_cloud_dir = crate::devin_cloud::get_devin_cloud_cache_dir();
+        fs::create_dir_all(&devin_cloud_dir).unwrap();
+        fs::write(
+            devin_cloud_dir.join("usage.json"),
+            r#"{"identity":"stale-devin-cloud-scope","items":[]}"#,
+        )
+        .unwrap();
+        unsafe {
+            env::set_var("DEVIN_API_KEY", "devin_cloud_scope_a_synthetic");
+        }
+
+        let clients = make_filters(&[ClientFilter::DevinCloud], false);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&with_current_generation(LEGACY_FALLBACK_PAYLOAD)).unwrap();
+        value["enabledClients"] = serde_json::json!(["devin-cloud"]);
+        value["devinCloudScopeIdentity"] = serde_json::json!(devin_cloud_scope_identity(&clients));
+        let payload: CachedTUIData = serde_json::from_value(value).unwrap();
+        let matching = classify_cached_payload(
+            payload.clone(),
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(
+            matching,
+            CacheResult::Fresh(_) | CacheResult::Stale(_)
+        ));
+
+        unsafe {
+            env::set_var("DEVIN_API_KEY", "devin_cloud_scope_b_synthetic");
+        }
+        let result = classify_cached_payload(
+            payload,
+            &clients,
+            &GroupBy::Model,
+            &CacheReportScope::default(),
+        );
+        assert!(matches!(result, CacheResult::Miss));
+    }
+
+    #[test]
     fn a_cache_from_a_different_codex_archive_limit_misses() {
         let mut value: serde_json::Value =
             serde_json::from_str(&with_current_generation(LEGACY_FALLBACK_PAYLOAD)).unwrap();

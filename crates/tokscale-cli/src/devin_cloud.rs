@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use chrono::{Duration, NaiveDate};
 use colored::Colorize;
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -99,6 +100,20 @@ fn write_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+fn lock_usage_cache() -> Result<fs::File> {
+    ensure_cache_dir()?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(get_devin_cloud_cache_dir().join("usage.lock"))
+        .context("Failed to open Devin Cloud cache lock")?;
+    lock.lock_exclusive()
+        .context("Failed to lock Devin Cloud cache")?;
+    Ok(lock)
+}
+
 fn env_api_key() -> Option<String> {
     std::env::var(DEVIN_API_KEY_ENV)
         .ok()
@@ -151,7 +166,28 @@ fn http_client() -> Result<reqwest::Client> {
         .context("Failed to build Devin Cloud HTTP client")
 }
 
+fn row_token_count(value: &Value) -> i64 {
+    value
+        .as_i64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|count| count.is_finite())
+                .map(|count| count.round() as i64)
+        })
+        .unwrap_or(0)
+        .max(0)
+}
+
 fn row_token_total(row: &Value) -> i64 {
+    let has_required_dimensions = ["session_id", "model_uid"].iter().all(|field| {
+        row.get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    });
+    if !has_required_dimensions || row.get("tokens").is_none() || row_date(row).is_none() {
+        return 0;
+    }
     [
         "input_tokens",
         "cache_read_tokens",
@@ -161,11 +197,10 @@ fn row_token_total(row: &Value) -> i64 {
     .iter()
     .map(|field| {
         row.pointer(&format!("/tokens/{field}"))
-            .and_then(Value::as_i64)
+            .map(row_token_count)
             .unwrap_or(0)
-            .max(0)
     })
-    .sum()
+    .fold(0_i64, i64::saturating_add)
 }
 
 fn cache_token_rows(items: &[Value]) -> usize {
@@ -328,15 +363,26 @@ fn merge_rows(previous: &[Value], mut fresh: Vec<Value>, refresh_start: NaiveDat
     rows
 }
 
+fn merge_same_identity_rows(
+    previous: Option<DevinCloudUsageCache>,
+    identity: &str,
+    fresh: Vec<Value>,
+    refresh_start: NaiveDate,
+) -> Vec<Value> {
+    let previous = previous
+        .filter(|cache| cache.identity.as_deref() == Some(identity))
+        .map(|cache| cache.items)
+        .unwrap_or_default();
+    merge_rows(&previous, fresh, refresh_start)
+}
+
 async fn fetch_usage(
     credentials: &DevinCloudCredentials,
     full: bool,
-) -> Result<DevinCloudUsageCache> {
+) -> Result<(DevinCloudUsageCache, NaiveDate)> {
     let client = http_client()?;
     let end = chrono::Utc::now().date_naive();
     let identity = credentials_identity(credentials);
-    let previous =
-        load_usage_cache().filter(|cache| cache.identity.as_deref() == Some(identity.as_str()));
     let start = end
         - Duration::days(if full {
             FULL_WINDOW_DAYS
@@ -351,28 +397,17 @@ async fn fetch_usage(
         end,
     )
     .await?;
-    let items = if full {
-        let mut rows = fresh;
-        rows.sort_by_key(row_key);
-        rows
-    } else {
-        merge_rows(
-            &previous
-                .as_ref()
-                .map(|cache| cache.items.clone())
-                .unwrap_or_default(),
-            fresh,
-            start,
-        )
-    };
-    Ok(DevinCloudUsageCache {
-        version: 1,
-        synced_at: chrono::Utc::now().to_rfc3339(),
-        identity: Some(identity),
-        user_ids: credentials.user_ids.clone(),
-        billing_strategy,
-        items,
-    })
+    Ok((
+        DevinCloudUsageCache {
+            version: 1,
+            synced_at: chrono::Utc::now().to_rfc3339(),
+            identity: Some(identity),
+            user_ids: credentials.user_ids.clone(),
+            billing_strategy,
+            items: fresh,
+        },
+        start,
+    ))
 }
 
 pub async fn sync_devin_cloud_cache(full: bool) -> SyncDevinCloudResult {
@@ -389,11 +424,21 @@ pub async fn sync_devin_cloud_cache(full: bool) -> SyncDevinCloudResult {
         };
     };
     match fetch_usage(&credentials, full).await {
-        Ok(cache) => {
+        Ok((mut cache, refresh_start)) => {
+            let write_result = lock_usage_cache().and_then(|_lock| {
+                let identity = cache.identity.clone();
+                cache.items = merge_same_identity_rows(
+                    load_usage_cache(),
+                    identity.as_deref().unwrap_or_default(),
+                    std::mem::take(&mut cache.items),
+                    refresh_start,
+                );
+                write_secret_json(&usage_path(), &cache)
+            });
             let rows = cache.items.len();
             let token_rows = cache_token_rows(&cache.items);
             let billing_strategy = cache.billing_strategy.clone();
-            if let Err(error) = write_secret_json(&usage_path(), &cache) {
+            if let Err(error) = write_result {
                 return SyncDevinCloudResult {
                     synced: false,
                     rows,
@@ -647,4 +692,127 @@ pub fn run_devin_cloud_sync(json: bool, full: bool) -> Result<()> {
         "Devin Cloud sync failed: {}",
         result.error.as_deref().unwrap_or("unknown error")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn consumption_row(date: &str, session: &str, model: &str, input: i64) -> Value {
+        serde_json::json!({
+            "timestamp": date,
+            "session_id": session,
+            "model_uid": model,
+            "tokens": {
+                "input_tokens": input,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 1
+            }
+        })
+    }
+
+    #[test]
+    fn full_refresh_merge_preserves_rows_before_refresh_window() {
+        let refresh_start = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let previous = vec![
+            consumption_row("2025-12-31", "old-session", "claude-opus-4-6", 10),
+            consumption_row("2026-11-02", "overlap-session", "claude-opus-4-6", 20),
+        ];
+        let fresh = vec![consumption_row(
+            "2026-11-02",
+            "overlap-session",
+            "claude-opus-4-6",
+            30,
+        )];
+
+        let previous_cache = DevinCloudUsageCache {
+            version: 1,
+            synced_at: "2026-11-02T00:00:00Z".to_string(),
+            identity: Some("scope-a".to_string()),
+            user_ids: Vec::new(),
+            billing_strategy: None,
+            items: previous,
+        };
+        let merged = merge_same_identity_rows(
+            Some(previous_cache),
+            "scope-a",
+            fresh.clone(),
+            refresh_start,
+        );
+
+        assert_eq!(merged.len(), 2);
+        assert!(merged
+            .iter()
+            .any(|row| { row.get("session_id").and_then(Value::as_str) == Some("old-session") }));
+        let overlap = merged
+            .iter()
+            .find(|row| row.get("session_id").and_then(Value::as_str) == Some("overlap-session"))
+            .unwrap();
+        assert_eq!(
+            overlap
+                .pointer("/tokens/input_tokens")
+                .and_then(Value::as_i64),
+            Some(30)
+        );
+
+        let wrong_scope = DevinCloudUsageCache {
+            version: 1,
+            synced_at: String::new(),
+            identity: Some("scope-b".to_string()),
+            user_ids: Vec::new(),
+            billing_strategy: None,
+            items: vec![consumption_row(
+                "2025-12-31",
+                "other-scope-session",
+                "claude-opus-4-6",
+                10,
+            )],
+        };
+        let merged = merge_same_identity_rows(Some(wrong_scope), "scope-a", fresh, refresh_start);
+        assert_eq!(merged.len(), 1);
+        assert!(merged.iter().all(|row| {
+            row.get("session_id").and_then(Value::as_str) != Some("other-scope-session")
+        }));
+    }
+
+    #[test]
+    fn token_row_count_matches_import_eligibility() {
+        let fractional = serde_json::json!({
+            "timestamp": "2026-11-14",
+            "session_id": "session-cloud-1",
+            "model_uid": "claude-opus-4-6",
+            "tokens": {"input_tokens": 1.5, "output_tokens": 2.0}
+        });
+        assert_eq!(cache_token_rows(&[fractional]), 1);
+
+        for row in [
+            serde_json::json!({
+                "timestamp": "2026-11-14",
+                "session_id": "",
+                "model_uid": "claude-opus-4-6",
+                "tokens": {"input_tokens": 1, "output_tokens": 1}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-11-14",
+                "session_id": "session-cloud-1",
+                "model_uid": null,
+                "tokens": {"input_tokens": 1, "output_tokens": 1}
+            }),
+            serde_json::json!({
+                "timestamp": "not-a-date",
+                "session_id": "session-cloud-1",
+                "model_uid": "claude-opus-4-6",
+                "tokens": {"input_tokens": 1, "output_tokens": 1}
+            }),
+            serde_json::json!({
+                "timestamp": "2026-11-14",
+                "session_id": "session-cloud-1",
+                "model_uid": "claude-opus-4-6",
+                "consumption": {"billed_acus": 2.5}
+            }),
+        ] {
+            assert_eq!(cache_token_rows(&[row]), 0);
+        }
+    }
 }

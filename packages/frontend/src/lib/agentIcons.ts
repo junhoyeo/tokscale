@@ -56,6 +56,7 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   codebuddy: "/assets/v2/agents/pc3-gtimg-com-43068-48-1764842447.webp",
   workbuddy: "/assets/v2/agents/static-workbuddy-cn-share-logo.webp",
   "devin-cli": "/assets/v2/agents/client-devin.webp",
+  "devin-cloud": "/assets/v2/agents/client-devin.webp",
   "devin-desktop": "/assets/v2/agents/client-devin.webp",
   senpi: "/assets/v2/agents/client-senpi.webp",
   augment: "/assets/v2/agents/gh-augmentcode.webp",
