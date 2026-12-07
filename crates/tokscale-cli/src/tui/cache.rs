@@ -1105,6 +1105,7 @@ mod tests {
         home: Option<OsString>,
         config_dir: Option<OsString>,
         capy_api_key: Option<OsString>,
+        devin_api_key: Option<OsString>,
         factory_api_key: Option<OsString>,
     }
 
@@ -1114,6 +1115,7 @@ mod tests {
                 home: env::var_os("HOME"),
                 config_dir: env::var_os("TOKSCALE_CONFIG_DIR"),
                 capy_api_key: env::var_os("CAPY_API_KEY"),
+                devin_api_key: env::var_os("DEVIN_API_KEY"),
                 factory_api_key: env::var_os("FACTORY_API_KEY"),
             }
         }
@@ -1124,6 +1126,7 @@ mod tests {
                 env::set_var("HOME", root);
                 env::set_var("TOKSCALE_CONFIG_DIR", root.join("config"));
                 env::remove_var("CAPY_API_KEY");
+                env::remove_var("DEVIN_API_KEY");
                 env::remove_var("FACTORY_API_KEY");
             }
             saved
@@ -1144,6 +1147,10 @@ mod tests {
                 match &self.capy_api_key {
                     Some(value) => env::set_var("CAPY_API_KEY", value),
                     None => env::remove_var("CAPY_API_KEY"),
+                }
+                match &self.devin_api_key {
+                    Some(value) => env::set_var("DEVIN_API_KEY", value),
+                    None => env::remove_var("DEVIN_API_KEY"),
                 }
                 match &self.factory_api_key {
                     Some(value) => env::set_var("FACTORY_API_KEY", value),
@@ -1462,6 +1469,39 @@ mod tests {
             &CacheReportScope::default(),
         );
         assert!(matches!(result, CacheResult::Miss));
+    }
+
+    #[test]
+    #[serial]
+    fn cache_env_restores_synthetic_devin_api_key() {
+        // Regression: CacheEnv must save and restore DEVIN_API_KEY too, or a
+        // scope test's synthetic B credential leaks into later tests.
+        let previous = env::var_os("DEVIN_API_KEY");
+        unsafe {
+            env::set_var("DEVIN_API_KEY", "devin_api_key_sentinel");
+        }
+        {
+            let temp = TempDir::new().unwrap();
+            let _env = CacheEnv::redirect(temp.path());
+            unsafe {
+                env::set_var("DEVIN_API_KEY", "devin_cloud_scope_b_synthetic");
+            }
+            assert_eq!(
+                env::var_os("DEVIN_API_KEY").as_deref(),
+                Some(std::ffi::OsStr::new("devin_cloud_scope_b_synthetic"))
+            );
+        }
+        assert_eq!(
+            env::var_os("DEVIN_API_KEY").as_deref(),
+            Some(std::ffi::OsStr::new("devin_api_key_sentinel")),
+            "CacheEnv must restore the pre-test DEVIN_API_KEY"
+        );
+        unsafe {
+            match &previous {
+                Some(value) => env::set_var("DEVIN_API_KEY", value),
+                None => env::remove_var("DEVIN_API_KEY"),
+            }
+        }
     }
 
     #[test]
