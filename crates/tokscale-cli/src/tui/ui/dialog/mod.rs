@@ -52,6 +52,11 @@ pub trait DialogContent {
         DialogResult::None
     }
 
+    /// Close the dialog by default, or leave its active input mode first.
+    fn handle_escape(&mut self) -> DialogResult {
+        DialogResult::Close
+    }
+
     /// Handle a mouse event, return the result
     fn handle_mouse(&mut self, _event: MouseEvent, _area: Rect) -> DialogResult {
         DialogResult::None

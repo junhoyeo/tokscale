@@ -102,11 +102,12 @@ impl DialogStack {
 
     /// Handle a dialog key and return any change to the shared cache preference.
     pub fn handle_key(&mut self, key: KeyCode) -> Option<CacheMetric> {
-        if key == KeyCode::Esc {
-            self.close();
-            return None;
-        }
-        let result = self.stack.last_mut()?.handle_key(key);
+        let top = self.stack.last_mut()?;
+        let result = if key == KeyCode::Esc {
+            top.handle_escape()
+        } else {
+            top.handle_key(key)
+        };
         self.apply_result(result)
     }
 

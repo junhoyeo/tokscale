@@ -41,6 +41,7 @@ pub struct ClientPickerDialog {
     needs_reload: Rc<RefCell<bool>>,
     selected: usize,
     filter: String,
+    searching: bool,
     /// Indices into `sources` that match the current type-to-filter
     /// substring. `selected` indexes into this vec, not into `sources`.
     filtered_indices: Vec<usize>,
@@ -61,6 +62,7 @@ impl ClientPickerDialog {
             needs_reload,
             selected: 0,
             filter: String::new(),
+            searching: false,
             filtered_indices,
             lang,
         }
@@ -153,13 +155,16 @@ impl DialogContent for ClientPickerDialog {
             ])
             .split(inner);
 
-        let filter_text = if self.filter.is_empty() {
+        let placeholder = tr(self.lang, MessageKey::DialogFilterPlaceholder);
+        let filter_text = if !self.searching {
             Span::styled(
-                tr(self.lang, MessageKey::DialogFilterPlaceholder),
+                format!("[/] {placeholder}"),
                 Style::default().fg(theme.muted),
             )
+        } else if self.filter.is_empty() {
+            Span::styled(placeholder, theme.accent_control_style())
         } else {
-            Span::styled(&self.filter, Style::default().fg(theme.foreground))
+            Span::styled(&self.filter, theme.accent_control_style())
         };
         let filter_line = Paragraph::new(Line::from(vec![
             Span::styled(
@@ -230,53 +235,58 @@ impl DialogContent for ClientPickerDialog {
 
         frame.render_widget(List::new(items), list_area);
 
-        let hint = Paragraph::new(tr_with_glyphs(
-            self.lang,
-            MessageKey::ClientDialogHint,
-            glyphs,
-        ))
-        .alignment(Alignment::Center)
-        .style(Style::default().fg(theme.muted));
+        let hint_text = if self.searching {
+            tr(self.lang, MessageKey::HelpBack).to_string()
+        } else {
+            tr_with_glyphs(self.lang, MessageKey::ClientDialogHint, glyphs)
+        };
+        let hint = Paragraph::new(hint_text)
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(theme.muted));
         frame.render_widget(hint, rows[3]);
     }
 
     fn handle_key(&mut self, key: KeyCode) -> DialogResult {
         match key {
-            KeyCode::Esc => DialogResult::Close,
-            KeyCode::Up => {
-                self.move_selection(-1);
-                DialogResult::None
-            }
-            KeyCode::Down => {
-                self.move_selection(1);
-                DialogResult::None
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                self.toggle_selected();
-                DialogResult::None
-            }
-            KeyCode::Backspace => {
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::Enter => self.toggle_selected(),
+            KeyCode::Char('/') if !self.searching => self.searching = true,
+            KeyCode::Backspace if self.searching => {
                 self.filter.pop();
                 self.rebuild_filter();
-                DialogResult::None
             }
+            KeyCode::Char(c) if self.searching => {
+                self.filter.push(c);
+                self.selected = 0;
+                self.rebuild_filter();
+            }
+            KeyCode::Char(' ') => self.toggle_selected(),
             KeyCode::Char(c) => {
-                // Hotkey toggle: route through the centralized
-                // `ClientFilter` mapping so adding a new hotkey only
-                // requires editing `client_ui.rs` + (if it's a non-client
-                // meta source) updating SYNTHETIC_HOTKEY here.
                 if let Some(client_id) = client_ui::from_hotkey(c) {
                     self.toggle(ClientFilter::from_client_id(client_id));
                 } else if c == SYNTHETIC_HOTKEY {
                     self.toggle(ClientFilter::Synthetic);
-                } else {
-                    self.filter.push(c);
-                    self.rebuild_filter();
                 }
-                DialogResult::None
             }
-            _ => DialogResult::None,
+            _ => {}
         }
+        DialogResult::None
+    }
+
+    fn handle_escape(&mut self) -> DialogResult {
+        if !self.searching {
+            return DialogResult::Close;
+        }
+        self.searching = false;
+        self.selected = self
+            .filtered_indices
+            .get(self.selected)
+            .copied()
+            .unwrap_or(0);
+        self.filter.clear();
+        self.rebuild_filter();
+        DialogResult::None
     }
 }
 
@@ -295,5 +305,48 @@ fn hotkey(client: ClientFilter) -> char {
     match client.to_client_id() {
         Some(id) => client_ui::hotkey(id),
         None => SYNTHETIC_HOTKEY,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::i18n::TuiLanguage;
+
+    #[test]
+    fn slash_focuses_search_and_escape_restores_the_original_hotkeys() {
+        let command_code = ClientFilter::from_client_id(client_ui::from_hotkey('d').unwrap());
+        let deepseek = ClientFilter::from_client_id(tokscale_core::ClientId::Dsh);
+        let enabled = Rc::new(RefCell::new(HashSet::from([command_code, deepseek])));
+        let needs_reload = Rc::new(RefCell::new(false));
+        let mut picker = ClientPickerDialog::new(
+            Rc::clone(&enabled),
+            Rc::clone(&needs_reload),
+            TuiLanguage::En,
+        );
+
+        picker.handle_key(KeyCode::Char('/'));
+        for c in "deepseek harness".chars() {
+            picker.handle_key(KeyCode::Char(c));
+        }
+
+        assert_eq!(picker.filter, "deepseek harness");
+        assert_eq!(picker.filtered_indices.len(), 1);
+        assert_eq!(picker.sources[picker.filtered_indices[0]], deepseek);
+        assert!(enabled.borrow().contains(&command_code));
+        assert!(!*needs_reload.borrow());
+
+        assert!(matches!(picker.handle_escape(), DialogResult::None));
+        assert!(!picker.searching);
+        assert!(picker.filter.is_empty());
+        assert_eq!(
+            picker.sources[picker.filtered_indices[picker.selected]],
+            deepseek
+        );
+
+        picker.handle_key(KeyCode::Char('d'));
+        assert!(!enabled.borrow().contains(&command_code));
+        assert!(*needs_reload.borrow());
+        assert!(matches!(picker.handle_escape(), DialogResult::Close));
     }
 }
