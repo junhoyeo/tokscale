@@ -1008,7 +1008,8 @@ fn minimax_chat(system_prompt: &str, user_prompt: &str) -> Result<String> {
     ])
     .ok_or_else(|| anyhow::anyhow!("No MINIMAX_API_KEY or MINIMAX_API_TOKEN set."))?;
     let region = crate::commands::usage::helpers::first_non_empty_env(&["MINIMAX_API_REGION"]);
-    let model = std::env::var("MINIMAX_MODEL").ok();
+    crate::commands::usage::helpers::parse_api_region(region.as_deref(), "MINIMAX_API_REGION")?;
+    let model = crate::commands::usage::helpers::first_non_empty_env(&["MINIMAX_MODEL"]);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

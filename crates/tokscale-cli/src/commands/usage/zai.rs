@@ -158,11 +158,10 @@ fn read_api_key() -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("No ZAI_API_KEY or GLM_API_KEY set."))
 }
 
-fn zai_origin(region: Option<&str>) -> &'static str {
-    if super::helpers::is_cn_region(region) {
-        ZAI_CN_ORIGIN
-    } else {
-        ZAI_GLOBAL_ORIGIN
+fn zai_origin(region: Option<&str>, env_name: &str) -> Result<&'static str> {
+    match super::helpers::parse_api_region(region, env_name)? {
+        super::helpers::ApiRegion::Cn => Ok(ZAI_CN_ORIGIN),
+        super::helpers::ApiRegion::Global => Ok(ZAI_GLOBAL_ORIGIN),
     }
 }
 
@@ -356,8 +355,10 @@ async fn fetch_from_origin(
 
 pub fn fetch() -> Result<UsageOutput> {
     let api_key = read_api_key()?;
-    let region = super::helpers::first_non_empty_env(REGION_ENVS);
-    let origin = zai_origin(region.as_deref());
+    let (region_env, region) = super::helpers::first_non_empty_env_with_name(REGION_ENVS)
+        .map(|(name, val)| (name, Some(val)))
+        .unwrap_or(("ZAI_API_REGION", None));
+    let origin = zai_origin(region.as_deref(), region_env)?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -762,14 +763,37 @@ mod tests {
     }
 
     #[test]
-    fn zai_origin_defaults_to_global_and_maps_cn_aliases() {
-        assert_eq!(zai_origin(None), ZAI_GLOBAL_ORIGIN);
-        assert_eq!(zai_origin(Some("global")), ZAI_GLOBAL_ORIGIN);
-        assert_eq!(zai_origin(Some("cn")), ZAI_CN_ORIGIN);
-        assert_eq!(zai_origin(Some(" CN_ZH ")), ZAI_CN_ORIGIN);
-        assert_eq!(zai_origin(Some("cn-zh")), ZAI_CN_ORIGIN);
-        assert_eq!(zai_origin(Some("china")), ZAI_CN_ORIGIN);
-        assert_eq!(zai_origin(Some("zh")), ZAI_CN_ORIGIN);
+    fn zai_origin_defaults_to_global_maps_cn_aliases_and_rejects_typos() {
+        assert_eq!(
+            zai_origin(None, "ZAI_API_REGION").unwrap(),
+            ZAI_GLOBAL_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("global"), "ZAI_API_REGION").unwrap(),
+            ZAI_GLOBAL_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("cn"), "ZAI_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some(" CN_ZH "), "GLM_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("cn-zh"), "ZAI_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("china"), "ZAI_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        assert_eq!(
+            zai_origin(Some("zh"), "ZAI_API_REGION").unwrap(),
+            ZAI_CN_ORIGIN
+        );
+        let err = zai_origin(Some("china-mainland"), "GLM_API_REGION").unwrap_err();
+        assert!(err.to_string().contains("GLM_API_REGION"));
     }
 
     #[test]

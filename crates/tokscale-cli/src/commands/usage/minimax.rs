@@ -52,11 +52,10 @@ fn read_api_key() -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("No MINIMAX_API_KEY or MINIMAX_API_TOKEN set."))
 }
 
-fn minimax_origin(region: Option<&str>) -> &'static str {
-    if super::helpers::is_cn_region(region) {
-        MINIMAX_CN_ORIGIN
-    } else {
-        MINIMAX_GLOBAL_ORIGIN
+fn minimax_origin(region: Option<&str>, env_name: &str) -> Result<&'static str> {
+    match super::helpers::parse_api_region(region, env_name)? {
+        super::helpers::ApiRegion::Cn => Ok(MINIMAX_CN_ORIGIN),
+        super::helpers::ApiRegion::Global => Ok(MINIMAX_GLOBAL_ORIGIN),
     }
 }
 
@@ -268,8 +267,10 @@ async fn fetch_from_origin(
 
 pub fn fetch() -> Result<UsageOutput> {
     let api_key = read_api_key()?;
-    let region = super::helpers::first_non_empty_env(REGION_ENVS);
-    let origin = minimax_origin(region.as_deref());
+    let (region_env, region) = super::helpers::first_non_empty_env_with_name(REGION_ENVS)
+        .map(|(name, val)| (name, Some(val)))
+        .unwrap_or(("MINIMAX_API_REGION", None));
+    let origin = minimax_origin(region.as_deref(), region_env)?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -286,14 +287,37 @@ mod tests {
     use crate::commands::usage::test_server::spawn_server;
 
     #[test]
-    fn minimax_origin_defaults_to_global_and_maps_cn_aliases() {
-        assert_eq!(minimax_origin(None), MINIMAX_GLOBAL_ORIGIN);
-        assert_eq!(minimax_origin(Some("global")), MINIMAX_GLOBAL_ORIGIN);
-        assert_eq!(minimax_origin(Some("cn")), MINIMAX_CN_ORIGIN);
-        assert_eq!(minimax_origin(Some(" CN_ZH ")), MINIMAX_CN_ORIGIN);
-        assert_eq!(minimax_origin(Some("cn-zh")), MINIMAX_CN_ORIGIN);
-        assert_eq!(minimax_origin(Some("china")), MINIMAX_CN_ORIGIN);
-        assert_eq!(minimax_origin(Some("zh")), MINIMAX_CN_ORIGIN);
+    fn minimax_origin_defaults_to_global_maps_cn_aliases_and_rejects_typos() {
+        assert_eq!(
+            minimax_origin(None, "MINIMAX_API_REGION").unwrap(),
+            MINIMAX_GLOBAL_ORIGIN
+        );
+        assert_eq!(
+            minimax_origin(Some("global"), "MINIMAX_API_REGION").unwrap(),
+            MINIMAX_GLOBAL_ORIGIN
+        );
+        assert_eq!(
+            minimax_origin(Some("cn"), "MINIMAX_API_REGION").unwrap(),
+            MINIMAX_CN_ORIGIN
+        );
+        assert_eq!(
+            minimax_origin(Some(" CN_ZH "), "MINIMAX_API_REGION").unwrap(),
+            MINIMAX_CN_ORIGIN
+        );
+        assert_eq!(
+            minimax_origin(Some("cn-zh"), "MINIMAX_API_REGION").unwrap(),
+            MINIMAX_CN_ORIGIN
+        );
+        assert_eq!(
+            minimax_origin(Some("china"), "MINIMAX_API_REGION").unwrap(),
+            MINIMAX_CN_ORIGIN
+        );
+        assert_eq!(
+            minimax_origin(Some("zh"), "MINIMAX_API_REGION").unwrap(),
+            MINIMAX_CN_ORIGIN
+        );
+        let err = minimax_origin(Some("china-mainland"), "MINIMAX_API_REGION").unwrap_err();
+        assert!(err.to_string().contains("MINIMAX_API_REGION"));
     }
 
     #[test]

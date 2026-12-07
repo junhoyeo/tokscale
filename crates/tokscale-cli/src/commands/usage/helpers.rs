@@ -26,37 +26,65 @@ pub fn capitalize(s: &str) -> String {
     }
 }
 
-/// Returns true when a region string selects mainland-China API endpoints
-/// (`cn`, `cn_zh`, `cn-zh`, `china`, `zh`, case-insensitive). Any other value
-/// or `None` defaults to global endpoints.
-pub(crate) fn is_cn_region(region: Option<&str>) -> bool {
-    matches!(
-        region.map(|r| r.trim().to_ascii_lowercase()).as_deref(),
-        Some("cn" | "cn_zh" | "cn-zh" | "china" | "zh")
-    )
+/// API region for providers that operate separate global and mainland-China hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApiRegion {
+    Global,
+    Cn,
 }
 
-/// Returns the first non-empty trimmed value from `vars` via `lookup`.
-/// Empty or whitespace-only values are skipped so an exported blank variable
-/// does not mask a fallback variable.
-pub(super) fn first_non_empty_from(
-    vars: &[&str],
+/// Parses an optional region override (`cn`/`cn_zh`/`cn-zh`/`china`/`zh` or
+/// `global`/`global_en`/`global-en`/`intl`/`international`/`en`/`us`,
+/// case-insensitive). `None` or blank values default to [`ApiRegion::Global`].
+/// Unrecognized non-empty values return an error so a typo does not silently
+/// send regional credentials to the wrong host.
+pub(crate) fn parse_api_region(region: Option<&str>, env_name: &str) -> Result<ApiRegion> {
+    let Some(raw) = region.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ApiRegion::Global);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "cn" | "cn_zh" | "cn-zh" | "china" | "zh" => Ok(ApiRegion::Cn),
+        "global" | "global_en" | "global-en" | "intl" | "international" | "en" | "us" => {
+            Ok(ApiRegion::Global)
+        }
+        _ => anyhow::bail!("Unrecognized {env_name} value `{raw}` (expected `cn` or `global`)"),
+    }
+}
+
+/// Returns true when a region string selects mainland-China API endpoints.
+pub(crate) fn is_cn_region(region: Option<&str>) -> bool {
+    matches!(parse_api_region(region, "API_REGION"), Ok(ApiRegion::Cn))
+}
+
+/// Returns the first non-empty trimmed `(name, value)` pair from `vars` via
+/// `lookup`. Empty or whitespace-only values are skipped so an exported blank
+/// variable does not mask a fallback variable.
+pub(super) fn first_non_empty_with_name_from(
+    vars: &[&'static str],
     lookup: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    vars.iter().find_map(|name| {
+) -> Option<(&'static str, String)> {
+    vars.iter().find_map(|&name| {
         let value = lookup(name)?;
         let trimmed = value.trim();
         if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed.to_string())
+            Some((name, trimmed.to_string()))
         }
     })
 }
 
+/// Reads the first non-empty trimmed `(name, value)` environment variable pair
+/// from `vars`.
+pub(crate) fn first_non_empty_env_with_name(
+    vars: &[&'static str],
+) -> Option<(&'static str, String)> {
+    first_non_empty_with_name_from(vars, |name| std::env::var(name).ok())
+}
+
 /// Reads the first non-empty trimmed environment variable from `vars`.
-pub(crate) fn first_non_empty_env(vars: &[&str]) -> Option<String> {
-    first_non_empty_from(vars, |name| std::env::var(name).ok())
+pub(crate) fn first_non_empty_env(vars: &[&'static str]) -> Option<String> {
+    first_non_empty_env_with_name(vars).map(|(_, value)| value)
 }
 
 /// Reads a secret from the macOS Keychain by service name.
@@ -557,9 +585,14 @@ mod tests {
     }
 
     #[test]
-    fn is_cn_region_recognizes_china_aliases_and_defaults_to_global() {
+    fn parse_api_region_accepts_known_aliases_and_rejects_typos() {
         for value in ["cn", "CN", " cn_zh ", "cn-zh", "China", "ZH"] {
-            assert!(is_cn_region(Some(value)), "expected CN for {value:?}");
+            assert_eq!(
+                parse_api_region(Some(value), "MINIMAX_API_REGION").unwrap(),
+                ApiRegion::Cn,
+                "expected CN for {value:?}"
+            );
+            assert!(is_cn_region(Some(value)));
         }
         for value in [
             None,
@@ -567,22 +600,35 @@ mod tests {
             Some("   "),
             Some("global"),
             Some("global_en"),
+            Some("global-en"),
+            Some("intl"),
+            Some("international"),
+            Some("en"),
             Some("us"),
         ] {
-            assert!(!is_cn_region(value), "expected global for {value:?}");
+            assert_eq!(
+                parse_api_region(value, "MINIMAX_API_REGION").unwrap(),
+                ApiRegion::Global,
+                "expected Global for {value:?}"
+            );
+            assert!(!is_cn_region(value));
         }
+
+        let err = parse_api_region(Some("china-mainland"), "ZAI_API_REGION").unwrap_err();
+        assert!(err.to_string().contains("ZAI_API_REGION"));
+        assert!(err.to_string().contains("china-mainland"));
     }
 
     #[test]
-    fn first_non_empty_from_skips_blank_values_and_preserves_precedence() {
+    fn first_non_empty_with_name_from_skips_blank_values_and_preserves_precedence() {
         let env = |k: &str| match k {
             "PRIMARY" => Some("   ".to_string()),
             "FALLBACK" => Some("  secret-key \n".to_string()),
             _ => None,
         };
         assert_eq!(
-            first_non_empty_from(&["PRIMARY", "FALLBACK"], env).as_deref(),
-            Some("secret-key")
+            first_non_empty_with_name_from(&["PRIMARY", "FALLBACK"], env),
+            Some(("FALLBACK", "secret-key".to_string()))
         );
 
         let override_env = |k: &str| match k {
@@ -591,11 +637,11 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            first_non_empty_from(&["ZAI_API_REGION", "GLM_API_REGION"], override_env).as_deref(),
-            Some("global")
+            first_non_empty_with_name_from(&["ZAI_API_REGION", "GLM_API_REGION"], override_env),
+            Some(("ZAI_API_REGION", "global".to_string()))
         );
         assert_eq!(
-            first_non_empty_from(&["MISSING_A", "MISSING_B"], |_| None),
+            first_non_empty_with_name_from(&["MISSING_A", "MISSING_B"], |_| None),
             None
         );
     }
