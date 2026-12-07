@@ -437,7 +437,10 @@ async function persistGitHubUserProfileAttempt(
 
     if (observedHolder && releasedProfile) {
       const conflict = observedHolder;
-      const conflictDisplayNameCustom = Boolean(conflict.displayNameCustom);
+      const lockedConflict = lockedRows.find((row) => row.id === conflict.id);
+      const conflictDisplayNameCustom = Boolean(
+        lockedConflict?.displayNameCustom,
+      );
       invalidatedUsernames.add(conflict.username);
       invalidatedUserIds.add(conflict.id);
       publicProfileChanged = true;

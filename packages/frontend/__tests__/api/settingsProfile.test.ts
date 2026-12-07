@@ -204,6 +204,7 @@ describe("PATCH /api/settings/profile", () => {
       displayName: "Alice Dev",
       displayNameCustom: true,
     });
+    expect(mockState.eq).toHaveBeenCalledWith(mockState.users.id, "user-1");
     expect(mockState.invalidateUserIdentityCaches).toHaveBeenCalledWith({
       usernames: ["Alice"],
       userIds: ["user-1"],
@@ -233,12 +234,19 @@ describe("PATCH /api/settings/profile", () => {
       displayName: null,
       displayNameCustom: false,
     });
+    expect(mockState.eq).toHaveBeenCalledWith(mockState.users.id, "user-1");
 
     const nullResponse = await PATCH(createRequest({ displayName: null }));
     expect(nullResponse.status).toBe(200);
     expect(mockState.getLastSetValues()).toMatchObject({
       displayName: null,
       displayNameCustom: false,
+    });
+    expect(mockState.eq).toHaveBeenNthCalledWith(2, mockState.users.id, "user-1");
+    expect(mockState.invalidateUserIdentityCaches).toHaveBeenCalledTimes(2);
+    expect(mockState.invalidateUserIdentityCaches).toHaveBeenLastCalledWith({
+      usernames: ["Alice"],
+      userIds: ["user-1"],
     });
   });
 

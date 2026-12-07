@@ -327,7 +327,7 @@ describe("syncGitHubUser helpers", () => {
   });
 
   it("preserves custom displayName on GitHub login/sync while still syncing username and avatar", async () => {
-    const existingRow = {
+    const existingRow: Record<string, unknown> = {
       id: "user-1",
       githubId: 181460144,
       username: "OldHandle",
@@ -337,24 +337,39 @@ describe("syncGitHubUser helpers", () => {
       email: "old@example.com",
     };
 
-    const selectOrderBy = vi.fn(async () => [existingRow]);
-    const selectWhere = vi.fn(() => ({ orderBy: selectOrderBy }));
-    const selectFrom = vi.fn(() => ({ where: selectWhere }));
-    mockState.db.select.mockImplementation(() => ({ from: selectFrom }));
+    const projectRow = (fields: Record<string, unknown>) =>
+      Object.fromEntries(
+        Object.keys(fields).map((key) => [key, existingRow[key]]),
+      );
+
+    const observedProjections: Array<Record<string, unknown>> = [];
+    mockState.db.select.mockImplementation((fields: Record<string, unknown>) => {
+      observedProjections.push(fields);
+      return {
+        from: vi.fn(() => ({
+          where: vi.fn(() => ({
+            orderBy: vi.fn(async () => [projectRow(fields)]),
+          })),
+        })),
+      };
+    });
 
     const txUpdateSets: Array<Record<string, unknown>> = [];
     mockState.db.transaction.mockImplementation(
       async (callback: (tx: unknown) => Promise<unknown>) => {
         const tx = {
-          select: vi.fn(() => ({
-            from: vi.fn(() => ({
-              where: vi.fn(() => ({
-                orderBy: vi.fn(() => ({
-                  for: vi.fn(async () => [existingRow]),
+          select: vi.fn((fields: Record<string, unknown>) => {
+            observedProjections.push(fields);
+            return {
+              from: vi.fn(() => ({
+                where: vi.fn(() => ({
+                  orderBy: vi.fn(() => ({
+                    for: vi.fn(async () => [projectRow(fields)]),
+                  })),
                 })),
               })),
-            })),
-          })),
+            };
+          }),
           delete: vi.fn(() => ({
             where: vi.fn(() => ({
               returning: vi.fn(async () => []),
@@ -388,6 +403,12 @@ describe("syncGitHubUser helpers", () => {
       { now },
     );
 
+    expect(observedProjections.length).toBeGreaterThanOrEqual(2);
+    for (const projection of observedProjections) {
+      expect(projection).toMatchObject({
+        displayNameCustom: "users.displayNameCustom",
+      });
+    }
     expect(result.user).toEqual({
       id: "user-1",
       githubId: 181460144,
@@ -407,7 +428,7 @@ describe("syncGitHubUser helpers", () => {
   });
 
   it("updates displayName from GitHub when displayNameCustom is false", async () => {
-    const existingRow = {
+    const existingRow: Record<string, unknown> = {
       id: "user-1",
       githubId: 181460144,
       username: "Alice",
@@ -417,10 +438,15 @@ describe("syncGitHubUser helpers", () => {
       email: "alice@example.com",
     };
 
-    mockState.db.select.mockImplementation(() => ({
+    const projectRow = (fields: Record<string, unknown>) =>
+      Object.fromEntries(
+        Object.keys(fields).map((key) => [key, existingRow[key]]),
+      );
+
+    mockState.db.select.mockImplementation((fields: Record<string, unknown>) => ({
       from: vi.fn(() => ({
         where: vi.fn(() => ({
-          orderBy: vi.fn(async () => [existingRow]),
+          orderBy: vi.fn(async () => [projectRow(fields)]),
         })),
       })),
     }));
@@ -429,11 +455,11 @@ describe("syncGitHubUser helpers", () => {
     mockState.db.transaction.mockImplementation(
       async (callback: (tx: unknown) => Promise<unknown>) => {
         const tx = {
-          select: vi.fn(() => ({
+          select: vi.fn((fields: Record<string, unknown>) => ({
             from: vi.fn(() => ({
               where: vi.fn(() => ({
                 orderBy: vi.fn(() => ({
-                  for: vi.fn(async () => [existingRow]),
+                  for: vi.fn(async () => [projectRow(fields)]),
                 })),
               })),
             })),

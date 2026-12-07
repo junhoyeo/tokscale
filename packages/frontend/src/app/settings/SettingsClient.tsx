@@ -304,21 +304,12 @@ const ProfileDisplayNameForm = styled.form`
   margin-top: 20px;
 `;
 
-const ProfileDisplayNameRow = styled.div<{ $hasReset: boolean }>`
+const DeviceEditRow = styled.div<{ $columns?: 2 | 3 }>`
   display: grid;
   grid-template-columns: ${(props) =>
-    props.$hasReset ? "minmax(0, 1fr) auto auto" : "minmax(0, 1fr) auto"};
-  gap: 8px;
-  align-items: center;
-
-  @media (max-width: 560px) {
-    grid-template-columns: 1fr;
-  }
-`;
-
-const DeviceEditRow = styled.div`
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+    props.$columns === 2
+      ? "minmax(0, 1fr) auto"
+      : "minmax(0, 1fr) auto auto"};
   gap: 8px;
   align-items: center;
   width: 100%;
@@ -970,6 +961,7 @@ export default function SettingsClient() {
         throw new Error(data.error || "Failed to sync profile from GitHub");
       }
 
+      const previousDisplayName = user?.displayName ?? "";
       setUser({
         id: data.user.id,
         username: data.user.username,
@@ -978,7 +970,11 @@ export default function SettingsClient() {
         avatarUrl: data.user.avatarUrl,
         email: data.user.email,
       });
-      setDisplayNameInput(data.user.displayName ?? "");
+      setDisplayNameInput((current) =>
+        current === previousDisplayName
+          ? (data.user.displayName ?? "")
+          : current
+      );
       setProfileSyncMessage(
         data.usernameChanged
           ? `Synced from GitHub — updated username to @${data.user.username}.`
@@ -999,6 +995,7 @@ export default function SettingsClient() {
     setIsSavingDisplayName(true);
     setDisplayNameMessage(null);
     setDisplayNameError(null);
+    setProfileSyncMessage(null);
 
     try {
       const response = await fetch("/api/settings/profile", {
@@ -1012,6 +1009,7 @@ export default function SettingsClient() {
         throw new Error(data.error || "Failed to update display name");
       }
 
+      const previousDisplayName = user?.displayName ?? "";
       setUser({
         id: data.user.id,
         username: data.user.username,
@@ -1020,7 +1018,11 @@ export default function SettingsClient() {
         avatarUrl: data.user.avatarUrl,
         email: data.user.email,
       });
-      setDisplayNameInput(data.user.displayName ?? "");
+      setDisplayNameInput((current) =>
+        current === previousDisplayName
+          ? (data.user.displayName ?? "")
+          : current
+      );
       setDisplayNameMessage(
         data.user.displayNameCustom
           ? "Display name updated."
@@ -1069,9 +1071,10 @@ export default function SettingsClient() {
   }
 
   const trimmedDisplayNameInput = displayNameInput.trim();
+  const nextDisplayNameCustom = trimmedDisplayNameInput !== "";
   const hasDisplayNameChanges =
     trimmedDisplayNameInput !== (user.displayName ?? "") ||
-    (trimmedDisplayNameInput === "" && Boolean(user.displayNameCustom));
+    nextDisplayNameCustom !== Boolean(user.displayNameCustom);
 
   return (
     <PageWrapper>
@@ -1141,7 +1144,7 @@ export default function SettingsClient() {
             >
               Display name
             </FieldLabel>
-            <ProfileDisplayNameRow $hasReset={Boolean(user.displayNameCustom)}>
+            <DeviceEditRow $columns={user.displayNameCustom ? 3 : 2}>
               <TextInput
                 id="profile-display-name"
                 value={displayNameInput}
@@ -1150,11 +1153,13 @@ export default function SettingsClient() {
                 disabled={isSavingDisplayName}
                 onChange={(event) => {
                   setDisplayNameInput(event.target.value);
+                  if (displayNameMessage) setDisplayNameMessage(null);
                   if (displayNameError) setDisplayNameError(null);
                 }}
                 onKeyDown={(event) => {
                   if (event.key === "Escape") {
                     setDisplayNameInput(user.displayName ?? "");
+                    setDisplayNameMessage(null);
                     setDisplayNameError(null);
                   }
                 }}
@@ -1174,7 +1179,7 @@ export default function SettingsClient() {
                   Reset
                 </SecondaryButton>
               )}
-            </ProfileDisplayNameRow>
+            </DeviceEditRow>
             {displayNameMessage && (
               <SmallText
                 role="status"

@@ -107,6 +107,21 @@ function mockSettingsFetch(options: {
       );
     }
 
+    if (url === "/api/settings/profile/sync" && init?.method === "POST") {
+      return new Response(
+        JSON.stringify({
+          user: {
+            ...initialUser,
+            displayName: "Synced From GitHub",
+            displayNameCustom: false,
+          },
+          previousUsername: initialUser.username,
+          usernameChanged: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     throw new Error(`Unexpected fetch: ${url}`);
   });
 
@@ -125,11 +140,10 @@ describe("SettingsClient profile display name editor", () => {
     expect(screen.queryByRole("button", { name: "Reset" })).toBeNull();
 
     const saveButton = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
-    expect(saveButton.disabled).toBe(true);
-
-    fireEvent.change(input, { target: { value: "  Custom Miguel  " } });
+    // Save is enabled for a GitHub-synced name so the user can lock it as custom.
     expect(saveButton.disabled).toBe(false);
 
+    fireEvent.change(input, { target: { value: "  Custom Miguel  " } });
     fireEvent.click(saveButton);
 
     await waitFor(() => {
@@ -138,6 +152,7 @@ describe("SettingsClient profile display name editor", () => {
       );
     });
 
+    expect(saveButton.disabled).toBe(true);
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/settings/profile",
       expect.objectContaining({
@@ -146,6 +161,29 @@ describe("SettingsClient profile display name editor", () => {
       }),
     );
     expect(screen.getByText("Custom Miguel")).toBeTruthy();
+
+    // Editing clears the stale success banner.
+    fireEvent.change(input, { target: { value: "Unsaved Draft" } });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(saveButton.disabled).toBe(false);
+
+    // Sync from GitHub preserves an unsaved dirty input.
+    fireEvent.click(screen.getByRole("button", { name: "Sync from GitHub" }));
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe(
+        "Profile is up to date with GitHub.",
+      );
+    });
+    expect(input.value).toBe("Unsaved Draft");
+
+    // Save again to verify Reset flow.
+    fireEvent.change(input, { target: { value: "Custom Miguel" } });
+    fireEvent.click(saveButton);
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toBe(
+        "Display name updated.",
+      );
+    });
 
     const resetButton = screen.getByRole("button", { name: "Reset" });
     fireEvent.click(resetButton);
