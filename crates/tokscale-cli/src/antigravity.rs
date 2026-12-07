@@ -3925,11 +3925,16 @@ mod tests {
 
     /// Spawns a `sleep` process carrying the given variables so
     /// `process_env_csrf_token` has a real `/proc/<pid>/environ` to read.
+    /// The inherited harness environment is cleared first, so a developer
+    /// shell or CI runner that exports the Antigravity CSRF variables cannot
+    /// leak a real token into fixtures that assert on absence: the child
+    /// environment is exactly the fixture's pairs.
     #[cfg(target_os = "linux")]
     fn spawn_csrf_sleeper(envs: &[(&str, &str)]) -> KillOnDrop {
         use std::process::Command;
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
+        cmd.env_clear();
         for (name, value) in envs {
             cmd.env(name, value);
         }
@@ -3954,6 +3959,32 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         false
+    }
+
+    /// Regression: the fixture sleeper must run with exactly the environment
+    /// the fixture specifies. `Command` otherwise inherits the whole harness
+    /// environment, and a shell or CI runner that exports the Antigravity
+    /// CSRF variables would hand a real token to fixtures that assert on
+    /// absence. Exact equality (not mere absence of the two names) fails on
+    /// every machine if the environment clearing is removed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_csrf_sleeper_environment_is_exactly_the_fixture() {
+        let guard = spawn_csrf_sleeper(&[("TOKSCALE_TEST_ENV_SETTLED", "1")]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+        let environ = std::fs::read(format!("/proc/{}/environ", guard.0.id())).unwrap();
+        let mut entries: Vec<Vec<u8>> = environ
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.to_vec())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![b"TOKSCALE_TEST_ENV_SETTLED=1".to_vec()],
+            "fixture sleeper inherited environment entries"
+        );
     }
 
     #[cfg(target_os = "linux")]
