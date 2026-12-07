@@ -59,12 +59,6 @@ fn should_auto_sync_factory_cloud_for_report(
     home_dir.is_none()
         && client
             .as_deref()
-    home_dir: &Option<String>,
-    client: &Option<String>,
-) -> bool {
-    home_dir.is_none()
-        && client
-            .as_deref()
             .is_none_or(|client| client == "factory-cloud")
 }
 

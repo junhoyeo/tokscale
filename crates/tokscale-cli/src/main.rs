@@ -418,6 +418,7 @@ enum Commands {
     DevinCloud {
         #[command(subcommand)]
         subcommand: DevinCloudSubcommand,
+    },
     #[command(about = "Factory Cloud usage integration commands")]
     FactoryCloud {
         #[command(subcommand)]
@@ -1167,6 +1168,7 @@ fn main() -> Result<()> {
         Some(Commands::DevinCloud { subcommand }) => {
             reject_unsupported_home_override(&cli.home, "devin-cloud")?;
             run_devin_cloud_command(subcommand)
+        }
         Some(Commands::FactoryCloud { subcommand }) => {
             reject_unsupported_home_override(&cli.home, "factory-cloud")?;
             run_factory_cloud_command(subcommand)
@@ -12091,12 +12093,33 @@ mod tests {
         );
     }
 
+    #[test]
     fn clap_accepts_factory_cloud_commands() {
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "status"]).is_ok());
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "status", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "sync"]).is_ok());
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "sync", "--full"]).is_ok());
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "logout"]).is_ok());
+    }
+
+    #[test]
+    fn factory_cloud_is_not_submitted_by_default_but_round_trips_explicitly() {
+        // Factory Cloud rows are org-wide UTC day/model aggregates that overlap
+        // the same BYOK usage Droid logs locally, so the default submit set
+        // must exclude factory-cloud; only explicit selection may include it.
+        let default_clients = default_submit_clients();
+        assert!(!default_clients.contains(&"factory-cloud".to_string()));
+        assert!(default_clients.contains(&"droid".to_string()));
+
+        assert_eq!(
+            ClientFilter::from_filter_str("factory-cloud"),
+            Some(ClientFilter::FactoryCloud)
+        );
+        assert_eq!(
+            ClientFilter::FactoryCloud.to_client_id(),
+            Some(tokscale_core::ClientId::FactoryCloud)
+        );
+        assert!(!tokscale_core::ClientId::FactoryCloud.submit_default());
     }
 
     #[test]
@@ -12109,8 +12132,6 @@ mod tests {
         assert_eq!(
             ClientFilter::FactoryCloud.to_client_id(),
             Some(tokscale_core::ClientId::FactoryCloud)
-        );
-    }
         );
     }
 

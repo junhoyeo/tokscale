@@ -1270,7 +1270,11 @@ define_clients!(
         pattern: "usage*.json",
         headless: false,
         parse_local: true,
-        submit_default: true
+        // Excluded from default submissions: Factory Cloud rows are org-wide
+        // UTC day/model aggregates that overlap the same BYOK usage Droid
+        // already logs locally, so a default submit would double-count.
+        // Include explicitly with --client factory-cloud to submit them.
+        submit_default: false
     }
 );
 

@@ -790,6 +790,9 @@ fn devin_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option
         .then(|| {
             let usage = crate::devin_cloud::get_devin_cloud_cache_dir().join("usage.json");
             tokscale_core::sessions::devin_cloud::report_scope_identity(&usage)
+        })
+}
+
 fn factory_cloud_scope_identity(enabled_clients: &HashSet<ClientFilter>) -> Option<String> {
     enabled_clients
         .contains(&ClientFilter::FactoryCloud)
@@ -1460,7 +1463,6 @@ mod tests {
         );
         assert!(matches!(result, CacheResult::Miss));
     }
-
 
     #[test]
     #[serial]
