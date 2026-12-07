@@ -32,6 +32,13 @@ export const users = pgTable(
     githubId: integer("github_id").notNull().unique(),
     username: varchar("username", { length: 39 }).notNull().unique(),
     displayName: varchar("display_name", { length: 255 }),
+    /**
+     * When true, `display_name` was explicitly set by the user in Settings and
+     * must not be overwritten by GitHub OAuth logins or profile syncs until
+     * cleared. Intentionally unindexed — only read on already-indexed user
+     * lookups during auth/sync and settings updates.
+     */
+    displayNameCustom: boolean("display_name_custom").notNull().default(false),
     avatarUrl: text("avatar_url"),
     email: varchar("email", { length: 255 }),
     /**
