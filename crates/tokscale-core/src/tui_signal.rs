@@ -16,7 +16,6 @@ struct DeferredStderr {
     messages: Vec<String>,
     codex_scan_warnings: Vec<String>,
     dsh_scan_warnings: Vec<String>,
-    invalid_date_summary: Vec<String>,
 }
 
 impl DeferredStderr {
@@ -24,7 +23,6 @@ impl DeferredStderr {
         let mut messages = std::mem::take(&mut self.messages);
         messages.append(&mut self.codex_scan_warnings);
         messages.append(&mut self.dsh_scan_warnings);
-        messages.append(&mut self.invalid_date_summary);
         messages
     }
 }
@@ -100,15 +98,6 @@ fn route_codex_scan_warnings(messages: Vec<String>) -> Vec<String> {
 
 pub(crate) fn update_dsh_scan_warnings(messages: Vec<String>) {
     for message in route_scan_warnings(messages, |state| &mut state.dsh_scan_warnings) {
-        eprintln!("{message}");
-    }
-}
-
-/// The aggregate invalid-date diagnostic describes the latest aggregation, so
-/// each refresh replaces it and a clean aggregation clears it. Event
-/// diagnostics in `messages` are untouched.
-pub(crate) fn update_invalid_date_summary(messages: Vec<String>) {
-    for message in route_scan_warnings(messages, |state| &mut state.invalid_date_summary) {
         eprintln!("{message}");
     }
 }
@@ -223,46 +212,6 @@ mod tests {
             route_stderr("immediate diagnostic".to_string()),
             Some("immediate diagnostic".to_string())
         );
-    }
-
-    // Refreshes re-aggregate on every auto-refresh tick and the queue drains
-    // only at terminal restore, so the invalid-date summary must behave like
-    // the scan slots: each refresh replaces the whole set, a clean refresh
-    // clears it, and unrelated event diagnostics queue verbatim untouched.
-    #[test]
-    #[serial]
-    fn invalid_date_summary_replaces_per_refresh_and_preserves_event_diagnostics() {
-        let mut restore = TuiActiveGuard::capture();
-        let _ = transition_tui_active(false);
-        restore.set(true);
-
-        update_invalid_date_summary(vec![
-            "Warning: Skipping 3 contribution(s) with invalid dates".to_string(),
-        ]);
-        assert!(route_stderr("cache save failed".to_string()).is_none());
-        update_invalid_date_summary(vec![
-            "Warning: Skipping 2 contribution(s) with invalid dates".to_string(),
-        ]);
-        update_invalid_date_summary(Vec::new());
-
-        assert_eq!(
-            take_deferred_stderr_for_test(),
-            ["cache save failed"],
-            "at most one current invalid-date summary; the event diagnostic stays intact"
-        );
-
-        update_invalid_date_summary(vec![
-            "Warning: Skipping 1 contribution(s) with invalid dates".to_string(),
-        ]);
-        // The take above drained the event diagnostic already, so this flush
-        // holds exactly the latest summary and nothing else.
-        assert_eq!(
-            take_deferred_stderr_for_test(),
-            ["Warning: Skipping 1 contribution(s) with invalid dates"],
-        );
-
-        restore.set(false);
-        assert!(take_deferred_stderr_for_test().is_empty());
     }
 
     #[test]
