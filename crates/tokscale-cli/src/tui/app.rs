@@ -6435,13 +6435,13 @@ mod tests {
     #[test]
     fn test_ctrl_l_requests_full_redraw_without_toggling_light_mode() {
         let mut app = make_app();
-        let initial_light_mode = app.light_mode;
+        let initial_light_mode = app.theme.is_light();
         assert!(!app.needs_redraw);
 
         let quit = app.handle_key_event(key_with_mod(KeyCode::Char('l'), KeyModifiers::CONTROL));
         assert!(!quit);
         assert!(app.needs_redraw);
-        assert_eq!(app.light_mode, initial_light_mode);
+        assert_eq!(app.theme.is_light(), initial_light_mode);
 
         // Works even while a dialog is open
         app.needs_redraw = false;
