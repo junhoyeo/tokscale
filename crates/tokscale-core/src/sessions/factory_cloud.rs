@@ -232,17 +232,17 @@ pub fn parse_factory_cloud_file(path: &Path) -> Vec<UnifiedMessage> {
 }
 
 fn row_to_message(row: &FactoryCloudUsageRow) -> Option<UnifiedMessage> {
-    let (input, output, cache_read, cache_write) = match (
-        row.input_tokens,
-        row.output_tokens,
-        row.cache_read_tokens,
-        row.cache_write_tokens,
-    ) {
-        (Some(input), Some(output), Some(cache_read), Some(cache_write)) => {
-            (input, output, cache_read, cache_write)
-        }
+    // Factory's documented group_by=model schema carries raw BYOK usage as
+    // input_tokens/output_tokens; cache_read_tokens/cache_write_tokens are
+    // absent or null on those rows (unreported usage, not known zero).
+    // Tokscale's breakdown cannot represent "unreported", so they import as 0
+    // and rows with neither raw field are treated as credits-only.
+    let (input, output) = match (row.input_tokens, row.output_tokens) {
+        (Some(input), Some(output)) => (input, output),
         _ => return None,
     };
+    let cache_read = row.cache_read_tokens.unwrap_or(0);
+    let cache_write = row.cache_write_tokens.unwrap_or(0);
     let breakdown = TokenBreakdown {
         input,
         output,
@@ -314,19 +314,55 @@ mod tests {
     }
 
     #[test]
+    fn documented_grouped_rows_with_unreported_cache_fields_import() {
+        // docs.factory.com/api-reference/analytics: group_by=model rows carry
+        // group_key + billable_tokens + input_tokens/output_tokens when the
+        // group has BYOK usage; cache_read_tokens/cache_write_tokens are not
+        // part of the grouped schema. Such rows must import with cache
+        // breakdowns at zero instead of being dropped as incomplete.
+        let messages = parse_json(
+            r#"{"items":[
+                {"date":"2026-11-02","group_key":"claude-opus-5-5","billable_tokens":900000},
+                {"date":"2026-11-02","group_key":"acme-gateway-model","billable_tokens":250000,
+                 "input_tokens":2400000,"output_tokens":36000}
+            ]}"#,
+        );
+        assert_eq!(messages.len(), 1, "documented BYOK row must not be dropped");
+        assert_eq!(messages[0].model_id.as_ref(), "acme-gateway-model");
+        assert_eq!(messages[0].tokens.input, 2400000);
+        assert_eq!(messages[0].tokens.output, 36000);
+        assert_eq!(messages[0].tokens.cache_read, 0);
+        assert_eq!(messages[0].tokens.cache_write, 0);
+    }
+
+    #[test]
     fn credit_only_zero_incomplete_and_dimensionless_rows_are_skipped() {
         let messages = parse_json(
             r#"{"items":[
                 {"date":"2026-11-14","group_key":"claude-opus-4-6","billable_tokens":900000},
                 {"date":"2026-11-14","group_key":"gpt-5","input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0},
                 {"date":"2026-11-14","input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1},
-                {"date":"2026-11-14","group_key":"gpt-5","input_tokens":1,"cache_read_tokens":null,"cache_write_tokens":0,"output_tokens":1},
-                {"date":"2026-11-14","group_key":"gpt-5","input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0},
-                {"date":"2026-11-14","group_key":"valid-control","input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1}
+                {"date":"2026-11-14","group_key":"gpt-5","input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0}
             ]}"#,
         );
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].model_id.as_ref(), "valid-control");
+        assert_eq!(messages.len(), 0);
+    }
+
+    #[test]
+    fn null_cache_counts_with_raw_tokens_import_as_zero() {
+        let messages = parse_json(
+            r#"{"items":[
+                {"date":"2026-11-14","group_key":"gpt-5","input_tokens":1,"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":2},
+                {"date":"2026-11-14","group_key":"gpt-5","input_tokens":3,"output_tokens":4}
+            ]}"#,
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].tokens.input, 1);
+        assert_eq!(messages[0].tokens.output, 2);
+        assert_eq!(messages[0].tokens.cache_read, 0);
+        assert_eq!(messages[0].tokens.cache_write, 0);
+        assert_eq!(messages[1].tokens.input, 3);
+        assert_eq!(messages[1].tokens.output, 4);
     }
 
     #[test]

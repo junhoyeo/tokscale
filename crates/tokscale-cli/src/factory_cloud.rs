@@ -175,24 +175,34 @@ fn row_token_count(value: &Value) -> Option<i64> {
         .map(|count| count.max(0))
 }
 
-fn row_token_total(row: &Value) -> i64 {
-    [
-        "input_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "output_tokens",
-    ]
-    .iter()
-    .try_fold(0_i64, |total, field| {
-        row.get(field)
-            .and_then(row_token_count)
-            .map(|count| total.saturating_add(count))
-    })
-    .unwrap_or(0)
+/// Raw-token total for a row under Factory's documented grouped schema:
+/// input_tokens/output_tokens must both be present (BYOK usage); cache
+/// fields are unreported on those rows and count as zero. `None` when the
+/// row is credits-only or lacks a raw field.
+fn row_token_total(row: &Value) -> Option<i64> {
+    let input = row.get("input_tokens").and_then(row_token_count)?;
+    let output = row.get("output_tokens").and_then(row_token_count)?;
+    let cache_read = row
+        .get("cache_read_tokens")
+        .and_then(row_token_count)
+        .unwrap_or(0);
+    let cache_write = row
+        .get("cache_write_tokens")
+        .and_then(row_token_count)
+        .unwrap_or(0);
+    Some(
+        input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write),
+    )
 }
 
 fn cache_token_rows(items: &[Value]) -> usize {
-    items.iter().filter(|row| row_token_total(row) > 0).count()
+    items
+        .iter()
+        .filter(|row| row_token_total(row).is_some_and(|total| total > 0))
+        .count()
 }
 
 async fn fetch_rows(
@@ -630,14 +640,21 @@ mod tests {
                 "input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0
             }),
             serde_json::json!({
-                "date":"2026-11-14","group_key":"claude-opus-4-6",
-                "input_tokens":1,"cache_read_tokens":null,"cache_write_tokens":0,"output_tokens":1
-            }),
-            serde_json::json!({
                 "date":"2026-11-14","group_key":"claude-opus-4-6","billable_tokens":900000
             }),
         ] {
             assert_eq!(cache_token_rows(&[row]), 0);
         }
+    }
+
+    #[test]
+    fn documented_grouped_rows_count_unreported_cache_as_zero() {
+        // docs.factory.com/api-reference/analytics grouped example: cache
+        // fields absent/null on BYOK rows.
+        let documented = serde_json::json!({
+            "date":"2026-11-02","group_key":"acme-gateway-model","billable_tokens":250000,
+            "input_tokens":2400000,"output_tokens":36000
+        });
+        assert_eq!(cache_token_rows(&[documented]), 1);
     }
 }
