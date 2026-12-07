@@ -556,11 +556,11 @@ async fn fetch_all_models_from_api_base(
     // fetch out of the user's real cache.
     if use_disk_cache && !result.is_empty() {
         if let Err(e) = cache::save_cache(CACHE_FILENAME, &result) {
-            eprintln!(
+            crate::tui_signal::emit_or_defer_stderr(format!(
                 "[tokscale] Warning: Failed to cache OpenRouter pricing at {}: {}",
                 cache::get_cache_path(CACHE_FILENAME).display(),
                 e
-            );
+            ));
         }
     }
 
