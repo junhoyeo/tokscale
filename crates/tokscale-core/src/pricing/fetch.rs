@@ -72,15 +72,6 @@ mod tests {
         format!("http://127.0.0.1:{port}/pricing.json")
     }
 
-    // @keep: this is the #1238 regression, and the assertion is deliberately
-    // not on reqwest's or hyper's wording.
-    //
-    // `reqwest::Error`'s Display for a send failure is "error sending request
-    // for url (...)" no matter what went wrong underneath, so a rejected
-    // certificate, a refused connection and a DNS failure all print the same
-    // line. #1238 arrived with exactly that line and could not be triaged from
-    // it. What this pins is the property that made triage possible: the
-    // message `get_with_retry` returns must carry more than Display does.
     #[tokio::test]
     async fn retries_an_interrupted_success_response_body() {
         use std::io::{Read, Write};
@@ -126,6 +117,15 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
+    // @keep: this is the #1238 regression, and the assertion is deliberately
+    // not on reqwest's or hyper's wording.
+    //
+    // `reqwest::Error`'s Display for a send failure is "error sending request
+    // for url (...)" no matter what went wrong underneath, so a rejected
+    // certificate, a refused connection and a DNS failure all print the same
+    // line. #1238 arrived with exactly that line and could not be triaged from
+    // it. What this pins is the property that made triage possible: the
+    // message `get_with_retry` returns must carry more than Display does.
     #[tokio::test]
     async fn network_error_carries_the_cause_display_alone_would_drop() {
         let url = refused_url();
