@@ -187,12 +187,15 @@ impl DialogContent for StatsPickerDialog {
         };
 
         let start = self.scroll_start();
-        for (index, (label, choice)) in self
-            .filtered_choices()
-            .skip(start)
-            .take(list.height as usize)
-            .enumerate()
-        {
+        let mut choices = self.filtered_choices().peekable();
+        if list.height > 0 && choices.peek().is_none() {
+            frame.render_widget(
+                Paragraph::new(tr(self.lang, MessageKey::DialogNoResults))
+                    .style(Style::default().fg(theme.muted)),
+                list,
+            );
+        }
+        for (index, (label, choice)) in choices.skip(start).take(list.height as usize).enumerate() {
             let check = match choice {
                 Choice::Metric(metric) if *metric == selection.metric => glyphs.selected_radio,
                 Choice::Metric(_) => "   ",
@@ -339,6 +342,11 @@ mod tests {
             selection.borrow().filters.models,
             ["model-9".to_string()].into()
         );
+        picker.handle_key(KeyCode::Char('z'));
+        assert!(draw(&picker, 8).contains(tr(TuiLanguage::En, MessageKey::DialogNoResults)));
+        picker.handle_key(KeyCode::Enter);
+        assert!(selection.borrow().filters.models.contains("model-9"));
+        picker.handle_key(KeyCode::Backspace);
         draw(&picker, 3);
         picker.handle_key(KeyCode::Enter);
         assert!(selection.borrow().filters.models.contains("model-9"));

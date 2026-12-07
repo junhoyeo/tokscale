@@ -249,8 +249,12 @@ impl DialogContent for ClientPickerDialog {
             KeyCode::Enter => self.toggle_selected(),
             KeyCode::Char('/') if !self.searching => self.searching = true,
             KeyCode::Backspace if self.searching => {
+                let previous = self.filtered_indices.get(self.selected).copied();
                 self.filter.pop();
                 self.rebuild_filter();
+                self.selected = previous
+                    .and_then(|idx| self.filtered_indices.iter().position(|&item| item == idx))
+                    .unwrap_or(0);
             }
             KeyCode::Char(c) if self.searching => {
                 self.filter.push(c);
@@ -384,6 +388,28 @@ mod tests {
         assert_eq!(*enabled.borrow(), HashSet::from([codex, command]));
         assert_eq!(picker.filter, "CoD");
         assert!(picker.searching);
+    }
+
+    #[test]
+    fn backspace_preserves_the_highlighted_source_when_matches_expand() {
+        let enabled = Rc::new(RefCell::new(HashSet::from([ClientFilter::Claude])));
+        let mut picker = ClientPickerDialog::new(
+            Rc::clone(&enabled),
+            Rc::new(RefCell::new(false)),
+            TuiLanguage::En,
+        );
+        picker.handle_key(KeyCode::Char('/'));
+        for c in "codex".chars() {
+            picker.handle_key(KeyCode::Char(c));
+        }
+        for _ in 0..5 {
+            picker.handle_key(KeyCode::Backspace);
+        }
+        picker.handle_key(KeyCode::Enter);
+        assert_eq!(
+            *enabled.borrow(),
+            HashSet::from([ClientFilter::Claude, ClientFilter::Codex])
+        );
     }
 
     #[test]
