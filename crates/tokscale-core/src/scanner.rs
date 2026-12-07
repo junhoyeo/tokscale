@@ -940,7 +940,7 @@ fn discover_t3_antigravity_cli_conversation_roots(home_dir: &str) -> Vec<PathBuf
     let mut roots = providers
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path().join("antigravity-acp/conversations"))
+        .map(|entry| join_native_path(&entry.path(), "antigravity-acp/conversations"))
         .filter(|path| path.is_dir())
         .collect::<Vec<_>>();
     roots.sort_unstable();
