@@ -1257,6 +1257,24 @@ define_clients!(
         headless: false,
         parse_local: true,
         submit_default: true
+    },
+    // Factory's managed cloud does not expose raw model tokens. Enterprise
+    // organizations can sync BYOK token totals from Factory's Analytics API;
+    // managed-inference credits are deliberately not converted into tokens.
+    FactoryCloud = 65 => {
+        id: "factory-cloud",
+        display: "Factory Cloud",
+        logo: None,
+        root: PathRoot::Config,
+        relative: "factory-cloud-cache",
+        pattern: "usage*.json",
+        headless: false,
+        parse_local: true,
+        // Excluded from default submissions: Factory Cloud rows are org-wide
+        // UTC day/model aggregates that overlap the same BYOK usage Droid
+        // already logs locally, so a default submit would double-count.
+        // Include explicitly with --client factory-cloud to submit them.
+        submit_default: false
     }
 );
 

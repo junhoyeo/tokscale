@@ -28,6 +28,7 @@ pub mod devin_cloud;
 pub mod droid;
 pub mod dsh;
 pub mod empryo;
+pub mod factory_cloud;
 pub mod freebuff;
 pub mod fx;
 pub mod gemini;
@@ -616,7 +617,8 @@ impl UnifiedMessage {
             multi_call_aggregate: self.gemini_stats_aggregate
                 || (self.client == "grok" && self.message_count > 1)
                 || self.client == "capy"
-                || self.client == "devin-cloud",
+                || self.client == "devin-cloud"
+                || self.client == "factory-cloud",
         }
     }
 

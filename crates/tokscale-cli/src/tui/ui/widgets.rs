@@ -929,6 +929,7 @@ pub fn get_client_color(client: &str) -> Color {
         "qoder" => Color::Rgb(255, 77, 0),   // #FF4D00 Alibaba Qoder orange
         "capy" => Color::Rgb(176, 124, 79),  // #B07C4F capybara brown
         "devin-cloud" => Color::Rgb(148, 163, 184), // #94A3B8 Devin slate
+        "factory-cloud" => Color::Rgb(16, 185, 129), // #10b981 Factory green
         "raven" => Color::Rgb(99, 102, 241),
         _ => Color::Rgb(136, 136, 136), // #888888
     }

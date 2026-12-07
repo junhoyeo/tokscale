@@ -44,6 +44,7 @@ export const SUPPORTED_CLIENT_TYPES = [
   "devin-cli",
   "devin-desktop",
   "devin-cloud",
+  "factory-cloud",
   "senpi",
   "augment",
   "kimchi",

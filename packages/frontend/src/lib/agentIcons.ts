@@ -24,6 +24,7 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   codebuff: "/assets/v2/agents/client-codebuff.webp",
   freebuff: "/assets/v2/agents/client-freebuff.webp",
   droid: "/assets/v2/agents/client-droid.webp",
+  "factory-cloud": "/assets/v2/agents/client-droid.webp",
   openclaw: "/assets/v2/agents/client-openclaw.webp",
   hermes: "/assets/v2/agents/client-hermes.webp",
   pi: "/assets/v2/agents/client-pi.webp",

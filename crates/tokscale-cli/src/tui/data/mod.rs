@@ -2313,6 +2313,7 @@ mod tests {
             "Raven",
             "Empryo",
             "Devin Cloud",
+            "Factory Cloud",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);
@@ -2522,6 +2523,10 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('#'),
             Some(ClientId::DevinCloud)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('$'),
+            Some(ClientId::FactoryCloud)
         );
     }
 
