@@ -7,7 +7,7 @@
 //! history. The API aggregates rows by UTC day and model rather than by session.
 
 use super::UnifiedMessage;
-use crate::{provider_identity, TokenBreakdown};
+use crate::{provider_identity::inferred_provider_from_model_delimited, TokenBreakdown};
 use chrono::{NaiveDate, NaiveTime};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer as _, Serialize};
@@ -55,17 +55,17 @@ struct FactoryCloudUsageCache {
 struct FactoryCloudUsageRow {
     date: Option<String>,
     group_key: Option<String>,
-    #[serde(default, deserialize_with = "lenient_count")]
-    input_tokens: i64,
-    #[serde(default, deserialize_with = "lenient_count")]
-    cache_read_tokens: i64,
-    #[serde(default, deserialize_with = "lenient_count")]
-    cache_write_tokens: i64,
-    #[serde(default, deserialize_with = "lenient_count")]
-    output_tokens: i64,
+    #[serde(default, deserialize_with = "lenient_optional_count")]
+    input_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_optional_count")]
+    cache_read_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_optional_count")]
+    cache_write_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_optional_count")]
+    output_tokens: Option<i64>,
 }
 
-fn lenient_count<'de, D>(deserializer: D) -> Result<i64, D::Error>
+fn lenient_optional_count<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -79,9 +79,8 @@ where
                     .filter(|value| value.is_finite())
                     .map(|value| value.round() as i64)
             })
-            .unwrap_or(0)
-            .max(0),
-        _ => 0,
+            .map(|count| count.max(0)),
+        _ => None,
     })
 }
 
@@ -233,11 +232,22 @@ pub fn parse_factory_cloud_file(path: &Path) -> Vec<UnifiedMessage> {
 }
 
 fn row_to_message(row: &FactoryCloudUsageRow) -> Option<UnifiedMessage> {
+    let (input, output, cache_read, cache_write) = match (
+        row.input_tokens,
+        row.output_tokens,
+        row.cache_read_tokens,
+        row.cache_write_tokens,
+    ) {
+        (Some(input), Some(output), Some(cache_read), Some(cache_write)) => {
+            (input, output, cache_read, cache_write)
+        }
+        _ => return None,
+    };
     let breakdown = TokenBreakdown {
-        input: row.input_tokens,
-        output: row.output_tokens,
-        cache_read: row.cache_read_tokens,
-        cache_write: row.cache_write_tokens,
+        input,
+        output,
+        cache_read,
+        cache_write,
         cache_write_1h: 0,
         reasoning: 0,
     };
@@ -255,7 +265,7 @@ fn row_to_message(row: &FactoryCloudUsageRow) -> Option<UnifiedMessage> {
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty())?;
-    let provider = provider_identity::inferred_provider_from_model(model)
+    let provider = inferred_provider_from_model_delimited(model)
         .unwrap_or(CLIENT_ID)
         .to_string();
     let session_id = format!("factory-cloud-{date}-{model}");
@@ -304,14 +314,35 @@ mod tests {
     }
 
     #[test]
-    fn credit_only_zero_and_dimensionless_rows_are_skipped() {
+    fn credit_only_zero_incomplete_and_dimensionless_rows_are_skipped() {
         let messages = parse_json(
             r#"{"items":[
                 {"date":"2026-11-14","group_key":"claude-opus-4-6","billable_tokens":900000},
                 {"date":"2026-11-14","group_key":"gpt-5","input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0},
-                {"date":"2026-11-14","input_tokens":1,"output_tokens":1}
+                {"date":"2026-11-14","input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1},
+                {"date":"2026-11-14","group_key":"gpt-5","input_tokens":1,"cache_read_tokens":null,"cache_write_tokens":0,"output_tokens":1},
+                {"date":"2026-11-14","group_key":"gpt-5","input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0},
+                {"date":"2026-11-14","group_key":"valid-control","input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1}
             ]}"#,
         );
-        assert!(messages.is_empty());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id.as_ref(), "valid-control");
+    }
+
+    #[test]
+    fn unprefixed_provider_inference_respects_family_boundaries() {
+        for model in ["megpt-1", "groker-1"] {
+            let messages = parse_json(&format!(
+                r#"{{"items":[{{"date":"2026-11-14","group_key":"{model}",
+                    "input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1}}]}}"#
+            ));
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].provider_id.as_ref(), CLIENT_ID, "{model}");
+        }
+        let messages = parse_json(
+            r#"{"items":[{"date":"2026-11-14","group_key":"gpt-5.5",
+                "input_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":1}]}"#,
+        );
+        assert_eq!(messages[0].provider_id.as_ref(), "openai");
     }
 }

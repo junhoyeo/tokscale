@@ -7687,7 +7687,8 @@ fn run_submit_command(
         println!("{}", "  Syncing Factory Cloud usage data...".bright_black());
         let had_factory_cloud_cache = factory_cloud::has_reportable_usage_cache();
         let rt_sync = Runtime::new()?;
-        let sync_result = rt_sync.block_on(factory_cloud::sync_factory_cloud_cache(false));
+        let sync_result =
+            rt_sync.block_on(factory_cloud::sync_factory_cloud_cache(full_history_scan));
         if sync_result.synced {
             println!(
                 "{}",

@@ -145,7 +145,7 @@ async fn factory_cloud_cache_requires_matching_credential_scope() {
     let cache_dir = cache_path.parent().unwrap();
     fs::write(
         cache_dir.join("credentials.json"),
-        serde_json::to_string(&credentials).unwrap(),
+        r#"{"apiKey":"devin_test_key","userIds":["devin@example.com"],"createdAt":"2026-11-14T00:00:00Z"}"#,
     )
     .unwrap();
 

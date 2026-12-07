@@ -2747,6 +2747,10 @@ mod tests {
             crate::tui::client_ui::from_hotkey('"'),
             Some(ClientId::Empryo)
         );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('#'),
+            Some(ClientId::FactoryCloud)
+        );
     }
 
     #[test]
