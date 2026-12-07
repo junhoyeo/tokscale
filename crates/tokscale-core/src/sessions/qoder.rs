@@ -938,8 +938,14 @@ pub fn parse_qoder_file_with_migration_ledger(
                 "model.response.completed" => true,
                 "assistant" => {
                     let message_val = value.get("message");
-                    let has_usage_field = find_non_null_usage(&value, message_val).is_some();
-                    if has_usage_field {
+                    // Only a usable breakdown proves native metering. Qoder's
+                    // own emitter writes scrubbed all-zero usage objects for
+                    // un-metered turns; treating those as usage would exit the
+                    // imported prefix and estimate the imported history.
+                    let has_usable_usage = find_non_null_usage(&value, message_val)
+                        .and_then(extract_usage_breakdown)
+                        .is_some();
+                    if has_usable_usage {
                         true
                     } else if record.emitted_line_count > 0 {
                         // When the ledger recorded an emitted message-line count,
@@ -2131,5 +2137,49 @@ mod tests {
                 "unrelated-stem",
             )
             .is_some());
+    }
+
+    #[test]
+    fn test_qoder_imported_prefix_all_zero_usage_does_not_exit_prefix() {
+        // A scrubbed all-zero usage object (the shape Qoder's own emitter
+        // writes for un-metered turns) carries no real usage. It must not
+        // exit the imported prefix, or the row itself and every row after it
+        // would be estimated from the accumulated imported content chars.
+        let dir = TempDir::new().unwrap();
+        let imported_at_ms: i64 = 1_795_564_800_000; // 2026-11-25T00:00:00Z
+
+        let mut ledger = QoderMigrationLedger::default();
+        ledger.record_row(
+            Some("codex"),
+            Some("sess-zero-usage"),
+            None,
+            imported_at_ms,
+            Some("imported"),
+            4,
+        );
+
+        let path = dir.path().join("sess-zero-usage.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","uuid":"zu1","sessionId":"sess-zero-usage","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"user","content":"imported prompt"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"za1","sessionId":"sess-zero-usage","timestamp":"2026-11-20T10:00:01.000Z","message":{"id":"msg_z_imp1","role":"assistant","model":"auto","content":[{"type":"text","text":"imported 1"}]}}"#, "\n",
+                r#"{"type":"assistant","uuid":"za2","sessionId":"sess-zero-usage","timestamp":"2026-11-20T10:00:02.000Z","message":{"id":"msg_z_imp2","role":"assistant","model":"auto","content":[{"type":"text","text":"scrubbed mid-prefix"}],"usage":{"input_tokens":0,"output_tokens":0,"credits":1.25,"billable":true}}}"#, "\n",
+                r#"{"type":"assistant","uuid":"za3","sessionId":"sess-zero-usage","timestamp":"2026-11-20T10:00:03.000Z","message":{"id":"msg_z_imp3","role":"assistant","model":"auto","content":[{"type":"text","text":"imported after scrubbed"}]}}"#, "\n",
+                r#"{"type":"user","uuid":"zn1","sessionId":"sess-zero-usage","timestamp":"2026-11-25T10:00:00.000Z","message":{"role":"user","content":"native question"}}"#, "\n",
+                r#"{"type":"assistant","uuid":"zn2","sessionId":"sess-zero-usage","timestamp":"2026-11-25T10:00:02.000Z","message":{"id":"msg_z_nat","role":"assistant","model":"qwen3.8-max","content":[{"type":"text","text":"native reply"}],"usage":{"input_tokens":30,"output_tokens":5}}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let msgs = parse_qoder_file_with_migration_ledger(&path, &ledger);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "only the native turn may be counted: {msgs:?}"
+        );
+        assert_eq!(msgs[0].dedup_key.as_deref(), Some("qoder:msg:msg_z_nat"));
+        assert_eq!(msgs[0].tokens.input, 30);
+        assert_eq!(msgs[0].tokens.output, 5);
     }
 }
