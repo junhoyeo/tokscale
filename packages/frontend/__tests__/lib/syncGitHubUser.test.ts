@@ -59,6 +59,7 @@ vi.mock("@/lib/db", () => ({
     githubId: "users.githubId",
     username: "users.username",
     displayName: "users.displayName",
+    displayNameCustom: "users.displayNameCustom",
     avatarUrl: "users.avatarUrl",
     email: "users.email",
     updatedAt: "users.updatedAt",
@@ -81,6 +82,7 @@ import {
   parseGitHubAvatarOwnerId,
   probeGitHubUsernameOwnership,
   rewriteReturnToForRenamedUser,
+  upsertGitHubUserProfile,
 } from "../../src/lib/auth/syncGitHubUser";
 
 beforeEach(() => {
@@ -321,6 +323,152 @@ describe("syncGitHubUser helpers", () => {
         now.getTime() -
           (GITHUB_PROFILE_SYNC_TTL_MS - GITHUB_PROFILE_RETRY_COOLDOWN_MS),
       ),
+    });
+  });
+
+  it("preserves custom displayName on GitHub login/sync while still syncing username and avatar", async () => {
+    const existingRow = {
+      id: "user-1",
+      githubId: 181460144,
+      username: "OldHandle",
+      displayName: "My Custom Name",
+      displayNameCustom: true,
+      avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=3",
+      email: "old@example.com",
+    };
+
+    const selectOrderBy = vi.fn(async () => [existingRow]);
+    const selectWhere = vi.fn(() => ({ orderBy: selectOrderBy }));
+    const selectFrom = vi.fn(() => ({ where: selectWhere }));
+    mockState.db.select.mockImplementation(() => ({ from: selectFrom }));
+
+    const txUpdateSets: Array<Record<string, unknown>> = [];
+    mockState.db.transaction.mockImplementation(
+      async (callback: (tx: unknown) => Promise<unknown>) => {
+        const tx = {
+          select: vi.fn(() => ({
+            from: vi.fn(() => ({
+              where: vi.fn(() => ({
+                orderBy: vi.fn(() => ({
+                  for: vi.fn(async () => [existingRow]),
+                })),
+              })),
+            })),
+          })),
+          delete: vi.fn(() => ({
+            where: vi.fn(() => ({
+              returning: vi.fn(async () => []),
+            })),
+          })),
+          update: vi.fn(() => ({
+            set: vi.fn((values: Record<string, unknown>) => {
+              txUpdateSets.push(values);
+              return { where: vi.fn(async () => undefined) };
+            }),
+          })),
+          insert: vi.fn(() => ({
+            values: vi.fn(() => ({
+              onConflictDoUpdate: vi.fn(async () => undefined),
+            })),
+          })),
+        };
+        return callback(tx);
+      },
+    );
+
+    const now = new Date("2026-12-07T00:00:00.000Z");
+    const result = await upsertGitHubUserProfile(
+      {
+        githubId: 181460144,
+        login: "NewHandle",
+        displayName: "GitHub Name",
+        avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=4",
+        email: "new@example.com",
+      },
+      { now },
+    );
+
+    expect(result.user).toEqual({
+      id: "user-1",
+      githubId: 181460144,
+      username: "NewHandle",
+      displayName: "My Custom Name",
+      displayNameCustom: true,
+      avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=4",
+      email: "new@example.com",
+    });
+    expect(txUpdateSets[0]).toMatchObject({
+      username: "NewHandle",
+      displayName: "My Custom Name",
+      avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=4",
+      email: "new@example.com",
+      updatedAt: now,
+    });
+  });
+
+  it("updates displayName from GitHub when displayNameCustom is false", async () => {
+    const existingRow = {
+      id: "user-1",
+      githubId: 181460144,
+      username: "Alice",
+      displayName: "Old GitHub Name",
+      displayNameCustom: false,
+      avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=4",
+      email: "alice@example.com",
+    };
+
+    mockState.db.select.mockImplementation(() => ({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({
+          orderBy: vi.fn(async () => [existingRow]),
+        })),
+      })),
+    }));
+
+    const txUpdateSets: Array<Record<string, unknown>> = [];
+    mockState.db.transaction.mockImplementation(
+      async (callback: (tx: unknown) => Promise<unknown>) => {
+        const tx = {
+          select: vi.fn(() => ({
+            from: vi.fn(() => ({
+              where: vi.fn(() => ({
+                orderBy: vi.fn(() => ({
+                  for: vi.fn(async () => [existingRow]),
+                })),
+              })),
+            })),
+          })),
+          delete: vi.fn(() => ({
+            where: vi.fn(() => ({
+              returning: vi.fn(async () => []),
+            })),
+          })),
+          update: vi.fn(() => ({
+            set: vi.fn((values: Record<string, unknown>) => {
+              txUpdateSets.push(values);
+              return { where: vi.fn(async () => undefined) };
+            }),
+          })),
+        };
+        return callback(tx);
+      },
+    );
+
+    const now = new Date("2026-12-07T00:00:00.000Z");
+    const result = await upsertGitHubUserProfile(
+      {
+        githubId: 181460144,
+        login: "Alice",
+        displayName: "Updated GitHub Name",
+        avatarUrl: "https://avatars.githubusercontent.com/u/181460144?v=4",
+      },
+      { now },
+    );
+
+    expect(result.user.displayName).toBe("Updated GitHub Name");
+    expect(result.user.displayNameCustom).toBe(false);
+    expect(txUpdateSets[0]).toMatchObject({
+      displayName: "Updated GitHub Name",
     });
   });
 });
