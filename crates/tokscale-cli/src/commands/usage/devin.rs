@@ -47,13 +47,26 @@ fn env_credentials() -> Option<DevinCredentials> {
 
 fn cli_credentials_path() -> Option<PathBuf> {
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        return Some(PathBuf::from(data_home).join("devin/credentials.toml"));
+        return Some(
+            PathBuf::from(data_home)
+                .join("devin")
+                .join("credentials.toml"),
+        );
     }
     #[cfg(target_os = "windows")]
     if let Some(app_data) = std::env::var_os("APPDATA") {
-        return Some(PathBuf::from(app_data).join("devin/credentials.toml"));
+        return Some(
+            PathBuf::from(app_data)
+                .join("devin")
+                .join("credentials.toml"),
+        );
     }
-    crate::paths::home_dir().map(|home| home.join(".local/share/devin/credentials.toml"))
+    crate::paths::home_dir().map(|home| {
+        home.join(".local")
+            .join("share")
+            .join("devin")
+            .join("credentials.toml")
+    })
 }
 
 fn cli_credentials() -> Result<Option<DevinCredentials>> {
