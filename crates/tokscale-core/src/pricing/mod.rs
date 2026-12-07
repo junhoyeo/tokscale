@@ -495,7 +495,7 @@ impl PricingService {
             Ok(data) => data,
             Err(error) => {
                 let cached = cached();
-                eprintln!(
+                crate::tui_signal::emit_or_defer_stderr(format!(
                     "[tokscale] Warning: {} pricing fetch failed ({}); {}",
                     label,
                     error,
@@ -504,7 +504,7 @@ impl PricingService {
                     } else {
                         "continuing with the remaining pricing sources"
                     }
-                );
+                ));
                 cached.unwrap_or_default()
             }
         }

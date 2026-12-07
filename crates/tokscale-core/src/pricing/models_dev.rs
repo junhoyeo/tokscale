@@ -120,11 +120,11 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
     }
     if use_disk_cache {
         if let Err(e) = cache::save_cache(CACHE_FILENAME, &data) {
-            eprintln!(
+            crate::tui_signal::emit_or_defer_stderr(format!(
                 "[tokscale] Warning: Failed to cache models.dev pricing at {}: {}",
                 cache::get_cache_path(CACHE_FILENAME).display(),
                 e
-            );
+            ));
         }
     }
     Ok(data)
