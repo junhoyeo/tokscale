@@ -1583,6 +1583,36 @@ pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<Uni
     // bucket and the call count add back to the same aggregate. Retain every
     // unmatched legacy row so a partially migrated session cannot lose history.
     let mut covered_turn_aggregates = unified_turn_coverage(&messages);
+    let mut covered_agent_host_turns: HashSet<(crate::sessions::SharedStr, String)> =
+        HashSet::new();
+    let mut agent_host_turn_groups: HashMap<
+        (crate::sessions::SharedStr, String),
+        (TokenBreakdown, usize, usize),
+    > = HashMap::new();
+    for message in messages
+        .iter()
+        .filter(|message| is_agent_host_usage_message(message))
+    {
+        if let Some(turn_key) = agent_host_turn_key(message) {
+            let entry = agent_host_turn_groups
+                .entry((message.session_id.clone(), turn_key.to_string()))
+                .or_insert_with(|| (TokenBreakdown::default(), 0, 0));
+            add_token_breakdown(&mut entry.0, &message.tokens);
+            entry.1 = entry
+                .1
+                .saturating_add(message.message_count.max(0) as usize);
+            entry.2 += 1;
+        }
+    }
+    for ((session_id, turn_key), (tokens, calls, row_count)) in agent_host_turn_groups {
+        if row_count > 1 && calls > 1 {
+            let key = aggregate_coverage_key(&session_id, &tokens, calls);
+            if consume_count(&mut covered_turn_aggregates, &key) {
+                covered_agent_host_turns.insert((session_id, turn_key));
+            }
+        }
+    }
+
     let mut covered_activity = HashMap::new();
     let mut covered_fallback_timestamps = HashMap::new();
     for message in messages
@@ -1612,6 +1642,14 @@ pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<Uni
             selected.push(message);
             continue;
         }
+        if is_agent_host_usage_message(&message)
+            && agent_host_turn_key(&message).is_some_and(|turn_key| {
+                covered_agent_host_turns
+                    .contains(&(message.session_id.clone(), turn_key.to_string()))
+            })
+        {
+            continue;
+        }
 
         let aggregate_key = aggregate_coverage_key(
             &message.session_id,
@@ -1619,41 +1657,19 @@ pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<Uni
             message.message_count.max(0) as usize,
         );
         let aggregate_covered = message.message_count > 1
-            && covered_turn_aggregates
-                .get_mut(&aggregate_key)
-                .is_some_and(|count| {
-                    if *count == 0 {
-                        false
-                    } else {
-                        *count -= 1;
-                        true
-                    }
-                });
+            && consume_count(&mut covered_turn_aggregates, &aggregate_key);
         let key = (
             message.session_id.clone(),
             message.timestamp,
             message.tokens.total(),
         );
         let covered = aggregate_covered
-            || covered_activity.get_mut(&key).is_some_and(|count| {
-                if *count == 0 {
-                    false
-                } else {
-                    *count -= 1;
-                    true
-                }
-            })
+            || consume_count(&mut covered_activity, &key)
             || (is_legacy_fallback_message(&message)
-                && covered_fallback_timestamps
-                    .get_mut(&(message.session_id.clone(), message.timestamp))
-                    .is_some_and(|count| {
-                        if *count == 0 {
-                            false
-                        } else {
-                            *count -= 1;
-                            true
-                        }
-                    }));
+                && consume_count(
+                    &mut covered_fallback_timestamps,
+                    &(message.session_id.clone(), message.timestamp),
+                ));
         if !covered {
             selected.push(message);
         }
@@ -1673,31 +1689,95 @@ fn consume_count<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize>, key: &
     })
 }
 
+fn agent_host_turn_key(message: &UnifiedMessage) -> Option<&str> {
+    message
+        .dedup_key
+        .as_deref()?
+        .strip_prefix(AGENT_HOST_USAGE_DEDUP_PREFIX)?
+        .strip_prefix(message.session_id.as_str())?
+        .strip_prefix(":turn:")?
+        .strip_suffix(message.model_id.as_str())?
+        .strip_suffix(':')
+}
+
+fn models_compatible(left: &str, right: &str) -> bool {
+    left == right || left == UNKNOWN_MODEL || right == UNKNOWN_MODEL
+}
+
+fn consume_compatible_model(
+    slots: &mut HashMap<(GrokAggregateCoverageKey, i64), Vec<crate::sessions::SharedStr>>,
+    key: &(GrokAggregateCoverageKey, i64),
+    model_id: &str,
+) -> bool {
+    let Some(models) = slots.get_mut(key) else {
+        return false;
+    };
+    if let Some(pos) = models.iter().position(|m| models_compatible(m, model_id)) {
+        models.swap_remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
 fn deduplicate_legacy_against_agent_host(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
     if !messages.iter().any(is_agent_host_usage_message) {
         return messages;
     }
 
-    let mut covered_aggregates = HashMap::new();
-    let mut covered_activity = HashMap::new();
-    let mut covered_timestamps = HashMap::new();
+    let mut covered_aggregates: HashMap<GrokAggregateCoverageKey, usize> = HashMap::new();
+    let mut covered_single_calls: HashMap<
+        (GrokAggregateCoverageKey, i64),
+        Vec<crate::sessions::SharedStr>,
+    > = HashMap::new();
+    let mut covered_timestamps: HashMap<(crate::sessions::SharedStr, i64), usize> = HashMap::new();
+    let mut turn_groups: HashMap<
+        (crate::sessions::SharedStr, String),
+        (TokenBreakdown, usize, i64, usize),
+    > = HashMap::new();
+
     for msg in messages.iter().filter(|m| is_agent_host_usage_message(m)) {
+        let calls = msg.message_count.max(0) as usize;
+        let agg = aggregate_coverage_key(&msg.session_id, &msg.tokens, calls);
         if msg.message_count > 1 {
-            *covered_aggregates
-                .entry(aggregate_coverage_key(
-                    &msg.session_id,
-                    &msg.tokens,
-                    msg.message_count as usize,
-                ))
-                .or_insert(0usize) += 1;
+            *covered_aggregates.entry(agg).or_insert(0) += 1;
         } else {
-            *covered_activity
-                .entry((msg.session_id.clone(), msg.timestamp, msg.tokens.total()))
-                .or_insert(0usize) += 1;
+            covered_single_calls
+                .entry((agg, msg.timestamp))
+                .or_default()
+                .push(msg.model_id.clone());
         }
         *covered_timestamps
             .entry((msg.session_id.clone(), msg.timestamp))
-            .or_insert(0usize) += 1;
+            .or_insert(0) += 1;
+
+        if let Some(turn_key) = agent_host_turn_key(msg) {
+            let group = turn_groups
+                .entry((msg.session_id.clone(), turn_key.to_string()))
+                .or_insert_with(|| (TokenBreakdown::default(), 0, msg.timestamp, 0));
+            add_token_breakdown(&mut group.0, &msg.tokens);
+            group.1 = group.1.saturating_add(calls);
+            group.2 = group.2.max(msg.timestamp);
+            group.3 += 1;
+        }
+    }
+
+    // Multi-model agent-host turns emit one row per model; also register the
+    // combined per-turn aggregate so an aggregate legacy turn_completed row
+    // collapses instead of double-counting.
+    for ((session_id, _), (tokens, calls, timestamp, row_count)) in turn_groups {
+        if row_count <= 1 {
+            continue;
+        }
+        let agg = aggregate_coverage_key(&session_id, &tokens, calls);
+        if calls > 1 {
+            *covered_aggregates.entry(agg).or_insert(0) += 1;
+        } else {
+            covered_single_calls
+                .entry((agg, timestamp))
+                .or_default()
+                .push(UNKNOWN_MODEL.to_string().into());
+        }
     }
 
     messages
@@ -1706,19 +1786,15 @@ fn deduplicate_legacy_against_agent_host(messages: Vec<UnifiedMessage>) -> Vec<U
             if is_unified_log_message(msg) || is_agent_host_usage_message(msg) {
                 return true;
             }
+            let calls = msg.message_count.max(0) as usize;
+            let agg = aggregate_coverage_key(&msg.session_id, &msg.tokens, calls);
             let covered = if msg.message_count > 1 {
-                consume_count(
-                    &mut covered_aggregates,
-                    &aggregate_coverage_key(
-                        &msg.session_id,
-                        &msg.tokens,
-                        msg.message_count as usize,
-                    ),
-                )
+                consume_count(&mut covered_aggregates, &agg)
             } else {
-                consume_count(
-                    &mut covered_activity,
-                    &(msg.session_id.clone(), msg.timestamp, msg.tokens.total()),
+                consume_compatible_model(
+                    &mut covered_single_calls,
+                    &(agg, msg.timestamp),
+                    &msg.model_id,
                 )
             } || (is_legacy_fallback_message(msg)
                 && consume_count(
@@ -1748,7 +1824,10 @@ fn is_legacy_fallback_message(message: &UnifiedMessage) -> bool {
     let Some(key) = message.dedup_key.as_deref() else {
         return false;
     };
-    key.starts_with("grok:") && !key.contains(":usage:") && !key.ends_with(":signals")
+    key.starts_with("grok:")
+        && !key.contains(":usage:")
+        && !key.contains(":prompt:")
+        && !key.ends_with(":signals")
 }
 
 fn unified_log_process_start_pid(value: &Value) -> Option<i64> {
@@ -3261,13 +3340,14 @@ mod tests {
         assert_eq!(first.session_id, "128d6723-a0d4-45cf-9a43-a9c2585ed99e");
         assert_eq!(first.message_count, 6);
         assert_eq!(
-            (
-                first.tokens.input,
-                first.tokens.cache_read,
-                first.tokens.output,
-                first.tokens.reasoning
-            ),
-            (64_509, 223_744, 1_208, 2_457)
+            first.tokens,
+            TokenBreakdown {
+                input: 64_509,
+                output: 1_208,
+                cache_read: 223_744,
+                reasoning: 2_457,
+                ..Default::default()
+            }
         );
         assert_eq!(first.workspace_key.as_deref(), Some("/tmp/example-project"));
         assert_eq!(first.workspace_label.as_deref(), Some("example-project"));
@@ -3275,13 +3355,14 @@ mod tests {
         let second = &messages[1];
         assert_eq!(second.message_count, 1);
         assert_eq!(
-            (
-                second.tokens.input,
-                second.tokens.cache_read,
-                second.tokens.output,
-                second.tokens.reasoning
-            ),
-            (1_201, 66_560, 135, 272)
+            second.tokens,
+            TokenBreakdown {
+                input: 1_201,
+                output: 135,
+                cache_read: 66_560,
+                reasoning: 272,
+                ..Default::default()
+            }
         );
         assert!(second.timestamp > first.timestamp);
     }
@@ -3301,13 +3382,14 @@ mod tests {
         let m45 = messages.iter().find(|m| m.model_id == "grok-4.5").unwrap();
         assert_eq!(m45.message_count, 1);
         assert_eq!(
-            (
-                m45.tokens.input,
-                m45.tokens.cache_read,
-                m45.tokens.output,
-                m45.tokens.reasoning
-            ),
-            (80, 20, 8, 2)
+            m45.tokens,
+            TokenBreakdown {
+                input: 80,
+                output: 8,
+                cache_read: 20,
+                reasoning: 2,
+                ..Default::default()
+            }
         );
         assert_eq!(m45.cost_source, CostSource::ProviderReported);
         assert!((m45.cost - 0.25).abs() < 1e-9);
@@ -3315,13 +3397,14 @@ mod tests {
         let m47 = messages.iter().find(|m| m.model_id == "grok-4.7").unwrap();
         assert_eq!(m47.message_count, 2);
         assert_eq!(
-            (
-                m47.tokens.input,
-                m47.tokens.cache_read,
-                m47.tokens.output,
-                m47.tokens.reasoning
-            ),
-            (120, 80, 22, 8)
+            m47.tokens,
+            TokenBreakdown {
+                input: 120,
+                output: 22,
+                cache_read: 80,
+                reasoning: 8,
+                ..Default::default()
+            }
         );
         assert_eq!(m47.cost_source, CostSource::ProviderReported);
         assert!((m47.cost - 0.5).abs() < 1e-9);
@@ -3341,13 +3424,14 @@ mod tests {
         assert_eq!(messages[0].model_id, "grok-4.7");
         assert_eq!(messages[0].message_count, 4);
         assert_eq!(
-            (
-                messages[0].tokens.input,
-                messages[0].tokens.cache_read,
-                messages[0].tokens.output,
-                messages[0].tokens.reasoning
-            ),
-            (400, 600, 60, 40)
+            messages[0].tokens,
+            TokenBreakdown {
+                input: 400,
+                output: 60,
+                cache_read: 600,
+                reasoning: 40,
+                ..Default::default()
+            }
         );
 
         let (_temp_gap, gap_path) = write_agent_host_fixture(
@@ -3361,13 +3445,14 @@ mod tests {
         assert_eq!(gap_messages.len(), 2);
         assert_eq!(gap_messages[0].tokens.total(), 440);
         assert_eq!(
-            (
-                gap_messages[1].tokens.input,
-                gap_messages[1].tokens.cache_read,
-                gap_messages[1].tokens.output,
-                gap_messages[1].tokens.reasoning
-            ),
-            (300, 300, 50, 10)
+            gap_messages[1].tokens,
+            TokenBreakdown {
+                input: 300,
+                output: 50,
+                cache_read: 300,
+                reasoning: 10,
+                ..Default::default()
+            }
         );
         assert_eq!(gap_messages[1].message_count, 2);
         assert_eq!(gap_messages[1].timestamp, gap_messages[0].timestamp);
@@ -3380,30 +3465,67 @@ mod tests {
     }
 
     #[test]
-    fn prefer_unified_log_messages_deduplicates_legacy_updates_against_agent_host() {
+    fn prefer_unified_log_messages_deduplicates_multi_model_and_single_call_turns() {
         let (_temp_ah, usage_path) = write_agent_host_fixture(
             "session-1",
-            r#"{"sessionId":"session-1","updatedAt":"2026-12-04T13:28:36Z","session":{"inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:28:36Z","turnId":"t1","inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2,"primaryModelId":"grok-4.7"}]}"#,
+            r#"{"sessionId":"session-1","updatedAt":"2026-12-04T13:28:36Z","session":{"inputTokens":400,"outputTokens":50,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":450,"modelCalls":4,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:28:36Z","turnId":"t-multi","inputTokens":300,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":340,"modelCalls":3,"primaryModelId":"grok-4.7","modelUsage":{"grok-4.7":{"inputTokens":200,"outputTokens":30,"cachedReadTokens":80,"reasoningTokens":8,"totalTokens":230,"modelCalls":2},"grok-4.5":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"reasoningTokens":2,"totalTokens":110,"modelCalls":1}}},{"turnNumber":2,"endedAt":"2026-12-04T13:30:00Z","turnId":"t-single","inputTokens":100,"outputTokens":10,"cachedReadTokens":0,"reasoningTokens":0,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
             None,
             None,
         );
+        // Legacy updates contain: (1) an aggregate duplicate of the multi-model turn,
+        // (2) an exact duplicate of the single-call turn, and (3) a distinct single-call
+        // turn at the same timestamp and total (110) with a different breakdown/model.
         let (_temp_legacy, updates_path) = write_fixture(
             concat!(
-                r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","promptId":"older","usage":{"inputTokens":50,"outputTokens":0,"totalTokens":50,"modelCalls":1,"modelUsage":{"grok-4.7":{"inputTokens":50,"outputTokens":0,"totalTokens":50,"modelCalls":1}}}},"_meta":{"agentTimestampMs":1700000000000,"modelId":"grok-4.7"}}}"#,
+                r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","promptId":"dup-multi","usage":{"inputTokens":300,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":340,"modelCalls":3}},"_meta":{"agentTimestampMs":1796390916000,"modelId":"grok-4.7"}}}"#,
                 "\n",
-                r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","promptId":"dup","usage":{"inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2,"modelUsage":{"grok-4.7":{"inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2}}}},"_meta":{"agentTimestampMs":1796390916000,"modelId":"grok-4.7"}}}"#,
+                r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","promptId":"dup-single","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1}},"_meta":{"agentTimestampMs":1796391000000,"modelId":"grok-4.7"}}}"#,
+                "\n",
+                r#"{"method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"turn_completed","promptId":"distinct-same-total","usage":{"inputTokens":90,"outputTokens":20,"totalTokens":110,"modelCalls":1}},"_meta":{"agentTimestampMs":1796391000000,"modelId":"grok-4.5"}}}"#,
             ),
             None,
             None,
         );
 
+        let ah_msgs = parse_grok_file(&usage_path);
         let mut combined = parse_grok_file(&updates_path);
-        combined.extend(parse_grok_file(&usage_path));
-        let selected = prefer_unified_log_messages(combined);
+        combined.extend(ah_msgs.clone());
+        let without_unified = prefer_unified_log_messages(combined);
 
-        assert_eq!(selected.len(), 2);
-        assert_eq!(selected.iter().map(|m| m.tokens.total()).sum::<i64>(), 440);
-        assert_eq!(selected.iter().map(|m| m.message_count).sum::<i32>(), 3);
+        // Both duplicates collapse; distinct legacy turn (110) + agent-host turns (340 + 110) remain.
+        assert_eq!(without_unified.len(), 4);
+        assert_eq!(
+            without_unified
+                .iter()
+                .map(|m| m.tokens.total())
+                .sum::<i64>(),
+            560
+        );
+        assert_eq!(
+            without_unified.iter().map(|m| m.message_count).sum::<i32>(),
+            5
+        );
+
+        // When unified.jsonl covers the 3-call multi-model turn, both agent-host model rows
+        // for that turn collapse in favor of unified.jsonl while the uncovered single-call stays.
+        let (_temp_u, unified_path) = write_unified_fixture(concat!(
+            r#"{"ts":"2026-12-04T13:28:34Z","pid":7,"sid":"session-1","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"cached_prompt_tokens":20,"completion_tokens":10,"reasoning_tokens":2}}"#,
+            "\n",
+            r#"{"ts":"2026-12-04T13:28:35Z","pid":7,"sid":"session-1","msg":"shell.turn.inference_done","ctx":{"loop_index":2,"prompt_tokens":100,"cached_prompt_tokens":40,"completion_tokens":15,"reasoning_tokens":4}}"#,
+            "\n",
+            r#"{"ts":"2026-12-04T13:28:36Z","pid":7,"sid":"session-1","msg":"shell.turn.inference_done","ctx":{"loop_index":3,"prompt_tokens":100,"cached_prompt_tokens":40,"completion_tokens":15,"reasoning_tokens":4}}"#,
+        ));
+        let mut with_unified_in = ah_msgs;
+        with_unified_in.extend(parse_grok_file(&unified_path));
+        let with_unified = prefer_unified_log_messages(with_unified_in);
+
+        // 3 unified calls (340 tokens) + 1 uncovered agent-host turn (110 tokens) = 450 tokens, 4 calls.
+        assert_eq!(with_unified.len(), 4);
+        assert_eq!(
+            with_unified.iter().map(|m| m.tokens.total()).sum::<i64>(),
+            450
+        );
+        assert_eq!(with_unified.iter().map(|m| m.message_count).sum::<i32>(), 4);
     }
 
     #[test]
