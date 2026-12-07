@@ -106,11 +106,7 @@ fn credentials() -> Result<Option<DevinCredentials>> {
 }
 
 pub fn has_credentials() -> bool {
-    env_credentials().is_some()
-        || cli_credentials_path().is_some_and(|path| match std::fs::metadata(path) {
-            Ok(metadata) => metadata.is_file(),
-            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-        })
+    env_credentials().is_some() || !matches!(cli_credentials(), Ok(None))
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
@@ -366,6 +362,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn valid_cli_credentials_without_windsurf_key_are_ignored() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let devin_dir = temp.path().join("devin");
+        std::fs::create_dir_all(&devin_dir).unwrap();
+        std::fs::write(
+            devin_dir.join("credentials.toml"),
+            "created_at = \"2026-01-01T00:00:00Z\"",
+        )
+        .unwrap();
+        let _xdg = EnvVarGuard::set_path("XDG_DATA_HOME", temp.path());
+        let _api_key = EnvVarGuard::remove("DEVIN_API_KEY");
+        let _windsurf_key = EnvVarGuard::remove("DEVIN_WINDSURF_API_KEY");
+
+        assert!(matches!(cli_credentials(), Ok(None)));
+        assert!(!has_credentials());
     }
 
     #[test]
