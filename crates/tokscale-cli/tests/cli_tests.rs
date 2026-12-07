@@ -2297,11 +2297,11 @@ fn test_tui_command_help() {
 #[test]
 fn test_headless_command_help() {
     let mut cmd = cargo_bin_cmd!("tokscale");
-    cmd.arg("headless")
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Capture subprocess output"));
+    cmd.arg("headless").arg("--help").assert().success().stdout(
+        predicate::str::contains("Capture subprocess output").and(predicate::str::contains(
+            "put -- before a leading flag both Tokscale and the source accept",
+        )),
+    );
 }
 
 #[test]
