@@ -187,7 +187,14 @@ fn window_start(rows: &[HourlyRow<'_>], start: usize, selected: usize, height: u
     }
     let selected = selected.min(rows.len() - 1);
     let mut start = start.min(selected).max(selected.saturating_sub(height - 1));
-    while visible_end(rows, start, height) <= selected {
+    // When an expanded parent is highlighted, keep its first source in view
+    // too, as long as the parent and its date separator still fit.
+    let first_child = rows[selected].source.is_none()
+        && rows
+            .get(selected + 1)
+            .is_some_and(|row| row.source.is_some());
+    let last_to_show = selected + usize::from(first_child);
+    while start < selected && visible_end(rows, start, height) <= last_to_show {
         start += 1;
     }
     if visible_end(rows, start, height) == rows.len() {
@@ -513,7 +520,6 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let data_rows_shown = data_idx - start;
     app.selected_index = selected_index;
     app.scroll_offset = scroll_offset;
-    app.hourly_page_full = lines_used == visible_height;
     app.set_max_visible_items(data_rows_shown.max(1));
     for (rect, row) in click_rows {
         app.add_click_area(rect, ClickAction::HourlyRow(row));
@@ -813,6 +819,44 @@ mod tests {
             body.contains("23:00"),
             "selected row (05/28 23:00) must stay visible in a one-line viewport\n{body}"
         );
+    }
+
+    #[test]
+    fn expanding_the_last_visible_hour_shows_its_first_source_across_a_day_boundary() {
+        use crate::tui::data::HourlySourceUsage;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = make_app(120);
+        app.data.hourly.remove(2); // Two hours on each side of the date boundary.
+        let parent = &mut app.data.hourly[2];
+        parent.source_breakdown.insert(
+            "claude".to_string(),
+            HourlySourceUsage {
+                cost: parent.cost,
+                ..HourlySourceUsage::default()
+            },
+        );
+        let date = parent.datetime;
+        let key = |app: &mut App, key| {
+            app.handle_key_event(KeyEvent::new(key, KeyModifiers::NONE));
+        };
+        render_lines(&mut app, 120, 7);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_index, 2);
+        key(&mut app, KeyCode::Enter);
+        let lines = render_lines(&mut app, 120, 7);
+        assert_eq!(app.expanded_hour, Some(date));
+        assert_eq!(app.selected_index, 2);
+        assert!(lines.iter().any(|line| line.contains("23:00")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("  >") && line.contains("claude")));
+
+        // Only one data row fits here, so keep the selected parent visible.
+        assert!(render_lines(&mut app, 120, 4)
+            .iter()
+            .any(|line| line.contains("23:00")));
     }
 
     #[test]

@@ -431,7 +431,6 @@ pub struct App {
 
     pub hourly_view_mode: HourlyViewMode,
     pub(crate) expanded_hour: Option<NaiveDateTime>,
-    pub(crate) hourly_page_full: bool,
     saved_hourly_viewport: HourlyViewport,
     last_hour_click: Option<(NaiveDateTime, Instant)>,
 
@@ -614,7 +613,6 @@ impl App {
             dialog_needs_save_language,
             hourly_view_mode: HourlyViewMode::default(),
             expanded_hour: None,
-            hourly_page_full: false,
             saved_hourly_viewport: HourlyViewport::default(),
             last_hour_click: None,
             roll_up_subagents: false,
@@ -1954,13 +1952,6 @@ impl App {
         let date = hour.datetime;
         let expanded = (self.expanded_hour != Some(date)).then_some(date);
         self.set_expanded_hour(expanded);
-        if expanded.is_some()
-            && self.hourly_page_full
-            && self.max_visible_items > 1
-            && self.selected_index + 1 == self.scroll_offset + self.max_visible_items
-        {
-            self.scroll_offset += 1;
-        }
     }
 
     fn set_expanded_hour(&mut self, expanded: Option<NaiveDateTime>) {
