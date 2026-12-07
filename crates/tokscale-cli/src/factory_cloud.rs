@@ -115,6 +115,33 @@ fn lock_usage_cache() -> Result<fs::File> {
     Ok(lock)
 }
 
+/// After a failed sync, reports skip the automatic refresh for this long so
+/// a failing endpoint does not add a 30-second stall to every report.
+const SYNC_RETRY_COOLDOWN_MINUTES: i64 = 30;
+
+fn sync_failure_marker_path() -> PathBuf {
+    get_factory_cloud_cache_dir().join("sync-failed-at")
+}
+
+fn record_sync_failure(now: chrono::DateTime<chrono::Utc>) {
+    if ensure_cache_dir().is_ok() {
+        let _ = fs::write(sync_failure_marker_path(), now.to_rfc3339());
+    }
+}
+
+fn clear_sync_failure() {
+    let _ = fs::remove_file(sync_failure_marker_path());
+}
+
+/// `Some` while the last recorded failure is inside the retry cooldown.
+fn recent_sync_failure(now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let content = fs::read_to_string(sync_failure_marker_path()).ok()?;
+    let failure = chrono::DateTime::parse_from_rfc3339(content.trim()).ok()?;
+    let elapsed = now.signed_duration_since(failure);
+    (elapsed < chrono::Duration::minutes(SYNC_RETRY_COOLDOWN_MINUTES))
+        .then(|| failure.to_rfc3339())
+}
+
 fn env_api_key() -> Option<String> {
     std::env::var(FACTORY_API_KEY_ENV)
         .ok()
@@ -347,6 +374,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             let token_rows = cache_token_rows(&cache.items);
             let billing_strategy = cache.billing_strategy.clone();
             if let Err(error) = write_result {
+                record_sync_failure(chrono::Utc::now());
                 return SyncFactoryCloudResult {
                     synced: false,
                     rows,
@@ -355,6 +383,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
                     error: Some(format!("Failed to write Factory Cloud cache: {error}")),
                 };
             }
+            clear_sync_failure();
             SyncFactoryCloudResult {
                 synced: true,
                 rows,
@@ -363,13 +392,16 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
                 error: None,
             }
         }
-        Err(error) => SyncFactoryCloudResult {
-            synced: false,
-            rows: 0,
-            token_rows: 0,
-            billing_strategy: None,
-            error: Some(error.to_string()),
-        },
+        Err(error) => {
+            record_sync_failure(chrono::Utc::now());
+            SyncFactoryCloudResult {
+                synced: false,
+                rows: 0,
+                token_rows: 0,
+                billing_strategy: None,
+                error: Some(error.to_string()),
+            }
+        }
     }
 }
 
@@ -389,6 +421,12 @@ pub fn auto_sync_for_local_report() -> Option<String> {
     let cache_identity =
         tokscale_core::sessions::factory_cloud::usage_cache_identity(&usage_path());
     if cache_is_current(cache_identity.as_deref(), usage_cache_age(), &credentials) {
+        return None;
+    }
+    if recent_sync_failure(chrono::Utc::now()).is_some() {
+        // A failure was recorded moments ago; reports proceed on cached data
+        // instead of stalling on the failing endpoint. Explicit
+        // `tokscale factory-cloud sync` still retries and clears the marker.
         return None;
     }
     let had_cache = has_reportable_usage_cache();
@@ -603,6 +641,35 @@ pub fn run_factory_cloud_sync(json: bool, full: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    struct EnvVarGuard {
+        vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value.to_string_lossy().as_ref());
+            }
+            Self {
+                vars: vec![(key, previous)],
+            }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                for (key, previous) in self.vars.drain(..).rev() {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
     fn token_row(date: &str, model: &str, input: i64) -> Value {
         serde_json::json!({
             "date": date,
@@ -612,6 +679,34 @@ mod tests {
             "cache_write_tokens": 0,
             "output_tokens": 1
         })
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sync_failure_marker_round_trips_and_expires() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _env = EnvVarGuard::set_path("TOKSCALE_CONFIG_DIR", temp.path());
+        let now = chrono::Utc::now();
+
+        assert!(recent_sync_failure(now).is_none());
+
+        record_sync_failure(now);
+        assert!(recent_sync_failure(now + chrono::Duration::minutes(5)).is_some());
+        // Cooldown elapsed: reports may retry.
+        assert!(recent_sync_failure(now + chrono::Duration::minutes(31)).is_none());
+
+        clear_sync_failure();
+        assert!(recent_sync_failure(now).is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sync_failure_marker_ignores_garbage() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let _env = EnvVarGuard::set_path("TOKSCALE_CONFIG_DIR", temp.path());
+        std::fs::create_dir_all(get_factory_cloud_cache_dir()).unwrap();
+        std::fs::write(sync_failure_marker_path(), "not a timestamp").unwrap();
+        assert!(recent_sync_failure(chrono::Utc::now()).is_none());
     }
 
     #[test]
