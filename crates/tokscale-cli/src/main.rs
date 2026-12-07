@@ -983,7 +983,19 @@ fn main() -> Result<()> {
             run_import_command(file, format, output, dry_run, submit, importer)
         }
         Some(Commands::Tui { clients, date }) => {
+            // Argument validation first: an unsupported `--home` is actionable
+            // regardless of where the command runs.
             ensure_home_supported_for_tui(&cli.home)?;
+            // The TUI owns the raw-mode terminal and the alternate screen, so a
+            // pipe or a redirect cannot host it. Report that as a usage error
+            // instead of letting `enable_raw_mode` surface a bare OS errno.
+            // Checked before the cursor auto-sync so a piped run does no work.
+            if !can_use_tui {
+                anyhow::bail!(
+                    "The TUI needs an interactive terminal on stdin and stdout. \
+                     Run it from a terminal, or use --light or --json for scripted output."
+                );
+            }
             let (since, until) = build_date_filter(&date, &cli.home);
             let year = normalize_year_filter(&date);
             let clients = build_client_filter(clients, &cli.home);
