@@ -449,9 +449,11 @@ pub fn auto_sync_for_local_report() -> Option<String> {
     Some(sync_failure_warning(error, had_cache))
 }
 
-pub fn run_factory_cloud_login(key: Option<String>) -> Result<()> {
+pub fn run_factory_cloud_login() -> Result<()> {
     println!("\n  {}\n", "Factory Cloud - Login".cyan());
-    let api_key = match key.or_else(env_api_key) {
+    // No CLI key argument on purpose: secret-valued args leak via shell
+    // history and process listings. FACTORY_API_KEY or the hidden prompt only.
+    let api_key = match env_api_key() {
         Some(key) => key,
         None => {
             println!(

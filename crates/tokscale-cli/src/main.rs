@@ -752,13 +752,7 @@ enum DevinCloudSubcommand {
 #[derive(Subcommand)]
 enum FactoryCloudSubcommand {
     #[command(about = "Save a Factory API key for BYOK Analytics usage sync")]
-    Login {
-        #[arg(
-            long,
-            help = "Factory API key (defaults to FACTORY_API_KEY, else prompts)"
-        )]
-        key: Option<String>,
-    },
+    Login {},
     #[command(about = "Remove the saved Factory Cloud API key")]
     Logout {
         #[arg(long, help = "Also delete cached Factory Cloud usage")]
@@ -8579,7 +8573,7 @@ fn run_devin_cloud_command(subcommand: DevinCloudSubcommand) -> Result<()> {
 
 fn run_factory_cloud_command(subcommand: FactoryCloudSubcommand) -> Result<()> {
     match subcommand {
-        FactoryCloudSubcommand::Login { key } => factory_cloud::run_factory_cloud_login(key),
+        FactoryCloudSubcommand::Login {} => factory_cloud::run_factory_cloud_login(),
         FactoryCloudSubcommand::Logout { purge_cache } => {
             factory_cloud::run_factory_cloud_logout(purge_cache)
         }
@@ -12100,6 +12094,13 @@ mod tests {
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "sync"]).is_ok());
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "sync", "--full"]).is_ok());
         assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "logout"]).is_ok());
+        // The API key is a secret: it must not be passable as a CLI argument,
+        // where shell history and process listings would expose it.
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "login"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["tokscale", "factory-cloud", "login", "--key", "factory_synthetic"])
+                .is_err()
+        );
     }
 
     #[test]
