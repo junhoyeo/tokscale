@@ -140,12 +140,8 @@ async fn fetch_limits(credentials: &FactoryCredentials) -> Result<Value> {
         .context("Factory billing limits returned invalid JSON")
 }
 
-pub fn fetch() -> Result<UsageOutput> {
-    let credentials = credentials()
-        .context("No Factory credential found. Set FACTORY_API_KEY or FACTORY_BEARER_TOKEN.")?;
-    let runtime = tokio::runtime::Runtime::new()?;
-    let body = runtime.block_on(fetch_limits(&credentials))?;
-    let metrics = body
+fn parse_limits(limits: &Value, credential_source: &str) -> Result<UsageOutput> {
+    let metrics = limits
         .get("limits")
         .map(metrics_from_limits)
         .unwrap_or_default();
@@ -155,8 +151,8 @@ pub fn fetch() -> Result<UsageOutput> {
     Ok(UsageOutput {
         provider: "Factory".to_string(),
         account: None,
-        credential_source: Some(credentials.source.to_string()),
-        plan: body
+        credential_source: Some(credential_source.to_string()),
+        plan: limits
             .get("hasActiveSubscription")
             .and_then(Value::as_bool)
             .and_then(|active| active.then(|| "Paid subscription".to_string())),
@@ -167,6 +163,14 @@ pub fn fetch() -> Result<UsageOutput> {
         spend_control: None,
         freshness: None,
     })
+}
+
+pub fn fetch() -> Result<UsageOutput> {
+    let credentials = credentials()
+        .context("No Factory credential found. Set FACTORY_API_KEY or FACTORY_BEARER_TOKEN.")?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let body = runtime.block_on(fetch_limits(&credentials))?;
+    parse_limits(&body, credentials.source)
 }
 
 #[cfg(test)]
@@ -198,5 +202,148 @@ mod tests {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(clamp_finite_percent(value), None);
         }
+    }
+
+    #[test]
+    fn empty_limits_are_reported_as_no_active_windows() {
+        let body = serde_json::json!({"limits": {}, "hasActiveSubscription": true});
+        let error = parse_limits(&body, "FACTORY_API_KEY").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("no active subscription rate-limit windows"));
+    }
+
+    #[test]
+    fn missing_limits_object_is_treated_as_empty() {
+        let body = serde_json::json!({"hasActiveSubscription": false});
+        assert!(parse_limits(&body, "FACTORY_API_KEY").is_err());
+    }
+
+    #[test]
+    fn parse_limits_names_the_credential_source() {
+        let body = serde_json::json!({
+            "hasActiveSubscription": true,
+            "limits": {"standard": {"weekly": {"usedPercent": 22, "windowEnd": "2026-12-10T08:00:00Z"}}}
+        });
+        let output = parse_limits(&body, "FACTORY_BEARER_TOKEN").unwrap();
+        assert_eq!(
+            output.credential_source.as_deref(),
+            Some("FACTORY_BEARER_TOKEN")
+        );
+        assert_eq!(output.plan.as_deref(), Some("Paid subscription"));
+        assert_eq!(output.metrics.len(), 1);
+        assert_eq!(output.metrics[0].label, "Standard Weekly");
+    }
+
+    /// Process-global env restore for the credential-resolution tests, mirroring
+    /// the Devin usage tests.
+    struct EnvVarGuard {
+        vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self {
+                vars: vec![(key, previous)],
+            }
+        }
+
+        fn set_path(key: &'static str, value: &std::path::Path) -> Self {
+            Self::set(key, &value.to_string_lossy())
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self {
+                vars: vec![(key, previous)],
+            }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                for (key, previous) in self.vars.drain(..).rev() {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_legacy_auth_json(home: &std::path::Path, token: &str) {
+        let factory_dir = home.join(".factory");
+        std::fs::create_dir_all(&factory_dir).unwrap();
+        // Legacy Droid writes a snake_case `access_token` (verified against a
+        // real ~/.factory/auth.json), not camelCase.
+        std::fs::write(
+            factory_dir.join("auth.json"),
+            format!(r#"{{"access_token":"{token}"}}"#),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn api_key_env_takes_precedence_over_bearer_and_legacy_auth() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_legacy_auth_json(temp.path(), "legacy_synthetic");
+        let _home = EnvVarGuard::set_path("HOME", temp.path());
+        let _api = EnvVarGuard::set("FACTORY_API_KEY", "api_key_synthetic");
+        let _bearer = EnvVarGuard::set("FACTORY_BEARER_TOKEN", "bearer_synthetic");
+
+        let credentials = credentials().unwrap();
+        assert_eq!(credentials.token, "api_key_synthetic");
+        assert_eq!(credentials.source, "FACTORY_API_KEY");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bearer_token_env_takes_precedence_over_legacy_auth() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_legacy_auth_json(temp.path(), "legacy_synthetic");
+        let _home = EnvVarGuard::set_path("HOME", temp.path());
+        let _api = EnvVarGuard::remove("FACTORY_API_KEY");
+        let _bearer = EnvVarGuard::set("FACTORY_BEARER_TOKEN", "bearer_synthetic");
+
+        let credentials = credentials().unwrap();
+        assert_eq!(credentials.token, "bearer_synthetic");
+        assert_eq!(credentials.source, "FACTORY_BEARER_TOKEN");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn legacy_auth_json_is_used_without_env_vars() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_legacy_auth_json(temp.path(), "legacy_synthetic");
+        let _home = EnvVarGuard::set_path("HOME", temp.path());
+        let _api = EnvVarGuard::remove("FACTORY_API_KEY");
+        let _bearer = EnvVarGuard::remove("FACTORY_BEARER_TOKEN");
+
+        let credentials = credentials().unwrap();
+        assert_eq!(credentials.token, "legacy_synthetic");
+        assert_eq!(credentials.source, "~/.factory/auth.json");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn blank_env_values_fall_through_to_legacy_auth() {
+        let temp = tempfile::TempDir::new().unwrap();
+        write_legacy_auth_json(temp.path(), "legacy_synthetic");
+        let _home = EnvVarGuard::set_path("HOME", temp.path());
+        let _api = EnvVarGuard::set("FACTORY_API_KEY", "   ");
+        let _bearer = EnvVarGuard::set("FACTORY_BEARER_TOKEN", "");
+
+        let credentials = credentials().unwrap();
+        assert_eq!(credentials.token, "legacy_synthetic");
+        assert_eq!(credentials.source, "~/.factory/auth.json");
     }
 }
