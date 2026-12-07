@@ -317,6 +317,7 @@ tokscale models --json > report.json   # ファイルに保存
   - `g`: グループ基準選択ダイアログを開く（モデル、クライアント+モデル、クライアント+プロバイダー+モデル、ワークスペース+モデル、セッション+モデル、クライアント+セッション+モデル）
   - `h`: 日別/時間別のチャート粒度を切り替え（Overview タブ）
   - `v`: テーブル/プロフィールビューを切り替え（Hourly タブ）
+  - `%`：キャッシュ再利用倍率と入力トークンのキャッシュヒット率を切り替えます。ヒット率は入力全体（通常入力・キャッシュ書き込み・キャッシュ読み取り）に占める読み取りの割合です。入力またはキャッシュの集計に必要な値が欠けている場合、該当する行とその集計は `—`（ASCII モードでは `-`）と表示されます。設定は次回も保持されます。
   - `b`: サブエージェントセッションの親セッションへのロールアップ表示を切り替え（Sessions タブ）
   - `y`: 選択行をクリップボードにコピー
   - `p`: カラーテーマを循環
@@ -1003,6 +1004,7 @@ Tokscaleは設定ディレクトリの`settings.json`に設定を保存します
 | 設定 | タイプ | デフォルト | 説明 |
 |---------|------|---------|-------------|
 | `colorPalette` | string | `"blue"` | TUIカラーテーマ（green、halloween、teal、blue、pink、purple、orange、monochrome、ylgnbu、graphite、lagoon、dusk、tokyo-night、catppuccin、solarized、gruvbox、gruvbox-material、one-dark、terminal） |
+| `cacheMetric` | `"multiplier"` \| `"hitRate"` | `"multiplier"` | TUI のキャッシュ指標：再利用倍率または入力トークンのキャッシュヒット率。`%` で切り替え、選択を保存。 |
 | `includeUnusedModels` | boolean | `false` | レポートでゼロトークンのモデルを表示 |
 | `autoRefreshEnabled` | boolean | `false` | TUIの自動更新を有効化 |
 | `autoRefreshMs` | number | `60000` | 自動更新間隔（30000-3600000ms） |

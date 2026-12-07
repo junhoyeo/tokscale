@@ -71,7 +71,8 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Billing fields change CachedSourceEntry's positional layout. Copilot's
 // released v12 envelope must reparse rather than decode it as the new layout.
 // Copilot is dispatched by namespace before the other envelope versions.
-const COPILOT_CACHE_FORMAT_VERSION: u32 = 13;
+const COPILOT_CACHE_FORMAT_VERSION: u32 = 16;
+const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
 // Gemini appends the headless request scope beside each entry's messages.
 const GEMINI_CACHE_FORMAT_VERSION: u32 = 15;
 const _: () = assert!(GEMINI_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
@@ -2255,7 +2256,9 @@ fn parser_version(client: ClientId) -> u32 {
         // unchanged v10 sources must not replay the old globally shared keys.
         // v11->v12: retain missing-vs-populated attribution across rotations.
         // v12->v13: attribute OTEL usage to workspaces.
-        ClientId::Copilot => 13,
+        // v13->v14: record whether OTEL has the input counts needed for cache hit rate.
+        // v14->v15: recover cache hit rates from complete duplicate OTEL snapshots.
+        ClientId::Copilot => 15,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -2539,7 +2542,9 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::LmStudio => 1,
         // v1->v2: split cache-inclusive Hindsight input before pricing. Unchanged
         // monthly ledgers must not replay the old double-counted buckets.
-        ClientId::Hindsight => 2,
+        // v2->v3: distinguish missing cache/input counts from explicit zero.
+        // v3->v4: flag impossible cache subsets for cache-inclusive providers.
+        ClientId::Hindsight => 4,
         // v2 preserves actual provider identity; v3 clears stale provider
         // metadata when a persisted reset/sentinel snapshot removes it.
         ClientId::Muse => 3,
@@ -2839,6 +2844,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -2933,6 +2939,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -3025,6 +3032,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
@@ -3192,6 +3200,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             copilot_context: None,
             claude_entry_uuid: Default::default(),
             gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
             billing_identity: crate::sessions::BillingIdentity::Unknown,
             pricing_model_id: None,
@@ -4591,7 +4600,10 @@ fn read_shard_with_limit_unchecked(
         }
         type CopilotWireEntry = (
             CachedSourceEntry,
-            Vec<Option<crate::sessions::copilot::CopilotContextProvenance>>,
+            Vec<(
+                Option<crate::sessions::copilot::CopilotContextProvenance>,
+                bool,
+            )>,
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
@@ -4603,8 +4615,10 @@ fn read_shard_with_limit_unchecked(
                     if entry.messages.len() != contexts.len() {
                         return ShardReadStatus::Invalid("Copilot context length mismatch".into());
                     }
-                    for (message, context) in entry.messages.iter_mut().zip(contexts) {
+                    for (message, (context, incomplete)) in entry.messages.iter_mut().zip(contexts)
+                    {
                         message.copilot_context = context;
+                        message.cache_hit_rate_incomplete = incomplete;
                     }
                     restored.push(entry);
                 }
@@ -4614,8 +4628,14 @@ fn read_shard_with_limit_unchecked(
         };
     }
 
-    if identity.namespace == ClientId::Gemini.as_str() {
-        if envelope.format_version != GEMINI_CACHE_FORMAT_VERSION {
+    let is_hindsight = identity.namespace == ClientId::Hindsight.as_str();
+    if is_hindsight || identity.namespace == ClientId::Gemini.as_str() {
+        let expected_version = if is_hindsight {
+            HINDSIGHT_CACHE_FORMAT_VERSION
+        } else {
+            GEMINI_CACHE_FORMAT_VERSION
+        };
+        if envelope.format_version != expected_version {
             return ShardReadStatus::Stale;
         }
         return match bincode::options()
@@ -4624,14 +4644,18 @@ fn read_shard_with_limit_unchecked(
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
-                for (mut entry, aggregates) in entries {
-                    if entry.messages.len() != aggregates.len() {
+                for (mut entry, flags) in entries {
+                    if entry.messages.len() != flags.len() {
                         return ShardReadStatus::Invalid(
-                            "Gemini request scope length mismatch".into(),
+                            "Message provenance length mismatch".into(),
                         );
                     }
-                    for (message, aggregate) in entry.messages.iter_mut().zip(aggregates) {
-                        message.gemini_stats_aggregate = aggregate;
+                    for (message, flag) in entry.messages.iter_mut().zip(flags) {
+                        if is_hindsight {
+                            message.cache_hit_rate_incomplete = flag;
+                        } else {
+                            message.gemini_stats_aggregate = flag;
+                        }
                     }
                     restored.push(entry);
                 }
@@ -4996,6 +5020,7 @@ fn write_shard_with_limit(
     let is_copilot = identity.namespace == ClientId::Copilot.as_str();
     let is_claude = identity.namespace == ClientId::Claude.as_str();
     let is_gemini = identity.namespace == ClientId::Gemini.as_str();
+    let is_hindsight = identity.namespace == ClientId::Hindsight.as_str();
     let payload = if is_copilot {
         let entries: Vec<_> = entries
             .iter()
@@ -5003,7 +5028,7 @@ fn write_shard_with_limit(
                 let contexts: Vec<_> = entry
                     .messages
                     .iter()
-                    .map(|message| message.copilot_context)
+                    .map(|message| (message.copilot_context, message.cache_hit_rate_incomplete))
                     .collect();
                 (entry, contexts)
             })
@@ -5034,16 +5059,22 @@ fn write_shard_with_limit(
         bincode::options()
             .with_limit(max_shard_bytes)
             .serialize(&entries)
-    } else if is_gemini {
+    } else if is_gemini || is_hindsight {
         let entries: Vec<_> = entries
             .iter()
             .map(|entry| {
-                let aggregates: Vec<_> = entry
+                let flags: Vec<_> = entry
                     .messages
                     .iter()
-                    .map(|message| message.gemini_stats_aggregate)
+                    .map(|message| {
+                        if is_hindsight {
+                            message.cache_hit_rate_incomplete
+                        } else {
+                            message.gemini_stats_aggregate
+                        }
+                    })
                     .collect();
-                (entry, aggregates)
+                (entry, flags)
             })
             .collect();
         bincode::options()
@@ -5064,6 +5095,8 @@ fn write_shard_with_limit(
             CLAUDE_CACHE_FORMAT_VERSION
         } else if is_gemini {
             GEMINI_CACHE_FORMAT_VERSION
+        } else if is_hindsight {
+            HINDSIGHT_CACHE_FORMAT_VERSION
         } else {
             CACHE_FORMAT_VERSION
         },
@@ -6444,62 +6477,87 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn hindsight_v1_shards_reparse_cache_inclusive_usage() {
+    fn hindsight_rebuilds_stale_cache_counts_and_hit_rate_coverage() {
         let temp_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(temp_home.path());
         let source_root = TempDir::new().unwrap();
-        let source = source_root.path().join("2026-09.jsonl");
+        let usage = source_root.path().join(".hindsight/usage");
+        std::fs::create_dir_all(&usage).unwrap();
+        let source = usage.join("2026-09.jsonl");
         std::fs::write(
             &source,
-            br#"{"id":"cached-request","provider":"openai","model":"gpt-test","started_at":"2026-09-01T08:16:51Z","input_tokens":100,"output_tokens":20,"cached_tokens":40}"#,
+            br#"{"id":"cached-request","provider":"openai","model":"gpt-test","started_at":"2026-09-01T08:16:51Z","input_tokens":100,"output_tokens":20,"cached_tokens":40}
+{"id":"unknown-cache","provider":"openai","model":"gpt-test","started_at":"2026-09-01T08:16:52Z","input_tokens":60,"output_tokens":10}
+{"id":"invalid-subset","provider":"openai","model":"gpt-test","started_at":"2026-09-01T08:16:53Z","input_tokens":10,"output_tokens":20,"cached_tokens":40}"#,
         )
         .unwrap();
         let current_identity = CacheIdentity::for_client(ClientId::Hindsight);
-        let stale_identity = CacheIdentity {
-            namespace: current_identity.namespace,
-            parser_version: 1,
-        };
-        let fingerprint = SourceFingerprint::from_path(&source).unwrap();
-        let rebuilt = crate::sessions::hindsight::parse_hindsight_file(&source);
-        let mut stale_messages = rebuilt.clone();
-        stale_messages[0].tokens.input = 100;
-        let stale_entry = CachedSourceEntry::new(
-            stale_identity,
+        let fingerprint = SourceFingerprint::from_path_with_related_mode(
             &source,
-            fingerprint.clone(),
-            stale_messages,
-            Vec::new(),
-            None,
-        );
-        let stale_path = cache_shard_path(current_identity, &source);
-        ensure_cache_dir(stale_path.parent().unwrap()).unwrap();
-        write_shard_with_limit(
-            &stale_path,
-            stale_identity,
-            &[stale_entry],
-            MAX_CACHE_SHARD_BYTES,
+            std::iter::empty(),
+            ContentHashMode::SamplesOnly,
         )
         .unwrap();
+        let fresh = crate::sessions::hindsight::parse_hindsight_file(&source);
+        let shard_path = cache_shard_path(current_identity, &source);
+        ensure_cache_dir(shard_path.parent().unwrap()).unwrap();
+        for parser_version in [1, 3] {
+            let stale_identity = CacheIdentity {
+                namespace: current_identity.namespace,
+                parser_version,
+            };
+            let mut stale_messages = fresh.clone();
+            if parser_version == 1 {
+                stale_messages[0].tokens.input = 100;
+                stale_messages[1].cache_hit_rate_incomplete = false;
+            }
+            stale_messages[2].cache_hit_rate_incomplete = false;
+            let stale_entry = CachedSourceEntry::new(
+                stale_identity,
+                &source,
+                fingerprint.clone(),
+                stale_messages,
+                Vec::new(),
+                None,
+            );
+            write_shard_with_limit(
+                &shard_path,
+                stale_identity,
+                &[stale_entry],
+                MAX_CACHE_SHARD_BYTES,
+            )
+            .unwrap();
+            assert!(matches!(
+                read_shard(&shard_path, stale_identity),
+                ShardReadStatus::Loaded(_)
+            ));
+            assert!(
+                matches!(
+                    read_shard(&shard_path, current_identity),
+                    ShardReadStatus::Stale
+                ),
+                "the v{parser_version} shard should be stale for the current parser"
+            );
 
-        let mut cache = SourceMessageCache::load();
-        assert!(
-            cache.get(current_identity, &source).is_none(),
-            "v1 cache must not keep double-counted input for an unchanged ledger"
-        );
-        assert_eq!(rebuilt[0].tokens.input, 60);
-        assert_eq!(rebuilt[0].tokens.total(), 120);
-        cache.insert(CachedSourceEntry::new(
-            current_identity,
-            &source,
-            fingerprint,
-            rebuilt.clone(),
-            Vec::new(),
-            None,
-        ));
-        cache.save_if_dirty();
-        let warm = SourceMessageCache::load();
-        let cached = warm.get(current_identity, &source).unwrap();
-        assert_eq!(cached.messages, rebuilt);
+            let mut rebuilt = crate::parse_all_messages_with_pricing_with_env_strategy(
+                source_root.path().to_str().unwrap(),
+                &["hindsight".to_string()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            );
+            rebuilt.sort_by_key(|m| m.timestamp);
+            assert_eq!(rebuilt.len(), 3);
+            assert_eq!(rebuilt[0].tokens.input, 60);
+            assert_eq!(rebuilt[0].tokens.total(), 120);
+            assert!(!rebuilt[0].cache_hit_rate_incomplete);
+            assert!(rebuilt[1].cache_hit_rate_incomplete);
+            assert!(rebuilt[2].cache_hit_rate_incomplete);
+            let warm = SourceMessageCache::load();
+            let cached = warm.get(current_identity, &source).unwrap();
+            assert_eq!(cached.fingerprint, fingerprint);
+            assert_eq!(cached.messages, fresh);
+        }
     }
 
     #[test]
@@ -7504,6 +7562,7 @@ mod tests {
             Some("private-gateway"),
             crate::sessions::BillingIdentityOrigin::ExplicitRecord,
         );
+        entry.messages[0].cache_hit_rate_incomplete = true;
         entry.messages[0].pricing_model_id = Some("raw-model".into());
         entry.messages[0].estimate_status = crate::sessions::EstimateStatus::CurrentEstimate;
         write_shard_with_limit(&path, identity, &[entry.clone()], MAX_CACHE_SHARD_BYTES).unwrap();
@@ -7557,6 +7616,21 @@ mod tests {
         ));
         assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
 
+        // The v13 sidecar carries context without cache coverage.
+        let envelope = CachedShardEnvelope {
+            format_version: 13,
+            parser_namespace: identity.namespace.to_string(),
+            parser_version: 13,
+            payload: bincode::options()
+                .serialize(&vec![(&entry, vec![entry.messages[0].copilot_context])])
+                .unwrap(),
+        };
+        fs::write(&path, bincode::options().serialize(&envelope).unwrap()).unwrap();
+        assert!(matches!(
+            read_shard(&path, identity),
+            ShardReadStatus::Stale
+        ));
+
         // A mismatched parallel vector must never pair context with wrong rows.
         let envelope = CachedShardEnvelope {
             format_version: COPILOT_CACHE_FORMAT_VERSION,
@@ -7565,7 +7639,7 @@ mod tests {
             payload: bincode::options()
                 .serialize(&vec![(
                     entry,
-                    Vec::<Option<CopilotContextProvenance>>::new(),
+                    Vec::<(Option<CopilotContextProvenance>, bool)>::new(),
                 )])
                 .unwrap(),
         };
@@ -7577,8 +7651,8 @@ mod tests {
     }
 
     #[test]
-    fn test_copilot_workspace_parser_version_invalidates_pre_v13_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 13);
+    fn test_copilot_parser_version_invalidates_pre_coverage_entries() {
+        assert_eq!(parser_version(ClientId::Copilot), 15);
     }
 
     #[test]
@@ -12600,7 +12674,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_and_copilot_envelopes_with_the_same_version_remain_independent() {
+    fn claude_and_copilot_envelopes_remain_independent() {
         use crate::sessions::copilot::{ContextOrigin, CopilotContextProvenance};
         let dir = TempDir::new().unwrap();
         let claude = CacheIdentity::for_client(ClientId::Claude);
@@ -12615,11 +12689,6 @@ mod tests {
             agent: ContextOrigin::Record,
             workspace: None,
         });
-        // Claude's v13 decoder still shares Copilot's current number.
-        assert_eq!(
-            LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V13,
-            COPILOT_CACHE_FORMAT_VERSION
-        );
         let legacy_claude = dir.path().join("claude-v13.bin");
         let legacy_envelope = CachedShardEnvelope {
             format_version: LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V13,

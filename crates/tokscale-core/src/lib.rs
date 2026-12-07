@@ -10000,6 +10000,7 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         duration_ms: msg.duration_ms,
         message_count: msg.message_count,
         gemini_stats_aggregate: msg.gemini_stats_aggregate,
+        cache_hit_rate_incomplete: false,
         agent: msg.agent.clone(),
         dedup_key: None,
         session_title: None,

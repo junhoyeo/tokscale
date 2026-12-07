@@ -147,6 +147,8 @@ struct CachedTokenBreakdown {
     cache_read: u64,
     cache_write: u64,
     reasoning: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cache_hit_rate_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +279,7 @@ impl From<&TokenBreakdown> for CachedTokenBreakdown {
             cache_read: t.cache_read,
             cache_write: t.cache_write,
             reasoning: t.reasoning,
+            cache_hit_rate_incomplete: t.cache_hit_rate_incomplete,
         }
     }
 }
@@ -289,6 +292,7 @@ impl From<CachedTokenBreakdown> for TokenBreakdown {
             cache_read: t.cache_read,
             cache_write: t.cache_write,
             reasoning: t.reasoning,
+            cache_hit_rate_incomplete: t.cache_hit_rate_incomplete,
         }
     }
 }
@@ -551,23 +555,7 @@ impl TryFrom<CachedDailyUsage> for DailyUsage {
                         cost: 0.0,
                         models: BTreeMap::new(),
                     });
-                source.tokens.input = source.tokens.input.saturating_add(model_info.tokens.input);
-                source.tokens.output = source
-                    .tokens
-                    .output
-                    .saturating_add(model_info.tokens.output);
-                source.tokens.cache_read = source
-                    .tokens
-                    .cache_read
-                    .saturating_add(model_info.tokens.cache_read);
-                source.tokens.cache_write = source
-                    .tokens
-                    .cache_write
-                    .saturating_add(model_info.tokens.cache_write);
-                source.tokens.reasoning = source
-                    .tokens
-                    .reasoning
-                    .saturating_add(model_info.tokens.reasoning);
+                source.tokens.merge(&model_info.tokens);
                 source.cost += model_info.cost;
                 source.models.insert(key, model_info);
             }
@@ -726,11 +714,7 @@ fn normalize_cached_agents(agents: Vec<CachedAgentUsage>) -> Vec<AgentUsage> {
             });
 
         let tokens: TokenBreakdown = cached.tokens.into();
-        entry.tokens.input = entry.tokens.input.saturating_add(tokens.input);
-        entry.tokens.output = entry.tokens.output.saturating_add(tokens.output);
-        entry.tokens.cache_read = entry.tokens.cache_read.saturating_add(tokens.cache_read);
-        entry.tokens.cache_write = entry.tokens.cache_write.saturating_add(tokens.cache_write);
-        entry.tokens.reasoning = entry.tokens.reasoning.saturating_add(tokens.reasoning);
+        entry.tokens.merge(&tokens);
         entry.cost += cached.cost;
         entry.message_count = entry.message_count.saturating_add(cached.message_count);
 
@@ -1175,10 +1159,23 @@ mod tests {
                 cache_read: 2,
                 cache_write: 3,
                 reasoning: 4,
+                cache_hit_rate_incomplete: false,
             },
             cost: total_seed as f64,
             message_count: 1,
         }
+    }
+
+    #[test]
+    fn incomplete_cache_rate_survives_tui_cache_round_trip() {
+        let tokens = TokenBreakdown {
+            input: 100,
+            cache_hit_rate_incomplete: true,
+            ..TokenBreakdown::default()
+        };
+        let json = serde_json::to_string(&CachedTokenBreakdown::from(&tokens)).unwrap();
+        let restored: CachedTokenBreakdown = serde_json::from_str(&json).unwrap();
+        assert!(TokenBreakdown::from(restored).cache_hit_rate_incomplete);
     }
 
     #[test]
