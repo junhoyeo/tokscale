@@ -1857,7 +1857,17 @@ impl CacheIdentity {
         }
     }
 
+    pub(crate) const fn zed_observed() -> Self {
+        Self {
+            namespace: "zed-observed",
+            parser_version: 1,
+        }
+    }
+
     fn current_for_namespace(namespace: &str) -> Option<Self> {
+        if namespace == Self::zed_observed().namespace {
+            return Some(Self::zed_observed());
+        }
         if namespace == "synthetic" {
             return Some(Self::synthetic());
         }
@@ -1892,6 +1902,7 @@ pub fn parser_generation() -> u64 {
     parser_generation_for_versions(
         ClientId::ALL.iter().copied().map(parser_version),
         CLAUDE_RETAINED_PARSE_GENERATION,
+        Some(CacheIdentity::zed_observed().parser_version),
     )
 }
 
@@ -1900,6 +1911,7 @@ pub fn parser_generation() -> u64 {
 fn parser_generation_for_versions(
     versions: impl IntoIterator<Item = u32>,
     claude_retained_generation: u32,
+    zed_observed_generation: Option<u32>,
 ) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -1930,6 +1942,13 @@ fn parser_generation_for_versions(
     // pre-fold split rows until an unrelated parser bump.
     acc ^= 1;
     acc = acc.wrapping_mul(FNV_PRIME);
+    // Zed local reports gain observed usage without changing the source parser.
+    if let Some(generation) = zed_observed_generation {
+        for byte in generation.to_le_bytes() {
+            acc ^= u64::from(byte);
+            acc = acc.wrapping_mul(FNV_PRIME);
+        }
+    }
     acc
 }
 
@@ -4413,13 +4432,35 @@ impl SourceMessageCache {
                 if let Some(dirty) = dirty_by_shard.get(&shard_key) {
                     for key in dirty {
                         if let Some(entry) = entries_by_key.get(key) {
+                            // A deferred local report can finish after a newer Zed
+                            // scan. An obsolete observation must not replace it.
+                            if identity == CacheIdentity::zed_observed()
+                                && !matches!(
+                                    SourceFingerprint::check_sqlite_path(
+                                        &entry.path.to_path_buf(),
+                                        Some(&entry.fingerprint),
+                                    ),
+                                    Some(FingerprintStatus::Unchanged)
+                                )
+                            {
+                                continue;
+                            }
                             let mut entry = entry.clone();
                             // Another process holding the lock before us may have
                             // stored history for this same path that our in-memory
                             // entry never saw. Union it in rather than replacing
                             // wholesale — see `absorb_retained_history`.
                             if let Some(stored) = merged_entries.remove(key) {
-                                entry.absorb_retained_history(&stored);
+                                if identity == CacheIdentity::zed_observed()
+                                    && stored.fingerprint == entry.fingerprint
+                                    && stored.messages.len() >= entry.messages.len()
+                                {
+                                    // Preserve an equally recent observation with
+                                    // at least as much history as this one.
+                                    entry = stored;
+                                } else {
+                                    entry.absorb_retained_history(&stored);
+                                }
                             }
                             entry.remove_claude_synthetic_placeholders();
                             merged_entries.insert(key.clone(), entry);
@@ -8409,6 +8450,180 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn zed_observed_growth_is_local_and_conserves_the_snapshot_balance() {
+        let home = TempDir::new().unwrap();
+        let warm_cache = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(warm_cache.path());
+        let db = home.path().join("AppData/Local/Zed/threads/threads.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, created_at TEXT, updated_at TEXT, data_type TEXT, data BLOB);",
+        )
+        .unwrap();
+        let write_snapshot = |date: &str, input, output, cache_read, cache_write| {
+            let payload = serde_json::json!({
+                "title": "A native Zed thread",
+                "model": {"provider": "openai-subscribed", "model": "gpt-5.2"},
+                "cumulative_token_usage": {
+                    "input_tokens": input, "output_tokens": output,
+                    "cache_read_input_tokens": cache_read,
+                    "cache_creation_input_tokens": cache_write,
+                }
+            });
+            let data = zstd::encode_all(payload.to_string().as_bytes(), 3).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO threads VALUES ('native', '2026-12-06T12:00:00Z', ?1, 'zstd', ?2)",
+                rusqlite::params![format!("{date}T12:00:00Z"), data],
+            )
+            .unwrap();
+        };
+
+        let settings = crate::scanner::ScannerSettings {
+            bucket_timezone: Some("UTC".to_owned()),
+            ..Default::default()
+        };
+        let model = HashMap::from([(
+            "gpt-5.2".to_owned(),
+            crate::pricing::ModelPricing {
+                input_cost_per_token: Some(0.001),
+                input_cost_per_token_above_128k_tokens: Some(0.004),
+                output_cost_per_token: Some(0.002),
+                cache_read_input_token_cost: Some(0.0001),
+                cache_creation_input_token_cost: Some(0.003),
+                ..Default::default()
+            },
+        )]);
+        let pricing = crate::pricing::PricingService::new(model, HashMap::new());
+        let local_rows = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["zed".to_owned()],
+                Some(&pricing),
+                false,
+                &settings,
+            )
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let graph = |requirement| {
+            runtime
+                .block_on(crate::generate_graph_with_loaded_pricing(
+                    crate::ReportOptions {
+                        home_dir: Some(home.path().to_str().unwrap().to_owned()),
+                        clients: Some(vec!["zed".to_owned()]),
+                        scanner_settings: settings.clone(),
+                        ..Default::default()
+                    },
+                    Some(&pricing),
+                    requirement,
+                    None,
+                ))
+                .unwrap()
+        };
+        let dates = |rows: &[UnifiedMessage]| {
+            rows.iter()
+                .map(|row| (row.date.to_string(), row.tokens.total()))
+                .collect::<Vec<_>>()
+        };
+
+        let original = "2026-12-06".to_owned();
+        let continued = "2026-12-07".to_owned();
+        write_snapshot(&original, 64, 20, 12, 4);
+        let (first, deferred) = crate::parse_all_messages_deferred(
+            home.path().to_str().unwrap(),
+            &["zed".to_owned()],
+            Some(&pricing),
+            false,
+            &settings,
+        );
+        assert_eq!(dates(&first), [(original.clone(), 100)]);
+        assert_eq!(dates(&local_rows()), [(original.clone(), 100)]);
+        write_snapshot(&continued, 96, 30, 18, 6);
+        assert_eq!(
+            dates(&local_rows()),
+            [(original.clone(), 100), (continued.clone(), 50)]
+        );
+        deferred.persist();
+
+        for _ in 0..2 {
+            let rows = local_rows();
+            assert_eq!(
+                dates(&rows),
+                [(original.clone(), 100), (continued.clone(), 50)]
+            );
+            assert!(rows.iter().all(|row| {
+                row.session_id == "native"
+                    && row.session_title.as_deref() == Some("A native Zed thread")
+                    && row.billing_identity.id() == Some("openai-subscribed")
+            }));
+            let aggregate = &crate::sessions::zed::parse_zed_sqlite(&db)[0];
+            let total = rows.iter().fold(TokenBreakdown::default(), |mut sum, row| {
+                sum += &row.tokens;
+                sum
+            });
+            assert_eq!(total, aggregate.tokens);
+            assert_eq!(total.total(), 150);
+            assert_eq!(
+                rows.iter().map(|row| row.message_count).sum::<i32>(),
+                aggregate.message_count
+            );
+
+            let local = graph(crate::GraphPricingRequirement::Lenient);
+            assert_eq!(
+                local
+                    .contributions
+                    .iter()
+                    .map(|day| day.totals.tokens)
+                    .collect::<Vec<_>>(),
+                [100, 50]
+            );
+            for requirement in [
+                crate::GraphPricingRequirement::LenientSourceOnly,
+                crate::GraphPricingRequirement::Submission,
+            ] {
+                let submitted = graph(requirement);
+                assert_eq!(submitted.contributions.len(), 1);
+                let day = &submitted.contributions[0];
+                assert_eq!(day.date, original);
+                assert_eq!(day.token_breakdown, total);
+                assert_eq!(day.totals.tokens, 150);
+                assert_eq!(day.clients[0].provider_id, "openai-subscribed");
+                assert!((submitted.summary.total_cost - local.summary.total_cost).abs() < 1e-9);
+            }
+        }
+
+        let cold_cache = TempDir::new().unwrap();
+        {
+            let _cold_env = sandbox_cache_env(cold_cache.path());
+            assert_eq!(dates(&local_rows()), [(original.clone(), 150)]);
+            assert_eq!(dates(&local_rows()), [(original.clone(), 150)]);
+        }
+
+        // A correction can shrink one counter while growing another. A
+        // clamped delta would retain stale usage and overstate the balance.
+        write_snapshot("2026-12-08", 94, 33, 18, 6);
+        assert_eq!(dates(&local_rows()), [(original.clone(), 151)]);
+        assert_eq!(dates(&local_rows()), [(original, 151)]);
+
+        // Pricing the slices independently would miss the aggregate's tier.
+        write_snapshot("2026-12-09", 100_000, 33, 18, 6);
+        assert_eq!(local_rows().len(), 2);
+        write_snapshot("2026-12-10", 200_000, 33, 18, 6);
+        let rows = local_rows();
+        assert_eq!(rows.len(), 3);
+        let priced_independently: f64 = rows
+            .iter()
+            .map(|row| pricing.estimate_message(row).cost)
+            .sum();
+        let submitted = graph(crate::GraphPricingRequirement::Submission)
+            .summary
+            .total_cost;
+        assert!(submitted > priced_independently);
+        assert!((rows.iter().map(|row| row.cost).sum::<f64>() - submitted).abs() < 1e-9);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn zed_cache_reparses_v1_sqlite_entries_for_subscription_threads() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
@@ -8422,9 +8637,12 @@ mod tests {
             "CREATE TABLE threads (id TEXT, updated_at TEXT, data_type TEXT, data BLOB);",
         )
         .unwrap();
-        for (id, provider) in [("hosted", "zed.dev"), ("native", "openai-subscribed")] {
+        for (id, provider, model) in [
+            ("hosted", "zed.dev", "claude-sonnet-4-5"),
+            ("native", "openai-subscribed", "gpt-5.2"),
+        ] {
             let payload = serde_json::json!({
-                "model": {"provider": provider, "model": "gpt-5.2"},
+                "model": {"provider": provider, "model": model},
                 "cumulative_token_usage": {"input_tokens": 12, "output_tokens": 3}
             });
             conn.execute(
@@ -8446,19 +8664,26 @@ mod tests {
         ensure_cache_dir(shard.parent().unwrap()).unwrap();
         write_shard_with_limit(&shard, old, &[stale], MAX_CACHE_SHARD_BYTES).unwrap();
 
-        let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
-            source_home.path().to_str().unwrap(),
-            &["zed".to_string()],
-            None,
-            false,
-            &crate::scanner::ScannerSettings::default(),
-        );
-        assert_eq!(messages.len(), 2);
-        let native = messages
-            .iter()
-            .find(|message| message.session_id == "native")
+        let graph = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::generate_graph_with_loaded_pricing(
+                crate::ReportOptions {
+                    home_dir: Some(source_home.path().to_str().unwrap().to_owned()),
+                    clients: Some(vec!["zed".to_owned()]),
+                    ..Default::default()
+                },
+                None,
+                crate::GraphPricingRequirement::LenientSourceOnly,
+                None,
+            ))
             .unwrap();
-        assert_eq!(native.provider_id, "openai-subscribed");
+        let day = &graph.contributions[0];
+        assert_eq!(day.clients.len(), 2);
+        let native = day
+            .clients
+            .iter()
+            .find(|row| row.provider_id == "openai-subscribed")
+            .unwrap();
         assert_eq!(native.tokens.total(), 15);
         assert_eq!(current.parser_version, 2);
     }
@@ -12360,7 +12585,7 @@ mod tests {
             5,  // Proma
             2,  // Bb
         ];
-        let generation = parser_generation_for_versions(PRE_FOLD_VERSIONS.iter().copied(), 4);
+        let generation = parser_generation_for_versions(PRE_FOLD_VERSIONS.iter().copied(), 4, None);
         assert_ne!(generation, PRE_FOLD_GENERATION);
         assert_eq!(
             generation, POST_FOLD_GENERATION,
@@ -12414,6 +12639,7 @@ mod tests {
                     }
                 }),
                 CLAUDE_RETAINED_PARSE_GENERATION,
+                Some(CacheIdentity::zed_observed().parser_version),
             );
             assert_ne!(
                 parser_generation(),
