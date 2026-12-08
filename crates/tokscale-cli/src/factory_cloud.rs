@@ -351,6 +351,15 @@ fn billable_tokens(body: &Value) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
+fn subscription_row(date: NaiveDate, body: &Value) -> Option<Value> {
+    billable_tokens(body).map(|tokens| {
+        serde_json::json!({
+            "date": date.to_string(),
+            "billable_tokens": tokens,
+        })
+    })
+}
+
 /// In-flight day fetches during a subscription sync. The rolling window is
 /// ~90 one-POST-per-day requests, which serialize into minutes on the report
 /// path; a small bounded fan-out keeps wall time down without hammering the
@@ -364,9 +373,10 @@ const SUBSCRIPTION_FAILURE_CAP: usize = 5;
 /// Fetch the daily series for the window. Days are requested with bounded
 /// concurrency; individual failures are tolerated up to a total cap and
 /// reported in the returned failure list, while credential rejection aborts
-/// the remaining fetches immediately. Every successfully fetched day emits a
-/// row — zero usage included — so a day whose consumption dropped to zero
-/// overwrites its previously synced row instead of keeping it stale.
+/// the remaining fetches immediately. A successful response with an explicit
+/// zero emits a row, so a day whose consumption dropped to zero overwrites
+/// its previously synced row; a response missing the total emits no row at
+/// all rather than overwriting good cached data with a synthetic zero.
 async fn fetch_subscription_rows(
     client: &reqwest::Client,
     token: &str,
@@ -391,10 +401,9 @@ async fn fetch_subscription_rows(
     while let Some((date, result)) = responses.next().await {
         match result {
             Ok(body) => {
-                rows.push(serde_json::json!({
-                    "date": date.to_string(),
-                    "billable_tokens": billable_tokens(&body).unwrap_or(0),
-                }));
+                if let Some(row) = subscription_row(date, &body) {
+                    rows.push(row);
+                }
             }
             Err(error) => {
                 // Dropping the stream cancels the remaining in-flight days.
@@ -1186,6 +1195,19 @@ mod tests {
     fn billable_tokens_missing_when_no_total() {
         let body = serde_json::json!({"codingUsage": []});
         assert_eq!(billable_tokens(&body), None);
+    }
+
+    #[test]
+    fn subscription_row_is_absent_when_billable_total_is_missing() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert!(subscription_row(date, &serde_json::json!({"codingUsage": []})).is_none());
+
+        let zero = subscription_row(
+            date,
+            &serde_json::json!({"totalUsage": {"billableTokens": 0}}),
+        )
+        .expect("an explicit zero is a real row");
+        assert_eq!(zero["billable_tokens"], 0);
     }
 
     #[test]
