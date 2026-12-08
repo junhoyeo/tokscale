@@ -2,7 +2,7 @@
 
 use super::utils::{
     file_modified_timestamp_ms, for_each_json_line_with_bytes, parse_timestamp_value,
-    sqlite_for_each_row,
+    sqlite_for_each_row, SqliteScan,
 };
 use super::{BillingIdentityOrigin, UnifiedMessage};
 use crate::{provider_identity::inferred_provider_from_model_delimited, TokenBreakdown};
@@ -158,7 +158,16 @@ fn record_to_message(
     Some(message)
 }
 
-fn parse_aside_bayside_db(db_path: &Path) -> Vec<UnifiedMessage> {
+/// Result of scanning an Aside source file (`messages.jsonl` or `bayside.sqlite`).
+///
+/// The cached lane uses `complete` to avoid retaining a partial prefix when a
+/// SQLite scan stops partway (`SqliteScan::Incomplete`) or cannot run.
+pub(crate) struct AsideSourceScan {
+    pub(crate) messages: Vec<UnifiedMessage>,
+    pub(crate) complete: bool,
+}
+
+fn scan_aside_bayside_db(db_path: &Path) -> AsideSourceScan {
     let fallback_timestamp = file_modified_timestamp_ms(db_path);
     let account = db_path
         .parent()
@@ -168,7 +177,9 @@ fn parse_aside_bayside_db(db_path: &Path) -> Vec<UnifiedMessage> {
     let query =
         "SELECT session, at, body FROM bayside_events WHERE kind = 'message' ORDER BY session, seq";
     let mut messages = Vec::new();
-    sqlite_for_each_row(db_path, query, Some("Aside bayside event"), &mut |row| {
+    // `bayside_events` is optional on uninitialized databases, so pass `None`
+    // to keep missing-table probes silent.
+    let status = sqlite_for_each_row(db_path, query, None, &mut |row| {
         let session: String = row.get(0)?;
         let at: Option<i64> = row.get(1)?;
         let body: String = row.get(2)?;
@@ -192,13 +203,15 @@ fn parse_aside_bayside_db(db_path: &Path) -> Vec<UnifiedMessage> {
         }
         Ok(())
     });
-    messages
+    AsideSourceScan {
+        messages,
+        complete: status == SqliteScan::Ran,
+    }
 }
 
-/// Parse usage metadata only; message content and account credentials are ignored.
-pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
+pub(crate) fn scan_aside_file(path: &Path) -> AsideSourceScan {
     if is_bayside_sqlite_path(path) {
-        return parse_aside_bayside_db(path);
+        return scan_aside_bayside_db(path);
     }
     let fallback_timestamp = file_modified_timestamp_ms(path);
     let session = path
@@ -227,7 +240,15 @@ pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
         }
         ControlFlow::Continue(())
     });
-    messages
+    AsideSourceScan {
+        messages,
+        complete: true,
+    }
+}
+
+/// Parse usage metadata only; message content and account credentials are ignored.
+pub fn parse_aside_file(path: &Path) -> Vec<UnifiedMessage> {
+    scan_aside_file(path).messages
 }
 
 #[cfg(test)]

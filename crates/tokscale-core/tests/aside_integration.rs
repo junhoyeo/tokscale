@@ -770,11 +770,22 @@ fn create_bayside_db(home: &std::path::Path, account: &str) -> rusqlite::Connect
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn aside_parses_bayside_sqlite_and_deduplicates_against_messages_jsonl() {
+    use tokscale_core::parse_local_unified_messages_with_pricing;
     use tokscale_core::sessions::CostSource;
 
     let home = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _env = common::EnvGuard::set(&[
+        ("TOKSCALE_CONFIG_DIR", cache.path().as_os_str()),
+        ("XDG_CACHE_HOME", cache.path().as_os_str()),
+    ]);
     let conn = create_bayside_db(home.path(), "0");
+    // Disable automatic WAL checkpointing so subsequent inserts stay in `-wal`
+    // and exercise SQLite WAL cache invalidation.
+    conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
     let insert = |session: &str, seq: i64, at: i64, kind: &str, body: serde_json::Value| {
         conn.execute(
             "INSERT INTO bayside_events (session, seq, epoch, at, kind, body)
@@ -857,7 +868,6 @@ async fn aside_parses_bayside_sqlite_and_deduplicates_against_messages_jsonl() {
         "turnEnd",
         serde_json::json!({ "message": { "role": "assistant", "usage": { "input": 999 } } }),
     );
-    drop(conn);
 
     // Legacy messages.jsonl containing the shared response plus a legacy-only response
     let jsonl_rows = [
@@ -882,23 +892,27 @@ async fn aside_parses_bayside_sqlite_and_deduplicates_against_messages_jsonl() {
     .concat();
     write_session(home.path(), &jsonl_rows);
 
-    let messages = parse_local_unified_messages_with_pricing_uncached(
-        LocalParseOptions {
-            home_dir: Some(home.path().to_string_lossy().into_owned()),
-            clients: Some(vec!["aside".into()]),
-            ..Default::default()
-        },
-        None,
-    )
-    .await
-    .unwrap();
+    let options = LocalParseOptions {
+        home_dir: Some(home.path().to_string_lossy().into_owned()),
+        clients: Some(vec!["aside".into()]),
+        ..Default::default()
+    };
+
+    // Cold and warm persistent-cache parses must return the same deduplicated set.
+    let cold = parse_local_unified_messages_with_pricing(options.clone(), None)
+        .await
+        .unwrap();
+    let warm = parse_local_unified_messages_with_pricing(options.clone(), None)
+        .await
+        .unwrap();
 
     assert_eq!(
-        messages.len(),
+        cold.len(),
         3,
         "shared responseId must deduplicate across sqlite and jsonl"
     );
-    let migrated = messages
+    assert_eq!(warm.len(), 3, "warm cache parse must match cold parse");
+    let migrated = warm
         .iter()
         .find(|m| m.model_id == "gpt-6.1-terra")
         .expect("migrated bayside.sqlite record should be present");
@@ -916,6 +930,40 @@ async fn aside_parses_bayside_sqlite_and_deduplicates_against_messages_jsonl() {
         migrated.dedup_key.as_deref(),
         Some("aside:response:12:openai-codex:resp_migrated")
     );
+
+    // Append a new row via the WAL-backed connection; the next cached parse must see it.
+    insert(
+        "sessWal",
+        1,
+        1_795_671_575_000,
+        "message",
+        serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "model": "gpt-6.1-sol",
+                "provider": "openai-codex",
+                "responseId": "resp_wal",
+                "timestamp": 1_795_671_575_000_i64,
+                "usage": { "input": 300, "output": 40, "cost": { "total": 0.002 } }
+            }
+        }),
+    );
+
+    let after_wal = parse_local_unified_messages_with_pricing(options, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_wal.len(),
+        4,
+        "WAL commit must invalidate the cached bayside.sqlite entry"
+    );
+    let wal_msg = after_wal
+        .iter()
+        .find(|m| m.model_id == "gpt-6.1-sol")
+        .expect("newly committed WAL row should be included");
+    assert_eq!(wal_msg.session_id, "0/sessWal");
+    assert_eq!(wal_msg.tokens.input, 300);
+    assert_eq!(wal_msg.tokens.output, 40);
 }
 
 #[test]
