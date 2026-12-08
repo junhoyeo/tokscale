@@ -55,7 +55,7 @@ impl AuthBackend {
 
 /// Decrypted auth.v2 state. Retains everything needed for a lossless
 /// write-back after a WorkOS refresh rotates the tokens.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthV2 {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -66,6 +66,32 @@ pub struct AuthV2 {
     blob_path: PathBuf,
     key: [u8; 32],
     plaintext: Value,
+    /// Exact bytes of the blob file this session was decrypted from, captured
+    /// at load time so write-back can tell whether Droid rewrote the blob in
+    /// the meantime.
+    source_bytes: Vec<u8>,
+}
+
+/// Tokens, the encryption key and the decrypted plaintext are secret; only
+/// non-secret metadata may ever end up in logs or panic messages.
+impl std::fmt::Debug for AuthV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthV2")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("user_id", &self.user_id)
+            .field("organization_id", &self.organization_id)
+            .field("expires_at", &self.expires_at)
+            .field("backend", &self.backend)
+            .field("blob_path", &self.blob_path)
+            .field("key", &"<redacted>")
+            .field("plaintext", &"<redacted>")
+            .field("source_bytes", &"<redacted>")
+            .finish()
+    }
 }
 
 impl AuthV2 {
@@ -225,12 +251,15 @@ fn backend_key(factory_home: &Path, backend: AuthBackend) -> Result<[u8; 32]> {
     }
 }
 
-fn decrypt_blob(path: &Path, key: &[u8; 32], backend: AuthBackend) -> Result<AuthV2> {
-    let content =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let (iv, tag, ct) = parse_blob(&content)?;
-    let plaintext_bytes = decrypt(key, &iv, &tag, &ct)?;
-    let plaintext = parse_plaintext(&plaintext_bytes)?;
+/// Build the session state from decrypted plaintext. The plaintext must
+/// already be validated by [`parse_plaintext`].
+fn auth_from_plaintext(
+    plaintext: Value,
+    backend: AuthBackend,
+    blob_path: PathBuf,
+    key: [u8; 32],
+    source_bytes: Vec<u8>,
+) -> AuthV2 {
     let access_token = plaintext
         .get("access_token")
         .and_then(Value::as_str)
@@ -250,47 +279,92 @@ fn decrypt_blob(path: &Path, key: &[u8; 32], backend: AuthBackend) -> Result<Aut
         .map(str::to_string)
         .filter(|org| !org.is_empty())
         .or(org_jwt);
-    Ok(AuthV2 {
+    AuthV2 {
         access_token,
         refresh_token,
         user_id,
         organization_id,
         expires_at,
         backend,
-        blob_path: path.to_path_buf(),
-        key: *key,
+        blob_path,
+        key,
         plaintext,
-    })
+        source_bytes,
+    }
+}
+
+fn decrypt_blob(path: &Path, key: &[u8; 32], backend: AuthBackend) -> Result<AuthV2> {
+    let content =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let (iv, tag, ct) = parse_blob(&content)?;
+    let plaintext_bytes = decrypt(key, &iv, &tag, &ct)?;
+    let plaintext = parse_plaintext(&plaintext_bytes)?;
+    Ok(auth_from_plaintext(
+        plaintext,
+        backend,
+        path.to_path_buf(),
+        *key,
+        content.into_bytes(),
+    ))
+}
+
+/// Path of the recovery copy next to a blob: when a write-back cannot be
+/// installed at the real blob path, the rotated credentials are preserved
+/// there rather than dropped (see [`write_back`]).
+fn recovery_path(blob_path: &Path) -> PathBuf {
+    let mut os = blob_path.as_os_str().to_os_string();
+    os.push(".tokscale-recovery");
+    PathBuf::from(os)
+}
+
+/// Pick the freshest session out of every decryptable candidate. Stale
+/// leftover copies (from older installs, other backends or outdated recovery
+/// files) lose to whichever copy Droid actually keeps up to date: strictly
+/// fresher expiries win, a dated session beats an undated one, and ties keep
+/// the earlier candidate — candidates are ordered canonical-before-recovery
+/// so a recovery copy only wins when it is genuinely fresher.
+fn pick_freshest(candidates: Vec<AuthV2>) -> Option<AuthV2> {
+    let mut best: Option<AuthV2> = None;
+    for auth in candidates {
+        let replace = match (&best, auth.expires_at) {
+            (None, _) => true,
+            (Some(current), Some(exp)) => current.expires_at.map(|cur| exp > cur).unwrap_or(true),
+            (Some(_), None) => false,
+        };
+        if replace {
+            best = Some(auth);
+        }
+    }
+    best
 }
 
 /// Load every decryptable auth.v2 backend and return the one holding the
-/// freshest session. Stale leftover copies (from older installs or other
-/// backends) lose to whichever copy Droid actually keeps up to date.
+/// freshest session. Besides each backend's canonical blob, a leftover
+/// recovery copy (`<blob>.tokscale-recovery`, written when an earlier
+/// write-back could not be installed) is considered with the same key and the
+/// same freshness comparison.
 pub fn load_auth_v2(factory_home: &Path) -> Option<AuthV2> {
-    let mut best: Option<AuthV2> = None;
+    let mut candidates = Vec::new();
     for backend in [AuthBackend::LoginKeychain, AuthBackend::File] {
-        let path = factory_home.join(backend.blob_name());
-        if !path.exists() {
+        let canonical = factory_home.join(backend.blob_name());
+        let recovery = recovery_path(&canonical);
+        if !canonical.exists() && !recovery.exists() {
             continue;
         }
         let key = match backend_key(factory_home, backend) {
             Ok(key) => key,
             Err(_) => continue,
         };
-        if let Ok(auth) = decrypt_blob(&path, &key, backend) {
-            let replace = match (&best, auth.expires_at) {
-                (None, _) => true,
-                (Some(current), Some(exp)) => {
-                    current.expires_at.map(|cur| exp > cur).unwrap_or(true)
-                }
-                (Some(_), None) => false,
-            };
-            if replace {
-                best = Some(auth);
+        for path in [canonical, recovery] {
+            if !path.exists() {
+                continue;
+            }
+            if let Ok(auth) = decrypt_blob(&path, &key, backend) {
+                candidates.push(auth);
             }
         }
     }
-    best
+    pick_freshest(candidates)
 }
 
 /// Parse the WorkOS authenticate response into `(access_token, refresh_token)`.
@@ -306,23 +380,12 @@ fn parse_refresh_response(body: &Value) -> Result<(String, String)> {
     Ok((access.to_string(), refresh.to_string()))
 }
 
-/// Re-encrypt the plaintext with rotated tokens and atomically replace the
-/// blob it came from. Every other field is preserved byte-for-byte. After the
-/// rename the file is decrypted again as a round-trip check; the original
-/// bytes are restored if verification fails, so Droid's login can never be
-/// corrupted silently by a write regression.
-fn write_back(auth: &AuthV2, new_access: &str, new_refresh: &str) -> Result<()> {
-    let original_bytes = std::fs::read(&auth.blob_path).context("re-reading blob before write")?;
-    let mut updated = auth.plaintext.clone();
-    updated["access_token"] = Value::String(new_access.to_string());
-    updated["refresh_token"] = Value::String(new_refresh.to_string());
-    let serialized = serde_json::to_vec(&updated).context("serializing updated auth.v2")?;
-    let encoded = encrypt(&auth.key, &serialized)?;
-
-    let tmp_path = auth.blob_path.with_extension("tokscale-tmp");
-    // Create the blob owner-only from the start: a plain `write` followed by
-    // `set_permissions` leaves a window where the rotated credentials are
-    // readable under the process umask.
+/// Install `contents` at `path` by writing `tmp_path` and renaming it over
+/// the target, so concurrent readers never observe a half-written blob. The
+/// temporary file is created owner-only from the start: a plain `write`
+/// followed by `set_permissions` leaves a window where the rotated
+/// credentials are readable under the process umask.
+fn write_blob_atomic(path: &Path, tmp_path: &Path, contents: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -331,24 +394,106 @@ fn write_back(auth: &AuthV2, new_access: &str, new_refresh: &str) -> Result<()> 
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(&tmp_path)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, encoded.as_bytes()))
+            .open(tmp_path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, contents.as_bytes()))
             .context("writing temporary blob")?;
     }
     #[cfg(not(unix))]
-    std::fs::write(&tmp_path, &encoded).context("writing temporary blob")?;
-    std::fs::rename(&tmp_path, &auth.blob_path).context("replacing auth.v2 blob")?;
+    std::fs::write(tmp_path, contents).context("writing temporary blob")?;
+    std::fs::rename(tmp_path, path).context("replacing auth.v2 blob")?;
+    Ok(())
+}
+
+/// Best-effort preservation of a rotated blob that could not be installed at
+/// the real path: once WorkOS consumes the old refresh token server-side the
+/// rotated pair exists only in memory, so losing it here would cost both
+/// tokscale and Droid the session. All errors are ignored — the failure that
+/// triggered the recovery write is the one that matters.
+fn write_recovery_blob(blob_path: &Path, encoded: &str) {
+    let recovery = recovery_path(blob_path);
+    let mut tmp_os = recovery.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let _ = write_blob_atomic(&recovery, Path::new(&tmp_os), encoded);
+}
+
+/// Re-encrypt the plaintext with rotated tokens and atomically replace the
+/// blob it came from. Every other field is preserved byte-for-byte. After the
+/// rename the file is decrypted again as a round-trip check; the original
+/// bytes are restored if verification fails, so Droid's login can never be
+/// corrupted silently by a write regression.
+///
+/// Returns `Ok(true)` when the rotated pair was installed, and `Ok(false)`
+/// when the write was skipped because the blob changed since it was loaded —
+/// a concurrent Droid rotation must win, and the refreshed tokens remain
+/// usable in memory either way. Whenever the encrypted blob was produced but
+/// could not be installed, a copy is preserved next to the blob as
+/// `<blob>.tokscale-recovery`.
+fn write_back(auth: &AuthV2, new_access: &str, new_refresh: &str) -> Result<bool> {
+    let mut updated = auth.plaintext.clone();
+    updated["access_token"] = Value::String(new_access.to_string());
+    updated["refresh_token"] = Value::String(new_refresh.to_string());
+    let serialized = serde_json::to_vec(&updated).context("serializing updated auth.v2")?;
+    let encoded = encrypt(&auth.key, &serialized)?;
+
+    // Compare before writing: if Droid rotated the blob itself since we
+    // loaded it, overwriting would clobber its newer session with our stale
+    // plaintext. The refreshed tokens still work for this run, so skipping
+    // is not an error.
+    let current_bytes = match std::fs::read(&auth.blob_path).context("re-reading blob before write")
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            write_recovery_blob(&auth.blob_path, &encoded);
+            return Err(err);
+        }
+    };
+    if current_bytes != auth.source_bytes {
+        return Ok(false);
+    }
+
+    let tmp_path = auth.blob_path.with_extension("tokscale-tmp");
+    if let Err(err) = write_blob_atomic(&auth.blob_path, &tmp_path, &encoded) {
+        write_recovery_blob(&auth.blob_path, &encoded);
+        return Err(err);
+    }
 
     let verified = decrypt_blob(&auth.blob_path, &auth.key, auth.backend)
         .map(|check| check.access_token == new_access)
         .unwrap_or(false);
     if !verified {
-        let _ = std::fs::write(&auth.blob_path, &original_bytes);
-        return Err(anyhow!(
-            "auth.v2 write-back verification failed; original blob restored"
-        ));
+        write_recovery_blob(&auth.blob_path, &encoded);
+        return match std::fs::write(&auth.blob_path, &current_bytes) {
+            Ok(()) => Err(anyhow!(
+                "auth.v2 write-back verification failed; original blob restored"
+            )),
+            Err(restore_err) => Err(anyhow!(
+                "auth.v2 write-back verification failed and restoring the original blob failed as well ({restore_err}); the blob on disk is the unverified write"
+            )),
+        };
     }
-    Ok(())
+    // The rotated pair landed in the real blob; any recovery copy leftover
+    // from an earlier failed write-back is obsolete.
+    let _ = std::fs::remove_file(recovery_path(&auth.blob_path));
+    Ok(true)
+}
+
+/// WorkOS `refresh_token` grant body. `organization_id` scopes the refreshed
+/// session to the organization Droid is actively operating in — the org
+/// resolved when the blob was loaded, which the cache identity also keys on.
+fn refresh_request_body(
+    client_id: &str,
+    refresh_token: &str,
+    organization_id: Option<&str>,
+) -> Value {
+    let mut body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "client_id": client_id,
+        "refresh_token": refresh_token,
+    });
+    if let Some(org) = organization_id.filter(|org| !org.is_empty()) {
+        body["organization_id"] = Value::String(org.to_string());
+    }
+    body
 }
 
 /// Exchange the refresh token at WorkOS. Rotation retires the presented token
@@ -368,11 +513,11 @@ async fn refresh_and_persist(auth: &AuthV2) -> Result<AuthV2> {
         .context("building HTTP client")?;
     let response = client
         .post(WORKOS_AUTHENTICATE_URL)
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "client_id": client_id,
-            "refresh_token": refresh_token,
-        }))
+        .json(&refresh_request_body(
+            &client_id,
+            &refresh_token,
+            auth.organization_id.as_deref(),
+        ))
         .send()
         .await
         .context("WorkOS refresh request failed")?;
@@ -389,14 +534,30 @@ async fn refresh_and_persist(auth: &AuthV2) -> Result<AuthV2> {
         return Err(anyhow!("WorkOS refresh rejected: {error}"));
     }
     let (new_access, new_refresh) = parse_refresh_response(&body)?;
-    write_back(auth, &new_access, &new_refresh)?;
 
-    // Re-read the freshly written blob so downstream state matches disk.
-    let factory_home = auth
-        .blob_path
-        .parent()
-        .ok_or_else(|| anyhow!("blob path has no parent"))?;
-    load_auth_v2(factory_home).ok_or_else(|| anyhow!("re-reading rotated credentials"))
+    if write_back(auth, &new_access, &new_refresh)? {
+        // Re-read the freshly written blob so downstream state matches disk.
+        let factory_home = auth
+            .blob_path
+            .parent()
+            .ok_or_else(|| anyhow!("blob path has no parent"))?;
+        return load_auth_v2(factory_home).ok_or_else(|| anyhow!("re-reading rotated credentials"));
+    }
+
+    // The write was skipped because Droid rewrote the blob while the refresh
+    // was in flight; its newer session stays authoritative on disk. The
+    // rotated pair WorkOS just minted is valid regardless, so hand it to the
+    // caller in memory rather than failing the run.
+    let mut plaintext = auth.plaintext.clone();
+    plaintext["access_token"] = Value::String(new_access);
+    plaintext["refresh_token"] = Value::String(new_refresh);
+    Ok(auth_from_plaintext(
+        plaintext,
+        auth.backend,
+        auth.blob_path.clone(),
+        auth.key,
+        auth.source_bytes.clone(),
+    ))
 }
 
 /// Resolve a usable Factory user access token from auth.v2, refreshing it
@@ -605,6 +766,7 @@ mod tests {
             blob_path: PathBuf::new(),
             key,
             plaintext: Value::Null,
+            source_bytes: Vec::new(),
         };
         assert!(!auth.needs_refresh(exp - EXPIRY_MARGIN_SECS - 1));
         assert!(auth.needs_refresh(exp - EXPIRY_MARGIN_SECS));
@@ -735,6 +897,201 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "blob must stay owner-only");
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn debug_redacts_secret_material() {
+        let auth = AuthV2 {
+            access_token: "secret-access-token".to_string(),
+            refresh_token: Some("secret-refresh-token".to_string()),
+            user_id: Some("user_abc".to_string()),
+            organization_id: Some("org_xyz".to_string()),
+            expires_at: Some(1_000_000_000),
+            backend: AuthBackend::File,
+            blob_path: PathBuf::from("/tmp/auth.v2.file"),
+            key: test_key(),
+            plaintext: serde_json::json!({"access_token": "secret-access-token"}),
+            source_bytes: b"secret-blob-bytes".to_vec(),
+        };
+        let rendered = format!("{:?}", auth);
+        for secret in [
+            "secret-access-token",
+            "secret-refresh-token",
+            "secret-blob-bytes",
+        ] {
+            assert!(!rendered.contains(secret), "debug output leaks {secret}");
+        }
+        // Non-secret metadata stays visible for troubleshooting.
+        assert!(rendered.contains("user_abc"));
+        assert!(rendered.contains("org_xyz"));
+    }
+
+    fn candidate(backend: AuthBackend, exp: i64, access: &str) -> AuthV2 {
+        AuthV2 {
+            access_token: access.to_string(),
+            refresh_token: None,
+            user_id: None,
+            organization_id: None,
+            expires_at: Some(exp),
+            backend,
+            blob_path: PathBuf::new(),
+            key: [0u8; 32],
+            plaintext: Value::Null,
+            source_bytes: Vec::new(),
+        }
+    }
+
+    // Candidates arrive in load order: keychain backend first, file second,
+    // canonical copy before its recovery copy.
+    #[test]
+    fn pick_freshest_prefers_fresher_keychain_over_stale_file() {
+        let stale = candidate(AuthBackend::File, 1_000_000_000, "file-stale");
+        let fresh = candidate(AuthBackend::LoginKeychain, 2_000_000_000, "keychain-fresh");
+        let best = pick_freshest(vec![fresh, stale]).expect("a winner");
+        assert_eq!(best.access_token, "keychain-fresh");
+    }
+
+    #[test]
+    fn pick_freshest_stale_keychain_does_not_beat_fresher_file() {
+        let fresh = candidate(AuthBackend::File, 2_000_000_000, "file-fresh");
+        let stale = candidate(AuthBackend::LoginKeychain, 1_000_000_000, "keychain-stale");
+        let best = pick_freshest(vec![stale, fresh]).expect("a winner");
+        assert_eq!(best.access_token, "file-fresh");
+    }
+
+    #[test]
+    fn pick_freshest_recovery_only_wins_when_strictly_fresher() {
+        let canonical = candidate(AuthBackend::File, 1_000_000_000, "canonical");
+        let tied = candidate(AuthBackend::File, 1_000_000_000, "recovery-tied");
+        let best = pick_freshest(vec![canonical, tied]).expect("a winner");
+        assert_eq!(
+            best.access_token, "canonical",
+            "ties keep the canonical copy"
+        );
+
+        let canonical = candidate(AuthBackend::File, 1_000_000_000, "canonical");
+        let fresher = candidate(AuthBackend::File, 2_000_000_000, "recovery-fresher");
+        let best = pick_freshest(vec![canonical, fresher]).expect("a winner");
+        assert_eq!(best.access_token, "recovery-fresher");
+    }
+
+    #[test]
+    fn write_back_skips_when_blob_changed_since_load() {
+        let dir = std::env::temp_dir().join(format!("tokscale-test-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = test_key();
+        let old = fake_jwt(1_000_000_000, "user_abc", "org", "client");
+        write_backend(&dir, AuthBackend::File, &key, &old, "rt-old");
+        std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
+        let auth = load_auth_v2(&dir).expect("loads");
+
+        // Droid rotates the blob concurrently: the bytes on disk no longer
+        // match the ones this session was loaded from.
+        let droid = fake_jwt(1_500_000_000, "user_abc", "org", "client");
+        write_backend(&dir, AuthBackend::File, &key, &droid, "rt-droid");
+
+        let ours = fake_jwt(2_000_000_000, "user_abc", "org", "client");
+        let written = write_back(&auth, &ours, "rt-ours").expect("write back");
+        assert!(
+            !written,
+            "write-back must skip when the blob changed since load"
+        );
+
+        // Droid's rotation survives untouched.
+        let reread = load_auth_v2(&dir).expect("re-reads");
+        assert_eq!(reread.access_token, droid);
+        assert_eq!(reread.refresh_token.as_deref(), Some("rt-droid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_back_failure_preserves_rotated_pair_as_recovery() {
+        let dir = std::env::temp_dir().join(format!("tokscale-test-rec-w-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = test_key();
+        let old = fake_jwt(1_000_000_000, "user_abc", "org", "client");
+        write_backend(&dir, AuthBackend::File, &key, &old, "rt-old");
+        std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
+        let auth = load_auth_v2(&dir).expect("loads");
+
+        // Break the blob path so the write-back cannot be installed: reading
+        // a directory fails, which stands in for the disk failing mid-write.
+        std::fs::remove_file(dir.join("auth.v2.file")).unwrap();
+        std::fs::create_dir(dir.join("auth.v2.file")).unwrap();
+
+        let new = fake_jwt(2_000_000_000, "user_abc", "org", "client");
+        assert!(write_back(&auth, &new, "rt-new").is_err());
+
+        let recovery = recovery_path(&auth.blob_path);
+        let recovered = decrypt_blob(&recovery, &key, AuthBackend::File)
+            .expect("rotated pair preserved as a decryptable recovery blob");
+        assert_eq!(recovered.access_token, new);
+        assert_eq!(recovered.refresh_token.as_deref(), Some("rt-new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_auth_v2_prefers_fresher_recovery_over_canonical() {
+        let dir = std::env::temp_dir().join(format!("tokscale-test-rec-l-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = test_key();
+        let stale = fake_jwt(1_000_000_000, "user_abc", "org", "client");
+        let fresh = fake_jwt(2_000_000_000, "user_abc", "org", "client");
+        write_backend(&dir, AuthBackend::File, &key, &stale, "rt-stale");
+        // A recovery copy leftover from a failed write-back, encrypted with
+        // the same backend key and holding the fresher session.
+        let pt = plaintext_json(&fresh, "rt-fresh");
+        let blob = make_blob(&key, &pt, [9u8; 16]);
+        let recovery = recovery_path(&dir.join(AuthBackend::File.blob_name()));
+        std::fs::write(&recovery, blob).unwrap();
+        std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
+
+        let auth = load_auth_v2(&dir).expect("loads");
+        assert_eq!(auth.access_token, fresh);
+        assert_eq!(auth.backend, AuthBackend::File);
+        assert_eq!(auth.blob_path, recovery);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_write_back_removes_recovery_file() {
+        let dir = std::env::temp_dir().join(format!("tokscale-test-rec-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = test_key();
+        let old = fake_jwt(1_000_000_000, "user_abc", "org", "client");
+        write_backend(&dir, AuthBackend::File, &key, &old, "rt-old");
+        std::fs::write(dir.join("auth.v2.key"), B64.encode(key)).unwrap();
+        // Leftover from an earlier failed write-back; content irrelevant.
+        let recovery = recovery_path(&dir.join(AuthBackend::File.blob_name()));
+        std::fs::write(&recovery, "stale-recovery").unwrap();
+        let auth = load_auth_v2(&dir).expect("loads");
+
+        let new = fake_jwt(2_000_000_000, "user_abc", "org", "client");
+        let written = write_back(&auth, &new, "rt-new").expect("write back");
+        assert!(written);
+        assert!(
+            !recovery.exists(),
+            "successful write-back clears the recovery copy"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_request_body_includes_organization_when_present() {
+        let body = refresh_request_body("client_123", "rt", Some("ext-org-123"));
+        assert_eq!(
+            body.get("organization_id").and_then(Value::as_str),
+            Some("ext-org-123")
+        );
+        assert_eq!(
+            body.get("grant_type").and_then(Value::as_str),
+            Some("refresh_token")
+        );
+
+        for missing in [None, Some("")] {
+            let body = refresh_request_body("client_123", "rt", missing);
+            assert!(body.get("organization_id").is_none());
         }
     }
 }
