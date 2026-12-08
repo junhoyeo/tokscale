@@ -189,8 +189,13 @@ fn rejected_credential_error(
     credentials: &FactoryCredentials,
     status: reqwest::StatusCode,
 ) -> String {
+    let remediation = if credentials.source.contains("auth.v2") {
+        "run `droid` once to renew the session"
+    } else {
+        "refresh FACTORY_API_KEY or FACTORY_BEARER_TOKEN, or remove a stale ~/.factory/auth.json fallback"
+    };
     format!(
-        "Factory rejected the credential from {} (HTTP {status}); refresh FACTORY_API_KEY or FACTORY_BEARER_TOKEN, or remove a stale ~/.factory/auth.json fallback",
+        "Factory rejected the credential from {} (HTTP {status}); {remediation}",
         credentials.source
     )
 }

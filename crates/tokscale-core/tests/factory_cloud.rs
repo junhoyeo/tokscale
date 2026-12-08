@@ -130,6 +130,55 @@ async fn factory_cloud_cache_is_discovered_parsed_and_priced() {
 
 #[tokio::test]
 #[serial]
+async fn session_scoped_cache_requires_matching_active_identity() {
+    let _guard = isolate_factory_cloud_environment();
+    let home_dir = common::temp_home();
+    let home = home_dir.path();
+    let mut cache: serde_json::Value = serde_json::from_str(CACHE).unwrap();
+    cache["identity"] = serde_json::json!("user:user-a:org:org-1");
+    let cache_path = write_factory_cloud_cache(home, &serde_json::to_string(&cache).unwrap());
+    let cache_dir = cache_path.parent().unwrap();
+
+    // No sidecar at all: the session cache must not be trusted.
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert!(messages.is_empty(), "no sidecar means no active session proof");
+
+    // A sidecar for a different user or org excludes the cache.
+    fs::write(cache_dir.join("active-identity"), "user:user-b:org:org-1").unwrap();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert!(messages.is_empty(), "another user's cache must not count");
+    fs::write(cache_dir.join("active-identity"), "user:user-a:org:org-2").unwrap();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert!(messages.is_empty(), "another org's cache must not count");
+
+    // An empty sidecar (signed out) excludes it too.
+    fs::write(cache_dir.join("active-identity"), "").unwrap();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert!(messages.is_empty(), "signed-out session must not count");
+
+    // The matching identity admits it again.
+    fs::write(cache_dir.join("active-identity"), "user:user-a:org:org-1").unwrap();
+    let messages =
+        parse_local_unified_messages_with_pricing_uncached(factory_cloud_options(home), None)
+            .await
+            .unwrap();
+    assert_eq!(messages.len(), 1);
+}
+
+#[tokio::test]
+#[serial]
 async fn factory_cloud_cache_requires_matching_credential_scope() {
     let _guard = isolate_factory_cloud_environment();
     let home_dir = common::temp_home();

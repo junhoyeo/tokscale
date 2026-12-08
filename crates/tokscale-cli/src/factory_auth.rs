@@ -60,6 +60,7 @@ pub struct AuthV2 {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub user_id: Option<String>,
+    pub organization_id: Option<String>,
     pub expires_at: Option<i64>,
     pub backend: AuthBackend,
     blob_path: PathBuf,
@@ -239,11 +240,21 @@ fn decrypt_blob(path: &Path, key: &[u8; 32], backend: AuthBackend) -> Result<Aut
         .get("refresh_token")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let (expires_at, user_id, _org, _) = jwt_claims(&access_token);
+    let (expires_at, user_id, org_jwt, _) = jwt_claims(&access_token);
+    // The plaintext records which org Droid is actively operating in; the JWT
+    // claim only reflects the org the token was minted for and goes stale when
+    // the user switches organizations without re-authenticating.
+    let organization_id = plaintext
+        .get("active_organization_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|org| !org.is_empty())
+        .or(org_jwt);
     Ok(AuthV2 {
         access_token,
         refresh_token,
         user_id,
+        organization_id,
         expires_at,
         backend,
         blob_path: path.to_path_buf(),
@@ -309,12 +320,23 @@ fn write_back(auth: &AuthV2, new_access: &str, new_refresh: &str) -> Result<()> 
     let encoded = encrypt(&auth.key, &serialized)?;
 
     let tmp_path = auth.blob_path.with_extension("tokscale-tmp");
-    std::fs::write(&tmp_path, &encoded).context("writing temporary blob")?;
+    // Create the blob owner-only from the start: a plain `write` followed by
+    // `set_permissions` leaves a window where the rotated credentials are
+    // readable under the process umask.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, encoded.as_bytes()))
+            .context("writing temporary blob")?;
     }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp_path, &encoded).context("writing temporary blob")?;
     std::fs::rename(&tmp_path, &auth.blob_path).context("replacing auth.v2 blob")?;
 
     let verified = decrypt_blob(&auth.blob_path, &auth.key, auth.backend)
@@ -577,6 +599,7 @@ mod tests {
             access_token: String::new(),
             refresh_token: None,
             user_id: None,
+            organization_id: None,
             expires_at: Some(exp),
             backend: AuthBackend::File,
             blob_path: PathBuf::new(),
@@ -628,6 +651,8 @@ mod tests {
         assert_eq!(auth.access_token, token);
         assert_eq!(auth.refresh_token.as_deref(), Some("rt"));
         assert_eq!(auth.user_id.as_deref(), Some("user_abc"));
+        // active_organization_id wins over the JWT org_id claim.
+        assert_eq!(auth.organization_id.as_deref(), Some("ext-org-123"));
         assert_eq!(auth.expires_at, Some(2_000_000_000));
         let _ = std::fs::remove_dir_all(&dir);
     }

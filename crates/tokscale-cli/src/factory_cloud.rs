@@ -383,20 +383,16 @@ async fn fetch_subscription_rows(
 }
 
 /// Subscription rows merge by date alone: freshly synced days overwrite the
-/// previous copy of the same day, older rows pass through untouched.
-fn merge_subscription_rows(
-    previous: &[Value],
-    mut fresh: Vec<Value>,
-    refresh_start: NaiveDate,
-) -> Vec<Value> {
-    let mut merged: Vec<Value> = previous
-        .iter()
-        .filter(|row| row_date(row).is_some_and(|date| date < refresh_start))
-        .cloned()
-        .collect();
-    merged.append(&mut fresh);
+/// previous copy of the same day, everything else passes through untouched.
+/// The merge is a per-date upsert rather than a window replacement on
+/// purpose: individual day fetches are allowed to fail, and dropping every
+/// cached row inside the refresh window would lose those days' history
+/// whenever the endpoint has a bad moment.
+fn merge_subscription_rows(previous: &[Value], mut fresh: Vec<Value>) -> Vec<Value> {
     let mut by_date = HashMap::new();
-    for row in merged {
+    let mut rows: Vec<Value> = previous.to_vec();
+    rows.append(&mut fresh);
+    for row in rows {
         if let Some(date) = row.get("date").and_then(Value::as_str) {
             by_date.insert(date.to_string(), row);
         }
@@ -465,9 +461,43 @@ fn cache_identity(
 ) -> String {
     match (analytics, user_auth) {
         (Some(credentials), _) => credentials_identity(credentials),
-        (None, Some(auth)) => format!("user:{}", auth.user_id.as_deref().unwrap_or("unknown")),
+        (None, Some(auth)) => {
+            let user = auth.user_id.as_deref().unwrap_or("unknown");
+            // Usage endpoints are organization-scoped, so the org belongs in
+            // the cache identity: switching the active org must not mix the
+            // previous org's consumption rows into reports.
+            match auth.organization_id.as_deref().filter(|org| !org.is_empty()) {
+                Some(org) => format!("user:{user}:org:{org}"),
+                None => format!("user:{user}"),
+            }
+        }
         (None, None) => "unscoped".to_string(),
     }
+}
+
+/// Persist the active identity next to the cache so tokscale-core — which
+/// cannot decrypt auth.v2 itself — can refuse to aggregate rows that belong
+/// to a different Factory user or organization. The file is rewritten on
+/// every report: an empty file means no Factory session is active at all.
+fn write_active_identity_sidecar() {
+    let cache_dir = get_factory_cloud_cache_dir();
+    if !cache_dir.exists() {
+        return;
+    }
+    let analytics = load_credentials();
+    let local_auth =
+        crate::factory_auth::factory_home_dir().and_then(|home| crate::factory_auth::load_auth_v2(&home));
+    let identity = match (
+        analytics.as_ref().map(|(credentials, _)| credentials),
+        local_auth.as_ref(),
+    ) {
+        (None, None) => String::new(),
+        pair => cache_identity(pair.0, pair.1),
+    };
+    let _ = crate::commands::usage::helpers::atomic_write_secret(
+        &cache_dir.join("active-identity"),
+        identity.as_bytes(),
+    );
 }
 
 pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
@@ -585,9 +615,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             None => previous_items,
         };
         let subscription_items = match subscription_rows {
-            Some(fresh) => {
-                merge_subscription_rows(&previous_subscription, fresh, subscription_start)
-            }
+            Some(fresh) => merge_subscription_rows(&previous_subscription, fresh),
             None => previous_subscription,
         };
         let user_ids = analytics
@@ -656,6 +684,10 @@ pub fn sync_failure_warning(error: &str, had_cache: bool) -> String {
 }
 
 pub fn auto_sync_for_local_report() -> Option<String> {
+    // The sidecar must be refreshed before every gate: logging out of Droid
+    // makes `has_credentials` false, and the core parser still has to learn
+    // that the previously active session is gone.
+    write_active_identity_sidecar();
     if tokscale_core::network::is_offline() || !has_credentials() {
         return None;
     }
@@ -1013,21 +1045,36 @@ mod tests {
             serde_json::json!({"date": "2026-12-01", "billable_tokens": 200}),
             serde_json::json!({"date": "2026-12-02", "billable_tokens": 300}),
         ];
-        let start = NaiveDate::parse_from_str("2026-11-15", "%Y-%m-%d").unwrap();
-        let merged = merge_subscription_rows(&previous, fresh, start);
+        let merged = merge_subscription_rows(&previous, fresh);
         assert_eq!(merged.len(), 3);
-        // Rows older than the refresh window pass through untouched…
+        // Rows the fresh fetch did not return pass through untouched…
         let november = merged
             .iter()
             .find(|row| row["date"] == "2026-11-01")
             .unwrap();
         assert_eq!(november["billable_tokens"], 50);
-        // …while overlapping rows inside the window take the fresh values.
+        // …while overlapping rows take the fresh values.
         let december = merged
             .iter()
             .find(|row| row["date"] == "2026-12-01")
             .unwrap();
         assert_eq!(december["billable_tokens"], 200);
+    }
+
+    #[test]
+    fn subscription_merge_keeps_rows_for_days_the_fresh_fetch_missed() {
+        // Per-day fetch failures are tolerated; a missing day must not wipe
+        // its previously synced row from the cache.
+        let previous = vec![
+            serde_json::json!({"date": "2026-12-01", "billable_tokens": 100}),
+            serde_json::json!({"date": "2026-12-02", "billable_tokens": 150}),
+        ];
+        let fresh = vec![serde_json::json!({"date": "2026-12-01", "billable_tokens": 100})];
+        let merged = merge_subscription_rows(&previous, fresh);
+        assert_eq!(merged.len(), 2);
+        assert!(merged
+            .iter()
+            .any(|row| row["date"] == "2026-12-02" && row["billable_tokens"] == 150));
     }
 
     #[test]

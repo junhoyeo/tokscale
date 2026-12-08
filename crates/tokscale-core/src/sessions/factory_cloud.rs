@@ -199,14 +199,36 @@ pub fn cache_identity_is_eligible(
     })
 }
 
+/// Identity the CLI last resolved for the active Factory session, written to
+/// `active-identity` next to the cache at the start of every report. The core
+/// cannot decrypt auth.v2 itself, so this sidecar is the only way to learn
+/// which user (and organization) is signed in right now.
+fn active_identity_sidecar(cache_dir: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(cache_dir.join("active-identity")).ok()?;
+    Some(content.trim().to_string())
+}
+
 pub fn usage_cache_is_eligible(path: &Path) -> bool {
     let Some(cache_dir) = path.parent() else {
         return false;
     };
-    let Some((credentials, _)) = load_credentials(cache_dir) else {
-        return true;
-    };
-    cache_identity_is_eligible(usage_cache_identity(path).as_deref(), Some(&credentials))
+    if let Some((credentials, _)) = load_credentials(cache_dir) {
+        return cache_identity_is_eligible(usage_cache_identity(path).as_deref(), Some(&credentials));
+    }
+    // Session-scoped caches are written under a `user:` identity. Without an
+    // analytics key the credentials comparison has nothing to check against,
+    // so a cache synced by one Factory account would otherwise keep counting
+    // after the user signs into a different account — or signs out entirely.
+    // Only the CLI's active-identity sidecar can confirm the cache still
+    // belongs to the session using this machine.
+    let cache_identity = usage_cache_identity(path);
+    if cache_identity.as_deref().is_some_and(|id| id.starts_with("user:")) {
+        return match active_identity_sidecar(cache_dir) {
+            Some(active) => !active.is_empty() && cache_identity.as_deref() == Some(active.as_str()),
+            None => false,
+        };
+    }
+    true
 }
 
 pub fn report_scope_identity(path: &Path) -> String {
