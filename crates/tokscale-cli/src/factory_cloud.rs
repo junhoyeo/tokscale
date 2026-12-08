@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use chrono::{Duration, NaiveDate};
 use colored::Colorize;
 use fs2::FileExt;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -32,8 +33,15 @@ pub const AUTO_SYNC_FRESHNESS: std::time::Duration = std::time::Duration::from_s
 struct FactoryCloudUsageCache {
     version: i32,
     synced_at: String,
-    /// Fingerprint of the API key whose team produced `items`.
+    /// Fingerprint of the API key whose team produced `items` — or the session
+    /// identity itself when no analytics key exists. Gates the analytics rows.
     identity: Option<String>,
+    /// Session identity (`user:<id>[:org:<org>]`) under which the subscription
+    /// rows were fetched. Independent of `identity` because the two sources
+    /// are independent: a mixed cache carries the key fingerprint in
+    /// `identity` and the Droid session here.
+    #[serde(default)]
+    subscription_identity: Option<String>,
     #[serde(default)]
     user_ids: Vec<String>,
     #[serde(default)]
@@ -343,43 +351,67 @@ fn billable_tokens(body: &Value) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
-/// Fetch the daily series for the window, tolerating individual day failures
-/// but aborting on credential rejection. Days with zero usage produce no row.
+/// In-flight day fetches during a subscription sync. The rolling window is
+/// ~90 one-POST-per-day requests, which serialize into minutes on the report
+/// path; a small bounded fan-out keeps wall time down without hammering the
+/// endpoint.
+const SUBSCRIPTION_FETCH_CONCURRENCY: usize = 6;
+/// Individual day fetches are allowed to fail, but only a few: more failed
+/// days than this means the endpoint is having a bad moment rather than a few
+/// unlucky requests, and the whole subscription sync aborts.
+const SUBSCRIPTION_FAILURE_CAP: usize = 5;
+
+/// Fetch the daily series for the window. Days are requested with bounded
+/// concurrency; individual failures are tolerated up to a total cap and
+/// reported in the returned failure list, while credential rejection aborts
+/// the remaining fetches immediately. Every successfully fetched day emits a
+/// row — zero usage included — so a day whose consumption dropped to zero
+/// overwrites its previously synced row instead of keeping it stale.
 async fn fetch_subscription_rows(
     client: &reqwest::Client,
     token: &str,
     start: NaiveDate,
     end: NaiveDate,
-) -> Result<Vec<Value>> {
-    let mut rows = Vec::new();
+) -> Result<(Vec<Value>, Vec<NaiveDate>)> {
+    let mut dates = Vec::new();
     let mut date = start;
-    let mut consecutive_failures = 0u32;
     while date <= end {
-        match fetch_subscription_day(client, token, date).await {
+        dates.push(date);
+        date += Duration::days(1);
+    }
+    let mut responses = futures::stream::iter(
+        dates
+            .into_iter()
+            .map(|date| async move { (date, fetch_subscription_day(client, token, date).await) }),
+    )
+    .buffered(SUBSCRIPTION_FETCH_CONCURRENCY);
+    let mut rows = Vec::new();
+    let mut failed = Vec::new();
+    // `buffered` yields responses in request order, so rows stay sorted by date.
+    while let Some((date, result)) = responses.next().await {
+        match result {
             Ok(body) => {
-                consecutive_failures = 0;
-                if let Some(tokens) = billable_tokens(&body) {
-                    if tokens > 0 {
-                        rows.push(serde_json::json!({
-                            "date": date.to_string(),
-                            "billable_tokens": tokens,
-                        }));
-                    }
-                }
+                rows.push(serde_json::json!({
+                    "date": date.to_string(),
+                    "billable_tokens": billable_tokens(&body).unwrap_or(0),
+                }));
             }
             Err(error) => {
+                // Dropping the stream cancels the remaining in-flight days.
                 if format!("{error:#}").contains("unauthorized") {
                     anyhow::bail!("Factory rejected the user session token for subscription usage");
                 }
-                consecutive_failures += 1;
-                if consecutive_failures >= 5 {
-                    anyhow::bail!("Factory subscription usage requests keep failing: {error:#}");
+                failed.push(date);
+                if failed.len() > SUBSCRIPTION_FAILURE_CAP {
+                    anyhow::bail!(
+                        "Factory subscription usage requests keep failing ({} days failed so far): {error:#}",
+                        failed.len()
+                    );
                 }
             }
         }
-        date += Duration::days(1);
     }
-    Ok(rows)
+    Ok((rows, failed))
 }
 
 /// Subscription rows merge by date alone: freshly synced days overwrite the
@@ -452,52 +484,63 @@ async fn fetch_analytics_rows(
     fetch_rows(client, &credentials.api_key, start, end).await
 }
 
-/// Identity scoping the cache. Analytics-key users keep the long-standing
-/// key fingerprint so existing caches stay valid; session-only users (the
-/// common non-Enterprise case) are scoped by their Factory user id.
+/// Identity of a Droid session: `user:<id>`, plus `:org:<org>` when an
+/// organization is active. Usage endpoints are organization-scoped, so the
+/// org belongs in the identity: switching the active org must not mix the
+/// previous org's consumption rows into reports.
+fn session_identity(auth: &crate::factory_auth::AuthV2) -> String {
+    let user = auth.user_id.as_deref().unwrap_or("unknown");
+    match auth
+        .organization_id
+        .as_deref()
+        .filter(|org| !org.is_empty())
+    {
+        Some(org) => format!("user:{user}:org:{org}"),
+        None => format!("user:{user}"),
+    }
+}
+
+/// Identity scoping the cache's analytics rows. Analytics-key users keep the
+/// long-standing key fingerprint so existing caches stay valid; session-only
+/// users (the common non-Enterprise case) are scoped by their Factory user id.
 fn cache_identity(
     analytics: Option<&FactoryCloudCredentials>,
     user_auth: Option<&crate::factory_auth::AuthV2>,
 ) -> String {
     match (analytics, user_auth) {
         (Some(credentials), _) => credentials_identity(credentials),
-        (None, Some(auth)) => {
-            let user = auth.user_id.as_deref().unwrap_or("unknown");
-            // Usage endpoints are organization-scoped, so the org belongs in
-            // the cache identity: switching the active org must not mix the
-            // previous org's consumption rows into reports.
-            match auth.organization_id.as_deref().filter(|org| !org.is_empty()) {
-                Some(org) => format!("user:{user}:org:{org}"),
-                None => format!("user:{user}"),
-            }
-        }
+        (None, Some(auth)) => session_identity(auth),
         (None, None) => "unscoped".to_string(),
     }
 }
 
-/// Persist the active identity next to the cache so tokscale-core — which
-/// cannot decrypt auth.v2 itself — can refuse to aggregate rows that belong
-/// to a different Factory user or organization. The file is rewritten on
-/// every report: an empty file means no Factory session is active at all.
+/// Persist the active SESSION identity next to the cache so tokscale-core —
+/// which cannot decrypt auth.v2 itself — can refuse to aggregate subscription
+/// rows that belong to a different Factory user or organization. The file is
+/// rewritten on every report: an empty file means no Factory session is
+/// active at all. The analytics fingerprint is never written here; analytics
+/// rows are scoped by the credentials comparison and need no sidecar.
 fn write_active_identity_sidecar() {
     let cache_dir = get_factory_cloud_cache_dir();
     if !cache_dir.exists() {
         return;
     }
-    let analytics = load_credentials();
-    let local_auth =
-        crate::factory_auth::factory_home_dir().and_then(|home| crate::factory_auth::load_auth_v2(&home));
-    let identity = match (
-        analytics.as_ref().map(|(credentials, _)| credentials),
-        local_auth.as_ref(),
-    ) {
-        (None, None) => String::new(),
-        pair => cache_identity(pair.0, pair.1),
-    };
-    let _ = crate::commands::usage::helpers::atomic_write_secret(
+    let identity = crate::factory_auth::factory_home_dir()
+        .and_then(|home| crate::factory_auth::load_auth_v2(&home))
+        .map(|auth| session_identity(&auth))
+        .unwrap_or_default();
+    // Fail closed: when the write cannot complete — most critically during
+    // logout or an account switch — a stale sidecar must not survive, or the
+    // core would keep accepting the previous session's rows. An absent
+    // sidecar rejects session-scoped rows instead.
+    if crate::commands::usage::helpers::atomic_write_secret(
         &cache_dir.join("active-identity"),
         identity.as_bytes(),
-    );
+    )
+    .is_err()
+    {
+        let _ = fs::remove_file(cache_dir.join("active-identity"));
+    }
 }
 
 pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
@@ -557,6 +600,13 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
     // key, subscription consumption needs the user session. Most users only
     // have one of them, and a failure in either must not lose the other.
     let mut errors: Vec<String> = Vec::new();
+    // A session that exists but cannot be used (expired beyond refresh, a
+    // backend that stopped decrypting) means no subscription fetch runs at
+    // all and the cached rows silently go stale — surface it like any other
+    // source failure instead of reporting a clean sync.
+    if let Some(error) = &session_error {
+        errors.push(format!("session: {error}"));
+    }
     let mut analytics_rows: Option<Vec<Value>> = None;
     if let Some((credentials, _)) = &analytics {
         match fetch_analytics_rows(&client, credentials, start, end).await {
@@ -572,15 +622,25 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
     let subscription_start = end - Duration::days(REFRESH_WINDOW_DAYS);
     let mut subscription_rows: Option<Vec<Value>> = None;
     if let Some(auth) = &user_auth {
-        match fetch_subscription_rows(
-            &client,
-            &auth.access_token,
-            subscription_start,
-            end,
-        )
-        .await
-        {
-            Ok(rows) => subscription_rows = Some(rows),
+        match fetch_subscription_rows(&client, &auth.access_token, subscription_start, end).await {
+            Ok((rows, failed_days)) => {
+                if !failed_days.is_empty() {
+                    // The per-date upsert merge keeps the previously synced
+                    // rows for days this fetch missed, so no history is lost —
+                    // but those rows are now stale, and the sync must not
+                    // report itself complete.
+                    let dates = failed_days
+                        .iter()
+                        .map(|date| date.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    errors.push(format!(
+                        "subscription: {} day(s) failed to fetch: {dates}",
+                        failed_days.len()
+                    ));
+                }
+                subscription_rows = Some(rows);
+            }
             Err(error) => errors.push(format!("subscription: {error:#}")),
         }
     }
@@ -614,6 +674,17 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             Some(fresh) => merge_rows(&previous_items, fresh, start),
             None => previous_items,
         };
+        // When the subscription fetch ran it produced every in-window row
+        // under the active session, so the merged rows are stamped with it.
+        // When no fetch ran the rows are pure carry-over and keep the stamp
+        // of the session that originally fetched them.
+        let subscription_identity = if subscription_rows.is_some() {
+            user_auth.as_ref().map(session_identity)
+        } else {
+            previous
+                .as_ref()
+                .and_then(|cache| cache.subscription_identity.clone())
+        };
         let subscription_items = match subscription_rows {
             Some(fresh) => merge_subscription_rows(&previous_subscription, fresh),
             None => previous_subscription,
@@ -626,6 +697,7 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
             version: 1,
             synced_at: chrono::Utc::now().to_rfc3339(),
             identity: Some(identity.clone()),
+            subscription_identity,
             user_ids,
             billing_strategy: analytics.as_ref().map(|_| "byok_only".to_string()),
             items,
@@ -647,6 +719,12 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
     }
 
     clear_sync_failure();
+    // A standalone `factory-cloud sync` can be what creates the cache dir, in
+    // which case no report-time sidecar write has ever landed in it; the rows
+    // just stamped with the session identity must not sit unreadable until
+    // the next report. Reports rewrite the sidecar first either way, so this
+    // only ever repeats the same content.
+    write_active_identity_sidecar();
     let final_cache = load_usage_cache();
     let rows = final_cache
         .as_ref()
@@ -661,12 +739,14 @@ pub async fn sync_factory_cloud_cache(full: bool) -> SyncFactoryCloudResult {
         .map(|cache| cache.subscription_items.len())
         .unwrap_or(0);
     SyncFactoryCloudResult {
-        synced: true,
+        // Rows from every successful source are written either way, but a
+        // sync with any failure is not "synced": automation must be able to
+        // treat incomplete history as incomplete.
+        synced: errors.is_empty(),
         rows,
         token_rows,
         subscription_rows: subscription_count,
         billing_strategy: analytics.as_ref().map(|_| "byok_only".to_string()),
-        // Partial failure still syncs, but the caller should know.
         error: if errors.is_empty() {
             None
         } else {
@@ -1075,6 +1155,19 @@ mod tests {
         assert!(merged
             .iter()
             .any(|row| row["date"] == "2026-12-02" && row["billable_tokens"] == 150));
+    }
+
+    #[test]
+    fn subscription_merge_lets_zero_rows_overwrite_stale_positives() {
+        // A day whose consumption drops to zero must clear its previously
+        // synced positive row instead of reporting it forever: the fetch
+        // emits explicit zero rows for every successful day and the per-date
+        // upsert lets them overwrite. The core parser skips nonpositive rows.
+        let previous = vec![serde_json::json!({"date": "2026-12-01", "billable_tokens": 100})];
+        let fresh = vec![serde_json::json!({"date": "2026-12-01", "billable_tokens": 0})];
+        let merged = merge_subscription_rows(&previous, fresh);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["billable_tokens"], 0);
     }
 
     #[test]

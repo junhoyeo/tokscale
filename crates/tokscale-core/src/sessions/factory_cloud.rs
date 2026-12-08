@@ -138,8 +138,22 @@ pub fn credentials_identity(credentials: &FactoryCloudCredentials) -> String {
         .collect()
 }
 
+/// Identity fields of a usage cache. `identity` scopes the analytics (`items`)
+/// section — the API key fingerprint, or the session identity for session-only
+/// caches — while `subscription_identity` records the session the
+/// `subscriptionItems` rows were fetched under. The two are independent: a
+/// cache written with both sources carries the key fingerprint in `identity`
+/// and the Droid session in `subscriptionIdentity`.
+#[derive(Default)]
+struct UsageCacheIdentities {
+    identity: Option<String>,
+    subscription_identity: Option<String>,
+}
+
 struct FactoryCloudUsageIdentityVisitor<'a> {
-    identity: &'a mut Option<String>,
+    identities: &'a mut UsageCacheIdentities,
+    seen_identity: bool,
+    seen_subscription_identity: bool,
 }
 
 impl<'de> Visitor<'de> for FactoryCloudUsageIdentityVisitor<'_> {
@@ -149,45 +163,67 @@ impl<'de> Visitor<'de> for FactoryCloudUsageIdentityVisitor<'_> {
         formatter.write_str("a Factory Cloud usage cache object with identity before items")
     }
 
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    fn visit_map<A>(mut self, mut map: A) -> Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
+        // Key order is not guaranteed: the CLI writes `subscriptionIdentity`
+        // before `items`, but a cache round-tripped through a sorted-key
+        // serializer orders them the other way, so the scan cannot stop at
+        // `items` — it skips values wholesale instead. Everything is still
+        // bounded by IDENTITY_SCAN_LIMIT; a `subscriptionIdentity` hidden
+        // behind more than that much `items` data is simply not found, which
+        // fails closed (subscription rows stay rejected).
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "identity" => {
-                    *self.identity = map
+                    self.identities.identity = map
                         .next_value::<Option<String>>()?
                         .filter(|identity| !identity.trim().is_empty());
-                    return Err(serde::de::Error::custom("Factory Cloud identity captured"));
+                    self.seen_identity = true;
                 }
-                "items" => {
-                    return Err(serde::de::Error::custom(
-                        "Factory Cloud items reached before identity",
-                    ));
+                "subscriptionIdentity" => {
+                    self.identities.subscription_identity = map
+                        .next_value::<Option<String>>()?
+                        .filter(|identity| !identity.trim().is_empty());
+                    self.seen_subscription_identity = true;
                 }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
+            }
+            if self.seen_identity && self.seen_subscription_identity {
+                return Err(serde::de::Error::custom(
+                    "Factory Cloud identities captured",
+                ));
             }
         }
         Ok(())
     }
 }
 
-fn usage_cache_identity_from_reader<R: Read>(reader: R) -> Option<String> {
+fn usage_cache_identities_from_reader<R: Read>(reader: R) -> UsageCacheIdentities {
     let limited = reader.take(IDENTITY_SCAN_LIMIT);
     let buffered = BufReader::with_capacity(IDENTITY_READER_CAPACITY, limited);
     let mut deserializer = serde_json::Deserializer::from_reader(buffered);
-    let mut identity = None;
+    let mut identities = UsageCacheIdentities::default();
     let _ = deserializer.deserialize_map(FactoryCloudUsageIdentityVisitor {
-        identity: &mut identity,
+        identities: &mut identities,
+        seen_identity: false,
+        seen_subscription_identity: false,
     });
-    identity
+    identities
+}
+
+fn usage_cache_identities(path: &Path) -> UsageCacheIdentities {
+    File::open(path)
+        .ok()
+        .map(usage_cache_identities_from_reader)
+        .unwrap_or_default()
 }
 
 pub fn usage_cache_identity(path: &Path) -> Option<String> {
-    usage_cache_identity_from_reader(File::open(path).ok()?)
+    usage_cache_identities(path).identity
 }
 
 pub fn cache_identity_is_eligible(
@@ -208,27 +244,67 @@ fn active_identity_sidecar(cache_dir: &Path) -> Option<String> {
     Some(content.trim().to_string())
 }
 
+/// Session identity the subscription rows were fetched under. Caches written
+/// before the `subscriptionIdentity` field existed carry no explicit stamp;
+/// session-only caches from that version are still recognized through their
+/// `user:` file identity. Mixed caches from that version (key fingerprint,
+/// subscription rows, no stamp) cannot prove their rows' provenance, so their
+/// subscription rows stay rejected until the next sync rewrites the cache.
+fn subscription_provenance<'a>(
+    cache_identity: Option<&'a str>,
+    subscription_identity: Option<&'a str>,
+) -> Option<&'a str> {
+    subscription_identity.or_else(|| cache_identity.filter(|id| id.starts_with("user:")))
+}
+
+/// Analytics rows (`items`) are admitted when the cache identity matches the
+/// fingerprint of the analytics credential present in the cache dir or the
+/// environment. With no credential at all there is nothing to compare
+/// against, so rows are admitted as before (legacy behavior).
+fn analytics_rows_admitted(cache_dir: &Path, cache_identity: Option<&str>) -> bool {
+    let credentials = load_credentials(cache_dir).map(|(credentials, _)| credentials);
+    cache_identity_is_eligible(cache_identity, credentials.as_ref())
+}
+
+/// Subscription rows are admitted only when the session they were fetched
+/// under still matches the CLI's active-identity sidecar. Without a sidecar —
+/// or with an empty one, meaning no Droid session is active — the rows could
+/// belong to a signed-out or replaced account and must not count.
+fn subscription_rows_admitted(cache_dir: &Path, provenance: Option<&str>) -> bool {
+    let Some(provenance) = provenance else {
+        return false;
+    };
+    match active_identity_sidecar(cache_dir) {
+        Some(active) => !active.is_empty() && active == provenance,
+        None => false,
+    }
+}
+
+/// The two sections of a cache are scoped independently: `items` by the
+/// analytics credential comparison, `subscriptionItems` by the session
+/// sidecar. A file is eligible when either section admits rows. Session-only
+/// caches are written under a `user:` identity and their `items` section is
+/// empty by construction (the CLI prefers the analytics fingerprint whenever
+/// both sources exist), so the analytics gate — which passes vacuously when
+/// no credentials exist — must not make them eligible on its own.
 pub fn usage_cache_is_eligible(path: &Path) -> bool {
     let Some(cache_dir) = path.parent() else {
         return false;
     };
-    if let Some((credentials, _)) = load_credentials(cache_dir) {
-        return cache_identity_is_eligible(usage_cache_identity(path).as_deref(), Some(&credentials));
+    let identities = usage_cache_identities(path);
+    let provenance = subscription_provenance(
+        identities.identity.as_deref(),
+        identities.subscription_identity.as_deref(),
+    );
+    let subscription_admitted = subscription_rows_admitted(cache_dir, provenance);
+    if identities
+        .identity
+        .as_deref()
+        .is_some_and(|id| id.starts_with("user:"))
+    {
+        return subscription_admitted;
     }
-    // Session-scoped caches are written under a `user:` identity. Without an
-    // analytics key the credentials comparison has nothing to check against,
-    // so a cache synced by one Factory account would otherwise keep counting
-    // after the user signs into a different account — or signs out entirely.
-    // Only the CLI's active-identity sidecar can confirm the cache still
-    // belongs to the session using this machine.
-    let cache_identity = usage_cache_identity(path);
-    if cache_identity.as_deref().is_some_and(|id| id.starts_with("user:")) {
-        return match active_identity_sidecar(cache_dir) {
-            Some(active) => !active.is_empty() && cache_identity.as_deref() == Some(active.as_str()),
-            None => false,
-        };
-    }
-    true
+    subscription_admitted || analytics_rows_admitted(cache_dir, identities.identity.as_deref())
 }
 
 pub fn report_scope_identity(path: &Path) -> String {
@@ -236,13 +312,14 @@ pub fn report_scope_identity(path: &Path) -> String {
         .parent()
         .and_then(load_credentials)
         .map(|(credentials, _)| credentials_identity(&credentials));
-    let cached = usage_cache_identity(path);
-    match active {
+    let identities = usage_cache_identities(path);
+    let cached = identities.identity;
+    let mut scope = match active {
         Some(active) if cached.as_deref() == Some(active.as_str()) => {
             format!("active:{active}:eligible")
         }
         Some(active) => format!("active:{active}:ineligible"),
-        None => match cached {
+        None => match cached.as_deref() {
             Some(cached) => {
                 let digest = Sha256::digest(cached.as_bytes());
                 format!(
@@ -252,11 +329,41 @@ pub fn report_scope_identity(path: &Path) -> String {
             }
             None => "retained:unscoped".to_string(),
         },
+    };
+    // When the cache carries session-scoped subscription rows, which rows the
+    // parser admits depends on the active session rather than the file
+    // identity alone. Folding the sidecar into the scope forces a TUI cache
+    // miss after the user signs out, signs in, or switches organization —
+    // even before the next sync rewrites the cache.
+    let provenance = subscription_provenance(
+        cached.as_deref(),
+        identities.subscription_identity.as_deref(),
+    );
+    if provenance.is_some() {
+        if let Some(cache_dir) = path.parent() {
+            let session = active_identity_sidecar(cache_dir).unwrap_or_default();
+            let digest = Sha256::digest(session.as_bytes());
+            scope.push_str(&format!(
+                ":sess:{:02x}{:02x}{:02x}{:02x}",
+                digest[0], digest[1], digest[2], digest[3]
+            ));
+        }
     }
+    scope
 }
 
 pub fn parse_factory_cloud_file(path: &Path) -> Vec<UnifiedMessage> {
-    if !usage_cache_is_eligible(path) {
+    let Some(cache_dir) = path.parent() else {
+        return Vec::new();
+    };
+    let identities = usage_cache_identities(path);
+    let provenance = subscription_provenance(
+        identities.identity.as_deref(),
+        identities.subscription_identity.as_deref(),
+    );
+    let analytics_admitted = analytics_rows_admitted(cache_dir, identities.identity.as_deref());
+    let subscription_admitted = subscription_rows_admitted(cache_dir, provenance);
+    if !analytics_admitted && !subscription_admitted {
         return Vec::new();
     }
     let Ok(content) = std::fs::read_to_string(path) else {
@@ -265,17 +372,19 @@ pub fn parse_factory_cloud_file(path: &Path) -> Vec<UnifiedMessage> {
     let Ok(cache) = serde_json::from_str::<FactoryCloudUsageCache>(&content) else {
         return Vec::new();
     };
-    cache
-        .items
-        .iter()
-        .filter_map(row_to_message)
-        .chain(
+    let mut messages = Vec::new();
+    if analytics_admitted {
+        messages.extend(cache.items.iter().filter_map(row_to_message));
+    }
+    if subscription_admitted {
+        messages.extend(
             cache
                 .subscription_items
                 .iter()
                 .filter_map(subscription_row_to_message),
-        )
-        .collect()
+        );
+    }
+    messages
 }
 
 fn row_to_message(row: &FactoryCloudUsageRow) -> Option<UnifiedMessage> {
@@ -378,15 +487,27 @@ mod tests {
         parse_factory_cloud_file(file.path())
     }
 
+    /// Subscription rows only parse when the session they were fetched under
+    /// matches the active-identity sidecar next to the cache, so subscription
+    /// tests need a cache dir they fully control rather than the shared
+    /// system temp dir.
+    fn parse_json_with_active_session(json: &str, active_session: &str) -> Vec<UnifiedMessage> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("usage.json");
+        std::fs::write(&path, json).unwrap();
+        std::fs::write(dir.path().join("active-identity"), active_session).unwrap();
+        parse_factory_cloud_file(&path)
+    }
+
     #[test]
     fn subscription_rows_become_daily_messages() {
         let json = r#"{
-            "version": 1, "syncedAt": "x", "identity": null, "items": [],
+            "version": 1, "syncedAt": "x", "identity": null, "subscriptionIdentity": "user:test-user", "items": [],
             "subscriptionItems": [
                 {"date": "2026-12-06", "billable_tokens": 633297, "sessions": 3, "billing_events": 54}
             ]
         }"#;
-        let messages = parse_json(json);
+        let messages = parse_json_with_active_session(json, "user:test-user");
         assert_eq!(messages.len(), 1);
         let message = &messages[0];
         assert_eq!(&*message.model_id, "factory-subscription");
@@ -407,7 +528,7 @@ mod tests {
     #[test]
     fn subscription_rows_skip_zero_and_missing_counts() {
         let json = r#"{
-            "version": 1, "syncedAt": "x", "identity": null, "items": [],
+            "version": 1, "syncedAt": "x", "identity": null, "subscriptionIdentity": "user:test-user", "items": [],
             "subscriptionItems": [
                 {"date": "2026-12-06", "billable_tokens": 0},
                 {"date": "2026-12-05"},
@@ -415,9 +536,81 @@ mod tests {
                 {"date": "2026-12-04", "billable_tokens": 100}
             ]
         }"#;
-        let messages = parse_json(json);
+        let messages = parse_json_with_active_session(json, "user:test-user");
         assert_eq!(messages.len(), 1);
         assert_eq!(message_date(messages), 100);
+    }
+
+    #[test]
+    fn subscription_rows_require_the_active_session() {
+        let json = r#"{
+            "version": 1, "syncedAt": "x", "identity": null, "subscriptionIdentity": "user:test-user", "items": [],
+            "subscriptionItems": [
+                {"date": "2026-12-06", "billable_tokens": 633297}
+            ]
+        }"#;
+        // A different active session — or none at all — must not admit rows
+        // fetched under `user:test-user`.
+        assert!(parse_json_with_active_session(json, "user:other-user").is_empty());
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("usage.json");
+        std::fs::write(&path, json).unwrap();
+        assert!(parse_factory_cloud_file(&path).is_empty(), "no sidecar");
+        std::fs::write(dir.path().join("active-identity"), "").unwrap();
+        assert!(parse_factory_cloud_file(&path).is_empty(), "empty sidecar");
+    }
+
+    #[test]
+    fn report_scope_identity_tracks_the_sidecar_for_session_scoped_caches() {
+        // The TUI cache key must change when the active session changes even
+        // before a sync rewrites the cache, or rows fetched under another
+        // session would keep displaying.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("usage.json");
+        std::fs::write(
+            &path,
+            r#"{"identity":"user:user-a:org:org-1","items":[],"subscriptionItems":[]}"#,
+        )
+        .unwrap();
+        let no_sidecar = report_scope_identity(&path);
+        std::fs::write(dir.path().join("active-identity"), "user:user-a:org:org-1").unwrap();
+        let session_a = report_scope_identity(&path);
+        std::fs::write(dir.path().join("active-identity"), "user:user-b:org:org-1").unwrap();
+        let session_b = report_scope_identity(&path);
+        assert_ne!(no_sidecar, session_a);
+        assert_ne!(session_a, session_b);
+        // An absent sidecar and an empty one are the same session state
+        // (signed out), so they hash identically.
+        std::fs::write(dir.path().join("active-identity"), "").unwrap();
+        assert_eq!(report_scope_identity(&path), no_sidecar);
+    }
+
+    #[test]
+    fn report_scope_identity_ignores_the_sidecar_without_session_rows() {
+        // Caches whose rows are all analytics-scoped never depend on the
+        // session, so the sidecar must not churn their TUI cache key either.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("usage.json");
+        std::fs::write(&path, r#"{"identity":"0123456789abcdef","items":[]}"#).unwrap();
+        let before = report_scope_identity(&path);
+        std::fs::write(dir.path().join("active-identity"), "user:user-a:org:org-1").unwrap();
+        assert_eq!(report_scope_identity(&path), before);
+    }
+
+    #[test]
+    fn legacy_user_identity_cache_falls_back_to_file_identity() {
+        // Caches written before `subscriptionIdentity` existed carry the
+        // session identity in `identity` itself; that fallback keeps them
+        // parsing without a rewrite.
+        let json = r#"{
+            "version": 1, "syncedAt": "x", "identity": "user:test-user:org:org-1", "items": [],
+            "subscriptionItems": [
+                {"date": "2026-12-06", "billable_tokens": 633297}
+            ]
+        }"#;
+        let messages = parse_json_with_active_session(json, "user:test-user:org:org-1");
+        assert_eq!(messages.len(), 1);
+        assert!(parse_json_with_active_session(json, "user:test-user:org:org-2").is_empty());
     }
 
     fn message_date(messages: Vec<UnifiedMessage>) -> i64 {
@@ -427,7 +620,7 @@ mod tests {
     #[test]
     fn subscription_and_byok_rows_coexist() {
         let json = r#"{
-            "version": 1, "syncedAt": "x", "identity": null,
+            "version": 1, "syncedAt": "x", "identity": null, "subscriptionIdentity": "user:test-user",
             "items": [
                 {"date": "2026-12-06", "group_key": "claude-opus-4-5", "input_tokens": 10, "output_tokens": 5}
             ],
@@ -435,7 +628,7 @@ mod tests {
                 {"date": "2026-12-06", "billable_tokens": 633297}
             ]
         }"#;
-        let messages = parse_json(json);
+        let messages = parse_json_with_active_session(json, "user:test-user");
         assert_eq!(messages.len(), 2);
         assert_ne!(messages[0].dedup_key, messages[1].dedup_key);
     }
