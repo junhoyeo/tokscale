@@ -31,7 +31,9 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "Factory CLI";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "auth-encryption-key-security-cli";
 /// Refresh a few minutes early so a token never expires mid-run.
 const EXPIRY_MARGIN_SECS: i64 = 300;
