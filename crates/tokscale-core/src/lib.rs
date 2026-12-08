@@ -4566,13 +4566,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    parse_cached_lane_deduped(
+    parse_cached_lane_deduped_with_fingerprint(
         &scan_result,
         &mut source_cache,
         pricing,
         &mut all_messages,
         &machine_labeler,
         ClientId::Aside,
+        |_| true,
+        |path, cached| {
+            if sessions::aside::is_bayside_sqlite_path(path) {
+                message_cache::SourceFingerprint::check_sqlite_path(path, cached)
+            } else {
+                message_cache::SourceFingerprint::check_path_samples_only(path, cached)
+            }
+        },
         sessions::aside::parse_aside_file,
     );
 
