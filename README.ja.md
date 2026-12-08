@@ -667,7 +667,7 @@ tokscale autosubmit disable
 
 スケジュールされた実行は非対話的です。GitHub 認証やスター確認を求めることはありません。`tokscale login --token tt_xxx` を一度実行するか、スケジューラー環境で `TOKSCALE_API_TOKEN` を設定してください。Tokscale はスケジューラーの状態を `settings.json` に記録し、ログを `~/.config/tokscale/autosubmit/` に書き込み、ロックファイルを使用することで、スケジューラーのティックが重なっても二重送信を防ぎます。
 
-ユーザーフィルターを指定しない場合、Devin の Analytics API はチーム全体の使用量を返すことがあります。個人プロフィールには `tokscale devin-cloud login --user <email>` で自分の使用量だけを集計してください。ローカルレポートには引き続き表示されますが、送信するには `tokscale submit --client devin-cloud` または `tokscale autosubmit enable --client devin-cloud` を明示的に指定してください。二重集計を避けるため、同じ Devin Cloud の使用量は 1 台のデバイスからのみ送信してください。 アップグレード後は、既存のフィルターと間隔を指定して `tokscale autosubmit enable` を再実行し、スケジューラーが使う CLI を更新してください。
+ユーザーフィルターを指定しない場合、Devin の Analytics API はチーム全体の使用量を返すことがあります。個人プロフィールには `tokscale devin-cloud login --user <email>` で自分の使用量だけを集計してください。ローカルレポートには引き続き表示されますが、送信するには `tokscale submit --client devin-cloud` または `tokscale autosubmit enable --client devin-cloud` を明示的に指定してください。二重集計を避けるため、同じ Devin Cloud の使用量は 1 台のデバイスからのみ送信してください。 Factory Cloud の Analytics にアクセスできる場合は、`tokscale autosubmit enable --client factory-cloud` で対象に含められます。 すでに Autosubmit を有効にしていて、アップグレードした CLI を予約実行で使う場合は、既存のフィルターと間隔を指定して `tokscale autosubmit enable` を再実行してください。
 
 ### Cursor IDEコマンド
 

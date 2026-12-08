@@ -668,7 +668,7 @@ tokscale autosubmit disable
 
 Scheduled runs are non-interactive: they never prompt for GitHub auth or star confirmation. Run `tokscale login --token tt_xxx` once, or set `TOKSCALE_API_TOKEN` in the scheduler environment. Tokscale records scheduler state in `settings.json`, writes logs under `~/.config/tokscale/autosubmit/`, and uses a lock file so overlapping scheduler ticks do not submit twice.
 
-Without a user filter, the Devin Analytics API can return usage for the whole team. For your personal profile, use `tokscale devin-cloud login --user <email>` to count only your own usage. Devin Cloud remains available in local reports, but submitting it requires `tokscale submit --client devin-cloud` or `tokscale autosubmit enable --client devin-cloud`. Submit the same Devin Cloud usage from only one device to avoid double-counting. After upgrading, rerun `tokscale autosubmit enable` with your existing filters and interval to update the scheduler’s copy of the CLI.
+Without a user filter, the Devin Analytics API can return usage for the whole team. For your personal profile, use `tokscale devin-cloud login --user <email>` to count only your own usage. Devin Cloud remains available in local reports, but submitting it requires `tokscale submit --client devin-cloud` or `tokscale autosubmit enable --client devin-cloud`. Submit the same Devin Cloud usage from only one device to avoid double-counting. If you have access to Factory Cloud Analytics, use `tokscale autosubmit enable --client factory-cloud` to include it. If you previously enabled autosubmit and want the scheduled job to use an upgraded CLI, rerun `tokscale autosubmit enable` with your existing filters and interval.
 
 ### Cursor IDE Commands
 

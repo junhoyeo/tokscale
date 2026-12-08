@@ -2183,6 +2183,10 @@ fn default_submit_clients() -> Vec<String> {
     clients
 }
 
+fn effective_submit_clients(clients: Option<Vec<String>>) -> Vec<String> {
+    clients.unwrap_or_else(default_submit_clients)
+}
+
 fn reject_unsupported_home_override(home_dir: &Option<String>, command: &str) -> Result<()> {
     if home_dir.is_some() {
         return Err(anyhow::anyhow!(
@@ -7713,7 +7717,7 @@ fn run_submit_command(
     let explicit_hindsight_filter = client_filter_explicitly_requests_hindsight(&clients);
     let full_history_scan = since.is_none() && until.is_none() && year.is_none();
     let explicit_client_filter = clients.is_some();
-    let clients = clients.or_else(|| Some(default_submit_clients()));
+    let clients = Some(effective_submit_clients(clients));
 
     let include_cursor = clients
         .as_ref()
@@ -12116,14 +12120,11 @@ mod tests {
         );
         let implicit_submit = build_submit_client_filter(submit_flags(&[]));
         assert!(implicit_submit.is_none());
-        let default_submit = implicit_submit.or_else(|| Some(default_submit_clients()));
-        assert!(!client_filter_includes_source(
-            &default_submit,
-            "devin-cloud"
-        ));
+        let default_submit = effective_submit_clients(implicit_submit);
+        assert!(!default_submit.contains(&"devin-cloud".to_string()));
         let explicit_submit =
             build_submit_client_filter(submit_flags(&["--client", "devin-cloud"]));
-        assert_eq!(explicit_submit, Some(view_defaults));
+        assert_eq!(effective_submit_clients(explicit_submit), view_defaults);
     }
 
     #[test]
