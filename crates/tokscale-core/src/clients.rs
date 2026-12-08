@@ -1256,7 +1256,8 @@ define_clients!(
         pattern: "usage*.json",
         headless: false,
         parse_local: true,
-        submit_default: true
+        // Analytics can include the whole team; public submission is opt-in.
+        submit_default: false
     },
     // Factory's managed cloud does not expose raw model tokens. Enterprise
     // organizations can sync BYOK token totals from Factory's Analytics API;

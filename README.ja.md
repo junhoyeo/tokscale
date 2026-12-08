@@ -667,6 +667,8 @@ tokscale autosubmit disable
 
 スケジュールされた実行は非対話的です。GitHub 認証やスター確認を求めることはありません。`tokscale login --token tt_xxx` を一度実行するか、スケジューラー環境で `TOKSCALE_API_TOKEN` を設定してください。Tokscale はスケジューラーの状態を `settings.json` に記録し、ログを `~/.config/tokscale/autosubmit/` に書き込み、ロックファイルを使用することで、スケジューラーのティックが重なっても二重送信を防ぎます。
 
+ユーザーフィルターを指定しない場合、Devin の Analytics API はチーム全体の使用量を返すことがあります。個人プロフィールには `tokscale devin-cloud login --user <email>` で自分の使用量だけを集計してください。ローカルレポートには引き続き表示されますが、送信するには `tokscale submit --client devin-cloud` または `tokscale autosubmit enable --client devin-cloud` を明示的に指定してください。二重集計を避けるため、同じ Devin Cloud の使用量は 1 台のデバイスからのみ送信してください。 アップグレード後は、既存のフィルターと間隔を指定して `tokscale autosubmit enable` を再実行し、スケジューラーが使う CLI を更新してください。
+
 ### Cursor IDEコマンド
 
 Cursor IDE は Cursor の usage-events API を使います。アクティブアカウントは `~/.config/tokscale/cursor-cache/usage.json`、その他のアカウントは `usage.account-<sha256-of-exact-account-id>.json` に所有者メタデータ付きで保存します。所有者を確認できない旧 JSON/CSV は、同期やアカウント変更の前に `cursor-cache/archive/` に保管します。Tokscale は `~/.cursor` 配下のローカル記録を解析せず、デスクトップの SQLite DB を使用量台帳として扱いません。

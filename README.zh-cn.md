@@ -663,6 +663,8 @@ tokscale autosubmit disable
 
 计划任务的运行是非交互式的：它们不会提示 GitHub 认证或点星确认。请先运行一次 `tokscale login --token tt_xxx`，或在调度器环境中设置 `TOKSCALE_API_TOKEN`。Tokscale 会将调度器状态记录在 `settings.json` 中，将日志写入 `~/.config/tokscale/autosubmit/`，并使用锁文件确保调度器的多次触发不会重复提交。
 
+未设置用户筛选条件时，Devin Analytics API 可能返回整个团队的用量。若要在个人资料中仅计入自己的用量，请使用 `tokscale devin-cloud login --user <email>`。本地报告仍会显示 Devin Cloud 用量，但只有显式运行 `tokscale submit --client devin-cloud` 或 `tokscale autosubmit enable --client devin-cloud` 才会提交。请仅从一台设备提交同一份 Devin Cloud 用量，以避免重复计入。 升级后，请使用现有筛选条件和间隔重新运行 `tokscale autosubmit enable`，以更新调度器使用的 CLI 副本。
+
 ### Cursor IDE 命令
 
 Cursor IDE 使用 Cursor 的 usage-events API。当前账户缓存在 `~/.config/tokscale/cursor-cache/usage.json`，其他账户使用 `usage.account-<sha256-of-exact-account-id>.json`，并记录所有者元数据。无法确认所有者的旧 JSON/CSV 会在同步或切换账户前保存在 `cursor-cache/archive/`。Tokscale 不解析本地 `~/.cursor` 记录，也不把桌面端 SQLite DB 当作用量账本。
