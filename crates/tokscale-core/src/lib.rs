@@ -7209,6 +7209,26 @@ impl MessageSink for GraphSink<'_> {
         message: UnifiedMessage,
         source: Option<EstimateSource>,
     ) {
+        // Synthetic can admit rows by gateway model prefix even when their
+        // source wasn't selected. Org-wide cloud usage still needs explicit
+        // client selection for submission.
+        if matches!(self.requirement, GraphPricingRequirement::Submission)
+            && matches!(
+                message.client.as_str(),
+                sessions::devin_cloud::CLIENT_ID | sessions::factory_cloud::CLIENT_ID
+            )
+            && !self
+                .filter
+                .and_then(|options| options.clients.as_deref())
+                .is_some_and(|clients| {
+                    clients
+                        .iter()
+                        .any(|client| client == message.client.as_str())
+                })
+        {
+            return;
+        }
+
         // Cumulative Desktop balances have no day attribution. They belong in
         // all-time local totals, never daily graphs or leaderboard submissions.
         if claude_desktop::is_undated_balance(&message) {
@@ -28303,6 +28323,137 @@ mod tests {
         );
         assert_eq!(parsed_with_settings.messages[0].input, 42);
         assert_eq!(parsed_with_settings.messages[0].output, 7);
+    }
+
+    #[test]
+    #[serial]
+    fn devin_cloud_submit_requires_explicit_selection_even_with_synthetic_gateway_rows() {
+        let cache_home = tempfile::tempdir().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_string_lossy();
+        let cache_dir = PathBuf::from(
+            ClientId::DevinCloud
+                .data()
+                .resolve_path_with_env_strategy(&home, false),
+        );
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // Match the empty member scope created by DEVIN_API_KEY alone without
+        // changing process-global credentials in other tests.
+        let credentials = sessions::devin_cloud::DevinCloudCredentials {
+            api_key: "synthetic-test-key".to_string(),
+            user_ids: Vec::new(),
+            created_at: String::new(),
+        };
+        std::fs::write(
+            cache_dir.join("credentials.json"),
+            serde_json::to_vec(&credentials).unwrap(),
+        )
+        .unwrap();
+        let identity = sessions::devin_cloud::credentials_identity(&credentials);
+        std::fs::write(
+            cache_dir.join("usage.json"),
+            format!(
+                r#"{{"identity":"{identity}","items":[
+                    {{"timestamp":"2026-10-05","user_id":"member-a","session_id":"session-a","model_uid":"claude-sonnet-4-5","tokens":{{"input_tokens":12}}}},
+                    {{"timestamp":"2026-10-05","user_id":"member-b","session_id":"session-b","model_uid":"accounts/fireworks/models/claude-sonnet-4-5","tokens":{{"input_tokens":30}}}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+
+        assert_cloud_submission_scope(&home, ClientId::DevinCloud);
+    }
+
+    #[test]
+    #[serial]
+    fn factory_cloud_submit_requires_explicit_selection_even_with_synthetic_gateway_rows() {
+        let cache_home = tempfile::tempdir().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_string_lossy();
+        let cache_dir = PathBuf::from(
+            ClientId::FactoryCloud
+                .data()
+                .resolve_path_with_env_strategy(&home, false),
+        );
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let credentials = sessions::factory_cloud::FactoryCloudCredentials {
+            api_key: "synthetic-test-key".to_string(),
+            user_ids: Vec::new(),
+            created_at: String::new(),
+        };
+        std::fs::write(
+            cache_dir.join("credentials.json"),
+            serde_json::to_vec(&credentials).unwrap(),
+        )
+        .unwrap();
+        let identity = sessions::factory_cloud::credentials_identity(&credentials);
+        std::fs::write(
+            cache_dir.join("usage.json"),
+            format!(
+                r#"{{"identity":"{identity}","items":[
+                    {{"date":"2026-10-05","group_key":"claude-sonnet-4-5","input_tokens":12,"output_tokens":0}},
+                    {{"date":"2026-10-05","group_key":"accounts/fireworks/models/claude-sonnet-4-5","input_tokens":30,"output_tokens":0}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+
+        assert_cloud_submission_scope(&home, ClientId::FactoryCloud);
+    }
+
+    fn assert_cloud_submission_scope(home: &str, client: ClientId) {
+        let pricing = pricing::PricingService::new(
+            HashMap::from([(
+                "claude-sonnet-4-5".to_string(),
+                pricing::ModelPricing {
+                    input_cost_per_token: Some(0.000001),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let graph = |clients: Option<Vec<String>>, requirement| {
+            runtime
+                .block_on(generate_graph_with_loaded_pricing(
+                    ReportOptions {
+                        home_dir: Some(home.to_string()),
+                        use_env_roots: false,
+                        clients,
+                        ..Default::default()
+                    },
+                    Some(&pricing),
+                    requirement,
+                    None,
+                ))
+                .unwrap()
+        };
+        let synthetic = Some(vec!["synthetic".to_string()]);
+        let local = graph(synthetic.clone(), GraphPricingRequirement::Lenient);
+        assert_eq!(local.summary.clients, vec![client.as_str()]);
+        assert_eq!(local.summary.total_tokens, 30);
+        let local = graph(None, GraphPricingRequirement::Lenient);
+        assert_eq!(local.summary.clients, vec![client.as_str()]);
+        assert_eq!(local.summary.total_tokens, 42);
+        let explicit = graph(
+            Some(vec![client.as_str().to_string()]),
+            GraphPricingRequirement::Submission,
+        );
+        assert_eq!(explicit.summary.clients, vec![client.as_str()]);
+        assert_eq!(explicit.summary.total_tokens, 42);
+
+        // Synthetic scans all roots and can match a row by its gateway model
+        // prefix, even though its source wasn't selected for submission.
+        let implicit = graph(synthetic, GraphPricingRequirement::Submission);
+        assert_eq!(implicit.summary.total_tokens, 0);
+        assert_eq!(
+            graph(None, GraphPricingRequirement::Submission)
+                .summary
+                .total_tokens,
+            0
+        );
     }
 
     #[test]

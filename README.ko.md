@@ -663,6 +663,10 @@ tokscale autosubmit disable
 
 예약된 실행은 비대화형입니다. GitHub 인증이나 스타 확인을 묻지 않습니다. `tokscale login --token tt_xxx`를 한 번 실행하거나 스케줄러 환경에서 `TOKSCALE_API_TOKEN`을 설정하세요. Tokscale은 스케줄러 상태를 `settings.json`에 기록하고, 로그를 `~/.config/tokscale/autosubmit/` 아래에 기록하며, 잠금 파일을 사용해 스케줄러 틱이 겹쳐도 두 번 제출하지 않도록 합니다.
 
+Devin Cloud와 Factory Cloud 사용량은 기본 제출 대상에서 제외됩니다. Devin 서비스 사용자 키로 팀 전체 사용량을 조회할 수 있습니다. 개인 프로필에는 `tokscale devin-cloud login --user <email>`로 본인 사용량만 선택하고, 한 기기에서 `tokscale submit --client devin-cloud`로 제출하세요. Factory Cloud BYOK 사용량을 동기화하려면 `tokscale factory-cloud login`을 실행하거나 스케줄러 환경에 `FACTORY_API_KEY`를 설정하세요. 선택한 클라우드 클라이언트에 유효한 인증 정보가 있으면 제출 전에 자동으로 동기화합니다.
+
+`--client`는 기본 목록에 클라이언트를 추가하지 않고 정기 제출 목록 전체를 지정합니다. `tokscale autosubmit enable --client factory-cloud`를 실행하면 Factory Cloud만 제출합니다. 다른 클라이언트도 계속 제출하려면 `--client codex,factory-cloud`처럼 함께 지정하세요. 업그레이드 후에는 원하는 클라이언트 목록과 간격을 지정해 `tokscale autosubmit enable`을 다시 실행하면 스케줄러가 사용하는 CLI도 업데이트됩니다.
+
 ### Cursor IDE 명령어
 
 Cursor IDE는 Cursor의 usage-events API를 사용합니다. 활성 계정은 `~/.config/tokscale/cursor-cache/usage.json`에, 다른 계정은 `usage.account-<sha256-of-exact-account-id>.json`에 소유자 메타데이터와 함께 저장합니다. 소유자를 확인할 수 없는 이전 JSON/CSV는 동기화나 계정 변경 전에 `cursor-cache/archive/`에 보관합니다. Tokscale은 로컬 `~/.cursor` 기록을 파싱하거나 데스크톱 SQLite DB를 사용량 원장으로 취급하지 않습니다.

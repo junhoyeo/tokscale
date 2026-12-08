@@ -667,6 +667,10 @@ tokscale autosubmit disable
 
 スケジュールされた実行は非対話的です。GitHub 認証やスター確認を求めることはありません。`tokscale login --token tt_xxx` を一度実行するか、スケジューラー環境で `TOKSCALE_API_TOKEN` を設定してください。Tokscale はスケジューラーの状態を `settings.json` に記録し、ログを `~/.config/tokscale/autosubmit/` に書き込み、ロックファイルを使用することで、スケジューラーのティックが重なっても二重送信を防ぎます。
 
+Devin Cloud と Factory Cloud の使用量は、デフォルトでは送信されません。Devin のサービスユーザーキーではチーム全体の使用量が返ることがあります。個人のプロフィールには `tokscale devin-cloud login --user <email>` で対象を自分に絞り、1 台のデバイスから `tokscale submit --client devin-cloud` で送信してください。Factory Cloud の BYOK 使用量を同期するには、`tokscale factory-cloud login` を実行するか、スケジューラの環境に `FACTORY_API_KEY` を設定します。選択したクラウドクライアントの認証情報が有効な場合、送信前に自動で同期されます。
+
+`--client` はデフォルトに追加するのではなく、定期送信するクライアントの一覧を指定します。`tokscale autosubmit enable --client factory-cloud` では Factory Cloud だけが送信されます。他のクライアントも送信するには、`--client codex,factory-cloud` のようにすべて指定してください。アップグレード後は、希望のクライアント一覧と間隔を指定して `tokscale autosubmit enable` を再実行すると、スケジューラが使用する CLI のコピーも更新されます。
+
 ### Cursor IDEコマンド
 
 Cursor IDE は Cursor の usage-events API を使います。アクティブアカウントは `~/.config/tokscale/cursor-cache/usage.json`、その他のアカウントは `usage.account-<sha256-of-exact-account-id>.json` に所有者メタデータ付きで保存します。所有者を確認できない旧 JSON/CSV は、同期やアカウント変更の前に `cursor-cache/archive/` に保管します。Tokscale は `~/.cursor` 配下のローカル記録を解析せず、デスクトップの SQLite DB を使用量台帳として扱いません。

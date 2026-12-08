@@ -315,7 +315,10 @@ enum Commands {
         #[command(flatten)]
         date: DateRangeFlags,
     },
-    #[command(about = "Submit usage data to the Tokscale social platform")]
+    #[command(
+        about = "Submit usage data to the Tokscale social platform",
+        after_help = "Devin Cloud and Factory Cloud require explicit --client selection. For personal Devin Cloud usage, first run `tokscale devin-cloud login --user <email>`."
+    )]
     Submit {
         #[command(flatten)]
         clients: ClientFlags,
@@ -1099,12 +1102,7 @@ fn main() -> Result<()> {
             reject_unsupported_home_override(&cli.home, "submit")?;
             let (since, until) = build_date_filter(&date, &cli.home);
             let year = normalize_year_filter(&date);
-            // Bypass settings.json defaultClients for the submit path: we want the
-            // submit-specific default_submit_clients() fallback (in run_submit_command)
-            // to fire when the user passes no client flags, not the user's general
-            // defaultClients view filter (which may exclude clients they still want
-            // to upload). Pass an explicit empty defaults slice.
-            let clients = build_client_filter_with_defaults(clients, &[]);
+            let clients = build_submit_client_filter(clients);
             let cursor_timeout = timeout.map(std::time::Duration::from_secs);
             run_submit_command(
                 clients,
@@ -2169,6 +2167,11 @@ fn emit_cursor_sync_warning(
     }
 }
 
+fn build_submit_client_filter(flags: ClientFlags) -> Option<Vec<String>> {
+    // `defaultClients` controls local views, not which clients may be uploaded.
+    build_client_filter_with_defaults(flags, &[])
+}
+
 fn default_submit_clients() -> Vec<String> {
     let mut clients: Vec<String> = tokscale_core::ClientId::iter()
         .filter(|client| client.submit_default())
@@ -2176,6 +2179,10 @@ fn default_submit_clients() -> Vec<String> {
         .collect();
     clients.push("synthetic".to_string());
     clients
+}
+
+fn effective_submit_clients(clients: Option<Vec<String>>) -> Vec<String> {
+    clients.unwrap_or_else(default_submit_clients)
 }
 
 fn reject_unsupported_home_override(home_dir: &Option<String>, command: &str) -> Result<()> {
@@ -7708,7 +7715,7 @@ fn run_submit_command(
     let explicit_hindsight_filter = client_filter_explicitly_requests_hindsight(&clients);
     let full_history_scan = since.is_none() && until.is_none() && year.is_none();
     let explicit_client_filter = clients.is_some();
-    let clients = clients.or_else(|| Some(default_submit_clients()));
+    let clients = Some(effective_submit_clients(clients));
 
     let include_cursor = clients
         .as_ref()
@@ -7756,9 +7763,7 @@ fn run_submit_command(
         }
     }
 
-    let include_devin_cloud = clients
-        .as_ref()
-        .is_none_or(|s| s.iter().any(|src| src == "devin-cloud"));
+    let include_devin_cloud = client_filter_includes_source(&clients, "devin-cloud");
     if include_devin_cloud && devin_cloud::has_credentials() {
         println!("{}", "  Syncing Devin Cloud usage data...".bright_black());
         let had_devin_cloud_cache = devin_cloud::has_reportable_usage_cache();
@@ -12107,6 +12112,64 @@ mod tests {
             .err()
             .expect("Devin Cloud login should reject --key");
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn devin_cloud_submit_requires_explicit_client_selection() {
+        let submit_flags = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["tokscale", "submit"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Some(Commands::Submit { clients, .. }) = cli.command else {
+                panic!("expected submit");
+            };
+            clients
+        };
+        let view_defaults = vec!["devin-cloud".to_string()];
+        assert_eq!(
+            build_client_filter_with_defaults(submit_flags(&[]), &view_defaults),
+            Some(view_defaults.clone())
+        );
+        let implicit_submit = build_submit_client_filter(submit_flags(&[]));
+        assert!(implicit_submit.is_none());
+        let default_submit = effective_submit_clients(implicit_submit);
+        assert!(!default_submit.contains(&"devin-cloud".to_string()));
+        let explicit_submit =
+            build_submit_client_filter(submit_flags(&["--client", "devin-cloud"]));
+        assert_eq!(effective_submit_clients(explicit_submit), view_defaults);
+    }
+
+    #[test]
+    fn devin_cloud_submit_respects_offline_and_home_boundaries() {
+        for command in [
+            &["submit", "--client", "devin-cloud"][..],
+            &["autosubmit", "run"][..],
+        ] {
+            let cli = Cli::try_parse_from(
+                ["tokscale", "--offline", "--home", "isolated-home"]
+                    .into_iter()
+                    .chain(command.iter().copied()),
+            )
+            .unwrap();
+            assert!(validate_offline_command(cli.command.as_ref()).is_err());
+            assert!(reject_unsupported_home_override(&cli.home, command[0]).is_err());
+        }
+        let local = Cli::try_parse_from([
+            "tokscale",
+            "--offline",
+            "--home",
+            "isolated-home",
+            "graph",
+            "--client",
+            "devin-cloud",
+            "--no-spinner",
+        ])
+        .unwrap();
+        assert!(validate_offline_command(local.command.as_ref()).is_ok());
+        assert!(!use_env_roots(&local.home));
     }
 
     #[test]
