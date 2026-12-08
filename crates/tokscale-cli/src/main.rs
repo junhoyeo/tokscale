@@ -725,10 +725,8 @@ enum CapySubcommand {
 
 #[derive(Subcommand)]
 enum DevinCloudSubcommand {
-    #[command(about = "Save a Devin service-user API key for Analytics API usage sync")]
+    #[command(about = "Save a Devin service-user API key from DEVIN_API_KEY or a hidden prompt")]
     Login {
-        #[arg(long, help = "Devin API key (defaults to DEVIN_API_KEY, else prompts)")]
-        key: Option<String>,
         #[arg(
             long = "user",
             help = "Only count this member's usage (Devin user id or email); repeatable"
@@ -8580,9 +8578,7 @@ fn run_capy_command(subcommand: CapySubcommand) -> Result<()> {
 
 fn run_devin_cloud_command(subcommand: DevinCloudSubcommand) -> Result<()> {
     match subcommand {
-        DevinCloudSubcommand::Login { key, users } => {
-            devin_cloud::run_devin_cloud_login(key, users)
-        }
+        DevinCloudSubcommand::Login { users } => devin_cloud::run_devin_cloud_login(users),
         DevinCloudSubcommand::Logout { purge_cache } => {
             devin_cloud::run_devin_cloud_logout(purge_cache)
         }
@@ -12084,14 +12080,33 @@ mod tests {
         assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "sync"]).is_ok());
         assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "sync", "--full"]).is_ok());
         assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "logout"]).is_ok());
-        assert!(Cli::try_parse_from([
+    }
+
+    #[test]
+    fn clap_devin_cloud_login_accepts_user_filters_but_not_key_arguments() {
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "login"]).is_ok());
+        let cli = Cli::try_parse_from([
             "tokscale",
             "devin-cloud",
             "login",
             "--user",
-            "devin@example.com"
+            "devin@example.com",
+            "--user",
+            "user-123",
         ])
-        .is_ok());
+        .expect("Devin Cloud login should accept repeated --user filters");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::DevinCloud {
+                subcommand: DevinCloudSubcommand::Login { users, .. },
+            }) if users == ["devin@example.com", "user-123"]
+        ));
+
+        // Org secrets must not be accepted through shell history or process arguments.
+        let error = Cli::try_parse_from(["tokscale", "devin-cloud", "login", "--key", "synthetic"])
+            .err()
+            .expect("Devin Cloud login should reject --key");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]
