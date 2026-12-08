@@ -663,7 +663,9 @@ tokscale autosubmit disable
 
 计划任务的运行是非交互式的：它们不会提示 GitHub 认证或点星确认。请先运行一次 `tokscale login --token tt_xxx`，或在调度器环境中设置 `TOKSCALE_API_TOKEN`。Tokscale 会将调度器状态记录在 `settings.json` 中，将日志写入 `~/.config/tokscale/autosubmit/`，并使用锁文件确保调度器的多次触发不会重复提交。
 
-未设置用户筛选条件时，Devin Analytics API 可能返回整个团队的用量。若要在个人资料中仅计入自己的用量，请使用 `tokscale devin-cloud login --user <email>`。本地报告仍会显示 Devin Cloud 用量，但只有显式运行 `tokscale submit --client devin-cloud` 或 `tokscale autosubmit enable --client devin-cloud` 才会提交。请仅从一台设备提交同一份 Devin Cloud 用量，以避免重复计入。 如果你有权访问 Factory Cloud Analytics，可以使用 `tokscale autosubmit enable --client factory-cloud` 将其纳入定期提交。 如果你之前已启用 Autosubmit，并希望计划任务使用升级后的 CLI，请使用现有筛选条件和间隔重新运行 `tokscale autosubmit enable`。
+默认提交不包含 Devin Cloud 和 Factory Cloud 的用量。Devin 服务用户密钥可能有权查看整个团队的用量。如需提交到个人资料，请用 `tokscale devin-cloud login --user <email>` 仅选择自己的用量，再从一台设备运行 `tokscale submit --client devin-cloud`。要同步 Factory Cloud 的 BYOK 用量，请运行 `tokscale factory-cloud login`，或在调度器的环境中设置 `FACTORY_API_KEY`。如果所选云客户端有有效凭据，Tokscale 会在提交前自动同步。
+
+`--client` 指定定期提交的完整客户端列表，不会追加到默认列表。`tokscale autosubmit enable --client factory-cloud` 只会提交 Factory Cloud。若要保留其他客户端，请一起列出，例如 `--client codex,factory-cloud`。升级后，使用所需的客户端列表和间隔再次运行 `tokscale autosubmit enable`，即可更新调度器使用的 CLI 副本。
 
 ### Cursor IDE 命令
 
