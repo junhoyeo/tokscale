@@ -502,9 +502,9 @@ pub fn auto_sync_for_local_report() -> Option<String> {
     Some(sync_failure_warning(error, had_cache))
 }
 
-pub fn run_devin_cloud_login(key: Option<String>, users: Vec<String>) -> Result<()> {
+pub fn run_devin_cloud_login(users: Vec<String>) -> Result<()> {
     println!("\n  {}\n", "Devin Cloud - Login".cyan());
-    let api_key = match key.or_else(env_api_key) {
+    let api_key = match env_api_key() {
         Some(key) => key,
         None => {
             println!(
