@@ -3849,6 +3849,8 @@ struct CacheState {
     loaded_namespaces: HashSet<&'static str>,
     dirty: bool,
     dirty_keys: HashSet<CacheKey>,
+    // The on-disk checkpoints each pending observation was derived from.
+    zed_observation_bases: HashMap<CacheKey, Option<SourceFingerprint>>,
     deleted_keys: HashMap<CacheKey, DeletionReason>,
     rewrite_shards: HashSet<CacheShardKey>,
 }
@@ -4103,6 +4105,17 @@ impl SourceMessageCache {
     pub(crate) fn insert(&mut self, entry: CachedSourceEntry) {
         let key = CacheKey::from_entry(&entry);
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        if entry.parser_namespace == CacheIdentity::zed_observed().namespace {
+            state
+                .zed_observation_bases
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    state
+                        .entries
+                        .get(&key)
+                        .map(|previous| previous.fingerprint.clone())
+                });
+        }
         state.entries.insert(key.clone(), entry);
         state.deleted_keys.remove(&key);
         state.dirty_keys.insert(key);
@@ -4198,6 +4211,7 @@ impl SourceMessageCache {
         self.ensure_namespace_loaded(&mut state, identity.namespace);
         if let Some(entry) = state.entries.remove(&key) {
             state.dirty_keys.remove(&key);
+            state.zed_observation_bases.remove(&key);
             state
                 .deleted_keys
                 .insert(key, DeletionReason::Invalidated(entry.fingerprint));
@@ -4278,6 +4292,7 @@ impl SourceMessageCache {
         for key in removed_keys {
             state.entries.remove(&key);
             state.dirty_keys.remove(&key);
+            state.zed_observation_bases.remove(&key);
             state.deleted_keys.insert(key, DeletionReason::Missing);
             state.dirty = true;
         }
@@ -4392,6 +4407,7 @@ impl SourceMessageCache {
         }
 
         let entries_by_key = &state.entries;
+        let zed_observation_bases = &state.zed_observation_bases;
         let shard_results =
             run_shard_save_batch(shard_jobs, |(shard_key, identity, final_path)| {
                 let mut merged_entries: HashMap<CacheKey, CachedSourceEntry> =
@@ -4432,35 +4448,38 @@ impl SourceMessageCache {
                 if let Some(dirty) = dirty_by_shard.get(&shard_key) {
                     for key in dirty {
                         if let Some(entry) = entries_by_key.get(key) {
-                            // A deferred local report can finish after a newer Zed
-                            // scan. An obsolete observation must not replace it.
-                            if identity == CacheIdentity::zed_observed()
-                                && !matches!(
-                                    SourceFingerprint::check_sqlite_path(
-                                        &entry.path.to_path_buf(),
-                                        Some(&entry.fingerprint),
-                                    ),
-                                    Some(FingerprintStatus::Unchanged)
-                                )
+                            let stored = merged_entries.get(key);
+                            if let Some(stored) =
+                                stored.filter(|_| identity == CacheIdentity::zed_observed())
                             {
-                                continue;
+                                let keep_stored = if stored.fingerprint == entry.fingerprint {
+                                    stored.messages.len() >= entry.messages.len()
+                                } else {
+                                    // If another save advanced the baseline, only
+                                    // replace it with a snapshot that is still live.
+                                    // With no competing save, preserve the observed
+                                    // balance even if Zed has since updated the DB.
+                                    zed_observation_bases.get(key).and_then(Option::as_ref)
+                                        != Some(&stored.fingerprint)
+                                        && !matches!(
+                                            SourceFingerprint::check_sqlite_path(
+                                                &entry.path.to_path_buf(),
+                                                Some(&entry.fingerprint),
+                                            ),
+                                            Some(FingerprintStatus::Unchanged)
+                                        )
+                                };
+                                if keep_stored {
+                                    continue;
+                                }
                             }
                             let mut entry = entry.clone();
                             // Another process holding the lock before us may have
                             // stored history for this same path that our in-memory
                             // entry never saw. Union it in rather than replacing
                             // wholesale — see `absorb_retained_history`.
-                            if let Some(stored) = merged_entries.remove(key) {
-                                if identity == CacheIdentity::zed_observed()
-                                    && stored.fingerprint == entry.fingerprint
-                                    && stored.messages.len() >= entry.messages.len()
-                                {
-                                    // Preserve an equally recent observation with
-                                    // at least as much history as this one.
-                                    entry = stored;
-                                } else {
-                                    entry.absorb_retained_history(&stored);
-                                }
+                            if let Some(stored) = stored {
+                                entry.absorb_retained_history(stored);
                             }
                             entry.remove_claude_synthetic_placeholders();
                             merged_entries.insert(key.clone(), entry);
@@ -4498,6 +4517,9 @@ impl SourceMessageCache {
         state
             .dirty_keys
             .retain(|key| !successful_shards.contains(&key.shard()));
+        state
+            .zed_observation_bases
+            .retain(|key, _| state.dirty_keys.contains(key));
         state
             .deleted_keys
             .retain(|key, _| !successful_shards.contains(&key.shard()));
@@ -8529,21 +8551,27 @@ mod tests {
         let original = "2026-12-06".to_owned();
         let continued = "2026-12-07".to_owned();
         write_snapshot(&original, 64, 20, 12, 4);
-        let (first, deferred) = crate::parse_all_messages_deferred(
-            home.path().to_str().unwrap(),
-            &["zed".to_owned()],
-            Some(&pricing),
-            false,
-            &settings,
-        );
+        let deferred_scan = || {
+            crate::parse_all_messages_deferred(
+                home.path().to_str().unwrap(),
+                &["zed".to_owned()],
+                Some(&pricing),
+                false,
+                &settings,
+            )
+        };
+        let (first, deferred) = deferred_scan();
+        let (_, stale) = deferred_scan();
         assert_eq!(dates(&first), [(original.clone(), 100)]);
-        assert_eq!(dates(&local_rows()), [(original.clone(), 100)]);
         write_snapshot(&continued, 96, 30, 18, 6);
+        // The source advanced, but the 100-token observation is still the
+        // only available baseline until the next scan is persisted.
+        deferred.persist();
         assert_eq!(
             dates(&local_rows()),
             [(original.clone(), 100), (continued.clone(), 50)]
         );
-        deferred.persist();
+        stale.persist();
 
         for _ in 0..2 {
             let rows = local_rows();
@@ -8607,10 +8635,19 @@ mod tests {
 
         // Pricing the slices independently would miss the aggregate's tier.
         write_snapshot("2026-12-09", 100_000, 33, 18, 6);
-        assert_eq!(local_rows().len(), 2);
+        let (intermediate, deferred) = deferred_scan();
+        assert_eq!(intermediate.len(), 2);
         write_snapshot("2026-12-10", 200_000, 33, 18, 6);
+        deferred.persist();
         let rows = local_rows();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            dates(&rows),
+            [
+                ("2026-12-06".to_owned(), 151),
+                ("2026-12-09".to_owned(), 99_906),
+                ("2026-12-10".to_owned(), 100_000),
+            ],
+        );
         let priced_independently: f64 = rows
             .iter()
             .map(|row| pricing.estimate_message(row).cost)

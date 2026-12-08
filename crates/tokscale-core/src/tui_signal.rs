@@ -232,6 +232,20 @@ mod tests {
 
     #[test]
     #[serial]
+    fn emits_zed_observed_growth_once_on_tui_exit() {
+        let _restore = TuiActiveGuard::capture();
+        let _ = transition_tui_active(false);
+        assert!(transition_tui_active(true).is_empty());
+
+        note_zed_observed_growth();
+        note_zed_observed_growth();
+
+        assert_eq!(transition_tui_active(false), [ZED_OBSERVED_GROWTH_NOTE]);
+        assert!(transition_tui_active(false).is_empty());
+    }
+
+    #[test]
+    #[serial]
     fn codex_scan_warnings_keep_only_the_latest_scan_and_preserve_event_diagnostics() {
         let _restore = TuiActiveGuard::capture();
         let _discarded = transition_tui_active(false);
