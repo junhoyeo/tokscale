@@ -1251,7 +1251,12 @@ pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<Uni
             &message.tokens,
             message.message_count.max(0) as usize,
         );
-        let aggregate_covered = message.message_count > 1
+        // A `turn_completed` usage record and the unified log's
+        // `inference_done` rows are written at different moments of the same
+        // turn, so their clocks never agree exactly. Match a usage record by
+        // its complete token breakdown and call count instead, for single-call
+        // turns as well as multi-call ones.
+        let aggregate_covered = (message.message_count > 1 || is_legacy_usage_message(&message))
             && covered_turn_aggregates
                 .get_mut(&aggregate_key)
                 .is_some_and(|count| {
@@ -1300,6 +1305,14 @@ fn is_unified_log_message(message: &UnifiedMessage) -> bool {
         .dedup_key
         .as_deref()
         .is_some_and(|key| key.starts_with(UNIFIED_LOG_DEDUP_PREFIX))
+}
+
+/// A legacy `updates.jsonl` row built from a `turn_completed` usage record,
+/// as opposed to one reconstructed from cumulative token counters.
+fn is_legacy_usage_message(message: &UnifiedMessage) -> bool {
+    message.dedup_key.as_deref().is_some_and(|key| {
+        key.starts_with("grok:") && (key.contains(":usage:") || key.contains(":prompt:"))
+    })
 }
 
 fn is_legacy_fallback_message(message: &UnifiedMessage) -> bool {
@@ -2191,6 +2204,46 @@ mod tests {
         assert_eq!(total.output, 30);
         assert_eq!(total.cache_read, 50);
         assert_eq!(total.reasoning, 10);
+    }
+
+    #[test]
+    fn selector_replaces_single_call_usage_record_written_after_unified_row() {
+        // Grok Build writes `turn_completed` after `inference_done`, so the
+        // same single-call turn carries a later clock in `updates.jsonl`.
+        let tokens = TokenBreakdown {
+            input: 24_204,
+            output: 525,
+            cache_read: 16_256,
+            reasoning: 1_252,
+            ..Default::default()
+        };
+        let mut legacy = test_message("covered", "grok:covered:prompt:p1");
+        legacy.timestamp = 1_700_000_000_444;
+        legacy.tokens = tokens.clone();
+        legacy.message_count = 1;
+        legacy.cost = 0.117;
+        legacy.mark_provider_reported_cost();
+
+        let mut unified = test_message("covered", "grok-unified:covered:e1");
+        unified.timestamp = 1_700_000_000_000;
+        unified.tokens = tokens;
+        unified.is_turn_start = true;
+
+        // An unrelated single-call record with no unified counterpart stays.
+        let mut uncovered = test_message("covered", "grok:covered:prompt:p2");
+        uncovered.timestamp = 1_700_000_009_000;
+        uncovered.tokens.input = 7;
+        uncovered.message_count = 1;
+
+        let messages = prefer_unified_log_messages(vec![legacy, unified, uncovered]);
+
+        assert_eq!(messages.len(), 2);
+        assert!(messages
+            .iter()
+            .any(|message| message.dedup_key.as_deref() == Some("grok-unified:covered:e1")));
+        assert!(messages
+            .iter()
+            .any(|message| message.dedup_key.as_deref() == Some("grok:covered:prompt:p2")));
     }
 
     #[test]
