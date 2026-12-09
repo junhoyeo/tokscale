@@ -18,7 +18,7 @@ import { partitionedCache } from "./partitionedCache";
 import { foldModelMixes, type ModelMixRollup } from "@/lib/benchmarks/usage";
 import { sql, type SQL } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { isHiddenCellSql } from "@/lib/hiddenUsage/sql";
+import { isHiddenCellSql, modelCellsSql } from "@/lib/hiddenUsage/sql";
 import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import {
   buildModelCatalog,
@@ -77,15 +77,7 @@ const VISIBLE_DAYS = sql`
  * carry a single legacy `modelId` (or nothing): treat the client entry itself
  * as that one model, so its tokens still count (as "unknown" when unnamed).
  */
-const MODEL_CELLS = sql`
-  jsonb_each(
-    CASE
-      WHEN jsonb_typeof(c.value->'models') = 'object' AND c.value->'models' <> '{}'::jsonb
-        THEN c.value->'models'
-      ELSE jsonb_build_object(COALESCE(NULLIF(c.value->>'modelId', ''), 'unknown'), c.value)
-    END
-  ) AS m(key, value)
-`;
+const MODEL_CELLS = sql`jsonb_each(${modelCellsSql(sql`c.value`)}) AS m(key, value)`;
 
 const CELL_TOKENS = sql`COALESCE((m.value->>'tokens')::float8, 0)`;
 
@@ -108,9 +100,13 @@ async function loadHideLists(): Promise<string> {
   }
 }
 
-/** A cell the account has not hidden (by client or by model). */
+/** A cell the account hid (by client or by model). */
+function hiddenCell(hideLists: string): SQL {
+  return isHiddenCellSql(sql`(${hideLists}::jsonb -> u.id::text)`, sql`c.key`, sql`m.key`);
+}
+
 function visibleCell(hideLists: string): SQL {
-  return sql`NOT ${isHiddenCellSql(sql`(${hideLists}::jsonb -> u.id::text)`, sql`c.key`, sql`m.key`)}`;
+  return sql`NOT ${hiddenCell(hideLists)}`;
 }
 
 function num(value: unknown): number {
@@ -164,9 +160,20 @@ export async function computeCatalog(): Promise<ModelCatalog> {
 }
 
 export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> {
+  return (await computeFactsWithHidden(window)).facts;
+}
+
+/**
+ * Facts of visible cells, plus the current-window tokens of hidden cells whose
+ * model is identified. Hidden cells never become facts, so nothing names them;
+ * their tokens still count as identified in coverage, whose denominator (the
+ * per-user totals) includes them.
+ */
+async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: UsageFact[]; hiddenIdentifiedTokens: number }> {
   const hideLists = await loadHideLists();
   const rows = await db.execute<Record<string, unknown>>(sql`
     SELECT s.user_id::text AS user_id, c.key AS client, m.key AS model, (d.date >= ${window.start}) AS current,
+      ${hiddenCell(hideLists)} AS hidden,
       SUM(${CELL_TOKENS}) AS tokens,
       SUM(COALESCE((m.value->>'cost')::float8, 0)) AS cost,
       SUM(COALESCE((m.value->>'input')::float8, 0)) AS input,
@@ -182,10 +189,17 @@ export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> 
       AND jsonb_typeof(d.source_breakdown) = 'object'
       AND jsonb_typeof(c.value) = 'object'
       AND ${CELL_TOKENS} > 0
-      AND ${visibleCell(hideLists)}
-    GROUP BY 1, 2, 3, 4
+    GROUP BY 1, 2, 3, 4, 5
   `);
-  return rows.map((r) => ({
+  let hiddenIdentifiedTokens = 0;
+  const visibleRows = rows.filter((r) => {
+    if (r.hidden !== true && r.hidden !== "t") return true;
+    if ((r.current === true || r.current === "t") && isIdentifiedModelKey(modelKey(String(r.model)))) {
+      hiddenIdentifiedTokens += Math.max(0, num(r.tokens));
+    }
+    return false;
+  });
+  const facts = visibleRows.map((r) => ({
     userId: String(r.user_id),
     client: String(r.client),
     model: String(r.model),
@@ -198,6 +212,7 @@ export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> 
     cacheWrite: num(r.cache_write),
     reasoning: num(r.reasoning),
   }));
+  return { facts, hiddenIdentifiedTokens };
 }
 
 export async function computeUserTotals(window: ExploreWindow): Promise<UserTotals[]> {
@@ -230,10 +245,10 @@ interface PeriodData {
 
 async function computePeriodData(period: ExplorePeriod, catalog: ModelCatalog, now: Date = new Date()): Promise<PeriodData> {
   const window = await computeWindow(period, now);
-  const facts = await computeFacts(window);
+  const { facts, hiddenIdentifiedTokens } = await computeFactsWithHidden(window);
   const users = await computeUserTotals(window);
   return {
-    rollup: buildPeriodRollup({ window, facts, users, catalog }),
+    rollup: buildPeriodRollup({ window, facts, users, catalog, hiddenIdentifiedTokens }),
     mixes: foldModelMixes(window, facts),
   };
 }

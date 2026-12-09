@@ -16,4 +16,16 @@ describe("identified-model coverage", () => {
     expect(coverage.modelIdentifiedShare).toBe(0.1);
     expect(describeCoverage(coverage).identified).toContain("10%");
   });
+
+  it("counts identified tokens of hidden cells, which are not facts", () => {
+    const window = resolveWindow("30d", { firstDate: "2026-01-01", latestDate: "2026-10-19" }, "2026-10-19");
+    const facts: UsageFact[] = [{ userId: "hider", client: "codex", model: "gpt-5.5", current: true,
+      tokens: 100, cost: 1, input: 100, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 }];
+    const users = [{ userId: "hider", username: "hider", displayName: null, avatarUrl: null,
+      tokens: 400, cost: 1, activeDays: 1, lastSubmittedAt: null }];
+    const catalog = buildModelCatalog([{ client: "codex", model: "gpt-5.5", firstSeen: "2026-10-19", tokens: 100 }]);
+    const { coverage, models } = buildPeriodRollup({ window, facts, users, catalog, hiddenIdentifiedTokens: 300 });
+    expect(coverage.modelIdentifiedShare).toBe(1);
+    expect(models.map((model) => model.key)).toEqual(["gpt-5.5"]);
+  });
 });

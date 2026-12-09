@@ -636,6 +636,21 @@ describe("group period leaderboard directive scoping", () => {
     });
   });
 
+  it("keeps a member's hidden models in a client search but never ranks a hidden client", async () => {
+    const hiddenUsage = { clients: ["claude-code"], models: ["gpt-5-mini"] };
+    useWeekOf([{ ...mixedClientDay, hiddenUsage }]);
+
+    // The client is named, its models are not: like the SQL paths, the sum
+    // keeps the hidden gpt-5-mini.
+    const client = await getGroupLeaderboardData("group-1", "week", 1, 50, "tokens", "client:codex");
+    expect(client.users[0]).toMatchObject({ totalTokens: 300, totalCost: 3 });
+
+    const model = await getGroupLeaderboardData("group-1", "week", 1, 50, "tokens", "model:gpt-5-mini");
+    expect(model.users).toEqual([]);
+    const hiddenClient = await getGroupLeaderboardData("group-1", "week", 1, 50, "tokens", "client:claude");
+    expect(hiddenClient.users).toEqual([]);
+  });
+
   it("combines directive scoping with a case-insensitive display-name search", async () => {
     useWeekOf([{ ...mixedClientDay, displayName: "Staff Engineer" }]);
 

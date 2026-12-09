@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { normalizeHiddenClientKey } from "./index";
+import { MAX_HIDDEN_USAGE_KEY_LENGTH, normalizeHiddenClientKey } from "./index";
 import { modelCellsSql } from "./sql";
 
 export interface SubmittedUsageEntry {
@@ -27,7 +27,8 @@ function byTokensThenKey(a: SubmittedUsageEntry, b: SubmittedUsageEntry): number
  * Every client and model in the user's stored usage, with lifetime totals,
  * read from the stored rows without applying the hide list: the owner picks
  * what to hide from everything they submitted. Models are the same cells the
- * hide list matches (see `modelCellsSql`), so every entry listed can be hidden.
+ * hide list matches (see `modelCellsSql`), and keys the list could not store
+ * are left out, so every entry listed can be hidden.
  */
 export async function getSubmittedUsageEntries(userId: string): Promise<SubmittedUsageEntries> {
   const rows = await db.execute<{ client: string; model: string; tokens: string; cost: string }>(sql`
@@ -48,16 +49,23 @@ export async function getSubmittedUsageEntries(userId: string): Promise<Submitte
 
   const clients = new Map<string, SubmittedUsageEntry>();
   const models = new Map<string, SubmittedModelEntry>();
+  // Only keys the hide list can store as-is: anything that the list would
+  // trim, or that is empty or over the length limit, could never be hidden.
+  const storable = (key: string) =>
+    key.length > 0 && key.length <= MAX_HIDDEN_USAGE_KEY_LENGTH && key.trim() === key;
   for (const row of rows) {
     const client = normalizeHiddenClientKey(String(row.client));
     const model = String(row.model);
     const tokens = Number(row.tokens) || 0;
     const cost = Number(row.cost) || 0;
 
-    const clientEntry = clients.get(client) ?? { key: client, tokens: 0, cost: 0 };
-    clientEntry.tokens += tokens;
-    clientEntry.cost += cost;
-    clients.set(client, clientEntry);
+    if (storable(client)) {
+      const clientEntry = clients.get(client) ?? { key: client, tokens: 0, cost: 0 };
+      clientEntry.tokens += tokens;
+      clientEntry.cost += cost;
+      clients.set(client, clientEntry);
+    }
+    if (!storable(model)) continue;
 
     const modelEntry = models.get(model) ?? { key: model, tokens: 0, cost: 0, clients: [] };
     modelEntry.tokens += tokens;

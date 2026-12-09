@@ -101,6 +101,33 @@ describe("filterSourceBreakdown", () => {
     expect(result.hidden.tokens).toBe(10);
   });
 
+  it("keeps a client whose own totals exceed its hidden models", () => {
+    const result = filterSourceBreakdown(
+      { claude: { ...cell(50, 5), models: { "local-x": cell(10, 1) } } },
+      hidden,
+    );
+    expect(result.breakdown).toEqual({
+      claude: { ...cell(40, 4), messages: 0, models: {} },
+    });
+  });
+
+  it("drops a client left with only float residue of cost", () => {
+    const result = filterSourceBreakdown(
+      { claude: { ...cell(0, 0.3), models: { "local-x": cell(0, 0.1), "local-y": cell(0, 0.2) } } },
+      { clients: [], models: ["local-x", "local-y"] },
+    );
+    expect(result.breakdown).toEqual({});
+  });
+
+  it("keeps a visible model stored under the key __proto__", () => {
+    const breakdown = JSON.parse(
+      '{"claude":{"tokens":20,"cost":2,"models":{"__proto__":{"tokens":10,"cost":1},"local-x":{"tokens":10,"cost":1}}}}',
+    );
+    const result = filterSourceBreakdown(breakdown, hidden);
+    const models = (result.breakdown as Record<string, { models: object }>).claude.models;
+    expect(Object.keys(models)).toEqual(["__proto__"]);
+  });
+
   it("matches a legacy entry by its modelId, or as unknown when unnamed", () => {
     const result = filterSourceBreakdown(
       {

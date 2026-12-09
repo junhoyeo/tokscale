@@ -33,6 +33,8 @@ export const HIDDEN_USAGE_CLIENT_ALIASES: Readonly<Record<string, string>> = {
 
 export const UNKNOWN_MODEL_KEY = "unknown";
 
+const COST_EPSILON = 1e-6;
+
 export function normalizeHiddenClientKey(key: string): string {
   const lower = key.trim().toLowerCase();
   return HIDDEN_USAGE_CLIENT_ALIASES[lower] ?? lower;
@@ -176,7 +178,8 @@ export function filterSourceBreakdown<T>(
 
 
   let changed = false;
-  const result: Record<string, unknown> = {};
+  // Prototype-free, so a stored key such as "__proto__" stays an ordinary key.
+  const result: Record<string, unknown> = Object.create(null);
   for (const [clientKey, rawEntry] of Object.entries(sourceBreakdown as Record<string, unknown>)) {
     if (isHiddenClient(hidden, clientKey)) {
       addUsageParts(hiddenParts, readParts(rawEntry));
@@ -202,7 +205,7 @@ export function filterSourceBreakdown<T>(
     }
 
     const removed = emptyUsageParts();
-    const models: Record<string, unknown> = {};
+    const models: Record<string, unknown> = Object.create(null);
     for (const [modelKey, model] of Object.entries(entry.models)) {
       if (isHiddenModel(hidden, modelKey)) {
         addUsageParts(removed, readParts(model));
@@ -222,11 +225,12 @@ export function filterSourceBreakdown<T>(
       if (key in entry) remaining[key] = Math.max(0, partNumber(entry[key]) - removed[key]);
     }
     // A client entry whose every model is hidden has nothing left to show,
-    // unless its own totals exceed what its models accounted for.
+    // unless its own totals exceed what its models accounted for. Cost is
+    // compared with a tolerance: subtracting float costs can leave residue.
     if (
       Object.keys(models).length > 0 ||
       partNumber(remaining.tokens) > 0 ||
-      partNumber(remaining.cost) > 0
+      partNumber(remaining.cost) > COST_EPSILON
     ) {
       result[clientKey] = remaining;
     }

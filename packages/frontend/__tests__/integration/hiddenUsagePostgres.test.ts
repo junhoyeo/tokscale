@@ -89,7 +89,7 @@ describe.skipIf(!enabled)("hidden usage across public readers (PostgreSQL)", () 
           VALUES (${who.user}, ${githubIdBase - index}, ${who.username}, ${hidden ? tx.json(hidden) : null})`;
         await tx`INSERT INTO submissions (id, user_id, total_tokens, total_cost, input_tokens, output_tokens, date_start, date_end, sources_used, models_used)
           VALUES (${who.submission}, ${who.user}, ${total}, ${cost}, ${total * 0.6}, ${total * 0.4}, ${day1}, ${days.at(-1)![0]},
-            ${hidden ? ["lmstudio", "claude", "kilocode"] : ["claude"]}, ${hidden ? ["qwen-mlx", "opus", "local-x"] : ["opus"]})`;
+            ${hidden ? ["lmstudio", "claude", "kilocode", "cursor"] : ["claude"]}, ${hidden ? ["qwen-mlx", "opus", "local-x", "legacy-model"] : ["opus"]})`;
         await tx`INSERT INTO submitted_devices (id, user_id, device_key) VALUES (${who.device}, ${who.user}, ${who.device})`;
         for (const [date, breakdown, tokens, dayCost] of days) {
           await tx`INSERT INTO daily_breakdown (submission_id, submitted_device_id, date, tokens, cost, input_tokens, output_tokens, source_breakdown)
@@ -157,8 +157,10 @@ describe.skipIf(!enabled)("hidden usage across public readers (PostgreSQL)", () 
       if (result.kind !== "data") return;
       const { data } = result;
       expect(data.stats).toMatchObject({ totalTokens: 3800, totalCost: 5, inputTokens: 2280, outputTokens: 1520 });
-      expect(data.clients).toEqual(["claude"]);
-      expect(data.models).toEqual(["opus"]);
+      // `cursor` and `legacy-model` are only known from submission metadata
+      // (legacy rows without a breakdown), so they stay listed.
+      expect(data.clients).toEqual(["claude", "cursor"]);
+      expect(data.models).toEqual(["opus", "legacy-model"]);
       expect(data.modelUsage.map((usage) => usage.model)).toEqual(["opus"]);
       expect(data.hiddenUsage).toEqual({ tokens: 3400, cost: 1 });
       // Days keep their totals; only the named entries go.

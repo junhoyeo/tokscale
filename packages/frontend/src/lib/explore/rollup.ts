@@ -176,9 +176,11 @@ export interface BuildRollupInput {
   catalog: ModelCatalog;
   /** Cap on human rows kept (the rest are only counted in coverage). */
   humansLimit?: number;
+  /** Identified tokens of cells their owners hid: not facts, but identified in coverage. */
+  hiddenIdentifiedTokens?: number;
 }
 
-export function buildPeriodRollup({ window, facts, users, catalog, humansLimit = 1000 }: BuildRollupInput): PeriodRollup {
+export function buildPeriodRollup({ window, facts, users, catalog, humansLimit = 1000, hiddenIdentifiedTokens = 0 }: BuildRollupInput): PeriodRollup {
   const models = new Map<string, EntityAccumulator>();
   const agents = new Map<string, EntityAccumulator>();
   const userModels = new Map<string, Map<string, number>>();
@@ -187,7 +189,7 @@ export function buildPeriodRollup({ window, facts, users, catalog, humansLimit =
   // Scalar totals also include legacy days with no source_breakdown. Those
   // tokens are unidentified, not absent from the coverage denominator.
   const totalTokens = users.reduce((sum, user) => sum + Math.max(0, user.tokens), 0);
-  let identifiedTokens = 0;
+  let identifiedTokens = hiddenIdentifiedTokens;
 
   for (const fact of facts) {
     if (fact.tokens <= 0) continue;

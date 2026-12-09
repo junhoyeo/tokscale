@@ -1316,7 +1316,7 @@ You can also use a shields.io-style badge for a more compact display:
 
 ### Hiding Clients or Models
 
-Settings > Hidden clients and models stops listing chosen clients (for example a local LM Studio setup) or models by name on your public profile, the model pages and filtered leaderboard searches. Your totals and ranks still include them; the profile shows them as one unnamed "Hidden by owner" amount. Your submitted data is not changed.
+Settings > Hidden clients and models stops naming chosen clients (for example a local LM Studio setup) or models on your public profile, model pages, explore rankings and filtered leaderboard searches. Totals and ranks still include them. In the profile's model table, their combined usage appears as one unnamed "Hidden by owner" row. Your submitted data is not changed.
 
 ### Data Validation
 

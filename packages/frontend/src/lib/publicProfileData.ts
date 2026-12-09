@@ -29,7 +29,10 @@ import {
   addUsageParts,
   emptyUsageParts,
   filterSourceBreakdown,
+  isHiddenClient,
+  isHiddenModel,
   parseHiddenUsage,
+  UNKNOWN_MODEL_KEY,
   type UsageParts,
 } from "@/lib/hiddenUsage";
 
@@ -335,6 +338,19 @@ async function getPublicProfileData(
   // entries add it back so they still match the stored totals.
   const hiddenList = parseHiddenUsage(user.hiddenUsage);
   const hiddenByDate = new Map<string, UsageParts>();
+  // Every client and model any breakdown mentions, hidden or not.
+  const breakdownNames = { clients: new Set<string>(), models: new Set<string>() };
+  if (hiddenList) {
+    for (const day of rawDailyData) {
+      for (const [client, entry] of Object.entries(day.sourceBreakdown ?? {})) {
+        breakdownNames.clients.add(normalizeClientId(client));
+        const models = entry?.models && Object.keys(entry.models).length > 0
+          ? Object.keys(entry.models)
+          : [entry?.modelId || UNKNOWN_MODEL_KEY];
+        for (const model of models) breakdownNames.models.add(model);
+      }
+    }
+  }
   const dailyData = hiddenList
     ? rawDailyData.map((day) => {
         const visible = filterSourceBreakdown(day.sourceBreakdown, hiddenList);
@@ -833,14 +849,25 @@ async function getPublicProfileData(
     : null;
   // `sourcesUsed` / `modelsUsed` only say a client or model occurred, so they
   // cannot tell a visible client from one whose every model is hidden. An
-  // owner with a hide list gets the lists from the filtered day rows instead.
+  // owner with a hide list gets the names from the filtered day rows, plus
+  // the visible names that no breakdown mentions (legacy rows without one).
   const lifetimeClients = hiddenList
-    ? Array.from(new Set(contributions.flatMap((day) => Object.keys(day.clients))))
+    ? Array.from(new Set([
+        ...contributions.flatMap((day) => Object.keys(day.clients)),
+        ...(latestSubmission?.sourcesUsed || []).filter(
+          (client) =>
+            !isHiddenClient(hiddenList, client) &&
+            !breakdownNames.clients.has(normalizeClientId(client)),
+        ),
+      ]))
     : latestSubmission?.sourcesUsed || [];
   const lifetimeModels = hiddenList
-    ? Array.from(
-        new Set(contributions.flatMap((day) => Object.keys(day.models))),
-      ).filter((model) => model !== "<synthetic>")
+    ? Array.from(new Set([
+        ...contributions.flatMap((day) => Object.keys(day.models)),
+        ...(latestSubmission?.modelsUsed || []).filter(
+          (model) => !isHiddenModel(hiddenList, model) && !breakdownNames.models.has(model),
+        ),
+      ])).filter((model) => model !== "<synthetic>")
     : latestSubmission?.modelsUsed || [];
 
   return {

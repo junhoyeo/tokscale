@@ -141,7 +141,13 @@ function buildPeriodGroupLeaderboardData(
   if (hasDirectives(parsed)) {
     filteredRows = rows.flatMap((row) => {
       // A scoped search never ranks a member under a client or model they hid.
-      const visible = filterSourceBreakdown(row.sourceBreakdown, parseHiddenUsage(row.hiddenUsage));
+      // A client-only search names no model, so like the SQL paths it keeps
+      // hidden models in the client's sum and only drops hidden clients.
+      const hidden = parseHiddenUsage(row.hiddenUsage);
+      const visible = filterSourceBreakdown(
+        row.sourceBreakdown,
+        hidden && parsed.models.length === 0 ? { ...hidden, models: [] } : hidden,
+      );
       const scoped = scopeBreakdownToDirectives(visible.breakdown, parsed);
       return scoped ? [{ ...row, tokens: scoped.tokens, cost: scoped.cost }] : [];
     });

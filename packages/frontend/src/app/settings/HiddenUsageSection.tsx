@@ -269,7 +269,8 @@ export function HiddenUsageSection() {
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        setSaveError(body?.error ?? "Failed to save");
+        const details = Array.isArray(body?.details) ? body.details.join("; ") : "";
+        setSaveError([body?.error ?? "Failed to save", details].filter(Boolean).join(": "));
         return;
       }
       const hidden = body.hidden as HiddenLists;
@@ -362,8 +363,8 @@ export function HiddenUsageSection() {
           <SecondaryButton type="button" disabled={!isDirty || isSaving} onClick={reset}>
             Reset
           </SecondaryButton>
-          {saveError && <StatusText $error>{saveError}</StatusText>}
-          {message && <StatusText>{message}</StatusText>}
+          {saveError && <StatusText $error role="alert">{saveError}</StatusText>}
+          {message && <StatusText role="status">{message}</StatusText>}
         </Actions>
       )}
     </Section>

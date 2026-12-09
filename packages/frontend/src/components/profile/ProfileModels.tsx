@@ -117,13 +117,14 @@ export function ProfileModels({
     new Set(models.filter((model) => model !== "<synthetic>")),
   );
 
-  if (rankedUsage.length > 0) {
+  // The hidden row keeps the table even when the owner hid every model.
+  if (rankedUsage.length > 0 || hiddenUsage) {
     const shareTitle =
       effectiveRankBy === "tokens" ? "Share of total tokens" : "Share of total cost";
 
     return (
       <ModelsSection className={className}>
-        <ModelsToolbar>
+        {rankedUsage.length > 0 && <ModelsToolbar>
           <ModelsSummary>
             {rankedUsage.length.toLocaleString("en-US")}{" "}
             {rankedUsage.length === 1 ? "model" : "models"} · ranked by{" "}
@@ -135,7 +136,7 @@ export function ProfileModels({
             value={effectiveRankBy}
             onChange={handleRankByChange}
           />
-        </ModelsToolbar>
+        </ModelsToolbar>}
 
         <ListCard>
           <ListTable>
