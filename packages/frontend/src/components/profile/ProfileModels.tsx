@@ -27,6 +27,8 @@ import type { ModelUsage } from "./types";
 export interface ProfileModelsProps {
   models: string[];
   modelUsage?: ModelUsage[];
+  /** Usage of models and clients the owner hid, listed as one unnamed row. */
+  hiddenUsage?: { tokens: number; cost: number };
   rankBy?: ModelRankBy;
   onRankByChange?: (next: ModelRankBy) => void;
   className?: string;
@@ -83,9 +85,15 @@ const FallbackModelIdentity = styled(ModelIdentity)`
   gap: 0.375rem;
 `;
 
+const HiddenRow = styled(ListRow)`
+  color: var(--service-text-muted);
+  font-style: italic;
+`;
+
 export function ProfileModels({
   models,
   modelUsage,
+  hiddenUsage,
   rankBy,
   onRankByChange,
   className,
@@ -195,6 +203,22 @@ export function ProfileModels({
                   </ListRow>
                 );
               })}
+              {hiddenUsage && (
+                <HiddenRow title="Models and clients the owner chose not to list. Totals include them.">
+                  <ListPrimaryCell scope="row">Hidden by owner</ListPrimaryCell>
+                  <ListCell data-label="Tokens" $align="right">
+                    <NumericValue title={hiddenUsage.tokens.toLocaleString("en-US")}>
+                      {formatNumber(hiddenUsage.tokens)}
+                    </NumericValue>
+                  </ListCell>
+                  <ListCell data-label="Cost" $align="right">
+                    <NumericValue>{formatCurrency(hiddenUsage.cost)}</NumericValue>
+                  </ListCell>
+                  <ListCell data-label="Share" $align="right">
+                    <NumericValue>—</NumericValue>
+                  </ListCell>
+                </HiddenRow>
+              )}
             </ListBody>
           </ListTable>
         </ListCard>

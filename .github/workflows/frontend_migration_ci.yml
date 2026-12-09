@@ -114,3 +114,6 @@ jobs:
         env:
           PROFILE_RANKS_DB_INTEGRATION: "1"
         run: bun run --cwd packages/frontend test -- __tests__/integration/profileRanksPostgres.test.ts
+
+      - name: Apply per-user hidden clients and models against PostgreSQL
+        run: bun run --cwd packages/frontend test:hidden-usage:db

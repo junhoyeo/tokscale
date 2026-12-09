@@ -25,6 +25,7 @@ vi.mock("@/lib/db", async () => {
     // recentIdle: every use is older than the 7-day window. Window queries bind
     // their start date first, and only "all" starts at the first date with data.
     const idle = state.recentIdle && params[0] !== "2026-10-01";
+    if (text.includes("WHERE hidden_usage IS NOT NULL")) return []; // nobody hides anything here
     if (text.includes("SELECT revision::text")) {
       if (state.revisionError) throw new Error('relation "explore_cache_revision" does not exist');
       return state.revisionAvailable ? [{ revision: String(state.revision) }] : [];
@@ -116,7 +117,7 @@ interface Store {
   pendingRevalidatedTags?: Array<{ tag: string; profile?: string | { expire?: number } }>;
   cacheLifeProfiles: Record<string, { stale: number; revalidate: number; expire: number }>;
 }
-const dataQueries = () => state.queries.filter(q => !q.includes("explore_cache_revision"));
+const dataQueries = () => state.queries.filter(q => !q.includes("explore_cache_revision") && !q.includes("WHERE hidden_usage IS NOT NULL"));
 const background: Promise<unknown>[] = [];
 async function render<T>(fn: () => Promise<T>, action = false, drain = true): Promise<T> {
   const store: Store = { page: action ? "/api/settings/route" : "/models/[key]/page", route: "/models/[key]",

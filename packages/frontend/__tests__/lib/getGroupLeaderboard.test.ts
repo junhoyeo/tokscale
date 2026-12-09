@@ -19,6 +19,7 @@ const mockState = vi.hoisted(() => {
       displayName: "users.displayName",
       avatarUrl: "users.avatarUrl",
       leaderboardHidden: "users.leaderboardHidden",
+      hiddenUsage: "users.hiddenUsage",
     },
     submissions: {
       id: "submissions.id",
@@ -328,6 +329,7 @@ describe("group leaderboard data", () => {
       "tokens",
       "cost",
       "sourceBreakdown",
+      "hiddenUsage",
     ]);
   });
 
