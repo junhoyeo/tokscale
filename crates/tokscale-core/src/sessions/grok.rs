@@ -17,7 +17,7 @@ use super::utils::{
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -1094,56 +1094,109 @@ fn add_token_breakdown(total: &mut TokenBreakdown, usage: &TokenBreakdown) {
     total.reasoning = total.reasoning.saturating_add(usage.reasoning);
 }
 
-fn unified_turn_coverage(messages: &[UnifiedMessage]) -> HashMap<GrokAggregateCoverageKey, usize> {
-    let mut by_session: HashMap<&str, Vec<&UnifiedMessage>> = HashMap::new();
-    for message in messages
+/// Complete unified turns keyed by their summed token breakdown and call
+/// count. Each entry holds the indices of the unified rows of one such turn,
+/// so a legacy aggregate that matches it can hand its reported cost to them.
+fn unified_turn_coverage(
+    messages: &[UnifiedMessage],
+) -> HashMap<GrokAggregateCoverageKey, VecDeque<Vec<usize>>> {
+    let mut by_session: HashMap<&str, Vec<(usize, &UnifiedMessage)>> = HashMap::new();
+    for (index, message) in messages
         .iter()
-        .filter(|message| is_unified_log_message(message))
+        .enumerate()
+        .filter(|(_, message)| is_unified_log_message(message))
     {
         by_session
             .entry(&message.session_id)
             .or_default()
-            .push(message);
+            .push((index, message));
     }
 
-    let mut coverage = HashMap::new();
+    let mut coverage: HashMap<GrokAggregateCoverageKey, VecDeque<Vec<usize>>> = HashMap::new();
     for (session_id, mut session_messages) in by_session {
-        session_messages.sort_by_key(|message| message.timestamp);
-        let mut turn_tokens: Option<TokenBreakdown> = None;
-        let mut turn_calls = 0usize;
+        session_messages.sort_by_key(|(_, message)| message.timestamp);
+        let mut turn: Option<(TokenBreakdown, Vec<usize>)> = None;
 
-        for message in session_messages {
+        for (index, message) in session_messages {
             if message.is_turn_start {
-                if let Some(tokens) = turn_tokens.take() {
-                    *coverage
-                        .entry(aggregate_coverage_key(session_id, &tokens, turn_calls))
-                        .or_insert(0) += 1;
+                if let Some((tokens, rows)) = turn.take() {
+                    coverage
+                        .entry(aggregate_coverage_key(session_id, &tokens, rows.len()))
+                        .or_default()
+                        .push_back(rows);
                 }
-                turn_tokens = Some(TokenBreakdown::default());
-                turn_calls = 0;
+                turn = Some((TokenBreakdown::default(), Vec::new()));
             }
-            let Some(tokens) = turn_tokens.as_mut() else {
+            let Some((tokens, rows)) = turn.as_mut() else {
                 // A clipped unified log can begin in the middle of a turn. It
                 // cannot prove coverage of a complete legacy aggregate.
                 continue;
             };
             add_token_breakdown(tokens, &message.tokens);
-            turn_calls = turn_calls.saturating_add(1);
+            rows.push(index);
         }
 
-        if let Some(tokens) = turn_tokens {
-            *coverage
-                .entry(aggregate_coverage_key(session_id, &tokens, turn_calls))
-                .or_insert(0) += 1;
+        if let Some((tokens, rows)) = turn {
+            coverage
+                .entry(aggregate_coverage_key(session_id, &tokens, rows.len()))
+                .or_default()
+                .push_back(rows);
         }
     }
     coverage
 }
 
+/// Moves a covered legacy row's provider-reported cost onto the unified rows
+/// that replace it. The turn total stays exactly what Grok reported; it is
+/// split by each row's list-price estimate when one is available (so a
+/// long-context call keeps its larger share), otherwise by token count.
+fn transfer_reported_cost(messages: &mut [UnifiedMessage], rows: &[usize], reported: f64) {
+    if rows.is_empty()
+        || rows
+            .iter()
+            .any(|&row| messages[row].has_authoritative_cost())
+    {
+        return;
+    }
+    let estimates: Vec<f64> = rows
+        .iter()
+        .map(|&row| messages[row].cost.max(0.0))
+        .collect();
+    let estimate_total: f64 = estimates.iter().sum();
+    let weights: Vec<f64> = if estimate_total > 0.0 {
+        estimates
+    } else {
+        rows.iter()
+            .map(|&row| messages[row].tokens.total().max(0) as f64)
+            .collect()
+    };
+    let weight_total: f64 = weights.iter().sum();
+    for (&row, weight) in rows.iter().zip(weights) {
+        let share = if weight_total > 0.0 {
+            weight / weight_total
+        } else {
+            1.0 / rows.len() as f64
+        };
+        messages[row].cost = reported * share;
+        messages[row].mark_provider_reported_cost();
+    }
+}
+
 /// Uses the richer, per-inference unified log for sessions it covers. Legacy
 /// updates remain a fallback for sessions absent from that log, avoiding an
 /// additive merge of two representations of the same activity.
-pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+pub fn prefer_unified_log_messages(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
+    prefer_unified_log_messages_with_estimates(messages, |_| {})
+}
+
+/// Like [`prefer_unified_log_messages`], and calls `estimate` on each unified
+/// row after its model is attributed, so a covered legacy row's
+/// provider-reported cost can be split by list-price estimates. Rows left at
+/// zero cost split it by token count instead.
+pub fn prefer_unified_log_messages_with_estimates(
+    mut messages: Vec<UnifiedMessage>,
+    mut estimate: impl FnMut(&mut UnifiedMessage),
+) -> Vec<UnifiedMessage> {
     let unified_sessions: HashSet<crate::sessions::SharedStr> = messages
         .iter()
         .filter(|message| is_unified_log_message(message))
@@ -1209,6 +1262,7 @@ pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<Uni
                 message.set_workspace(workspace_key.clone(), workspace_label.clone());
             }
         }
+        estimate(message);
     }
 
     // Exact per-row matches cover legacy single-call activity. For a legacy
@@ -1216,33 +1270,35 @@ pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<Uni
     // bucket and the call count add back to the same aggregate. Retain every
     // unmatched legacy row so a partially migrated session cannot lose history.
     let mut covered_turn_aggregates = unified_turn_coverage(&messages);
-    let mut covered_activity = HashMap::new();
+    let mut covered_activity: HashMap<_, VecDeque<usize>> = HashMap::new();
     let mut covered_fallback_timestamps = HashMap::new();
-    for message in messages
+    for (index, message) in messages
         .iter()
-        .filter(|message| is_unified_log_message(message))
+        .enumerate()
+        .filter(|(_, message)| is_unified_log_message(message))
     {
         // Legacy rows retain their completion clock. Reconstruct the unified
         // source clock so start anchoring does not change overlap selection.
         let source_timestamp = message
             .timestamp
             .saturating_add(message.duration_ms.unwrap_or(0));
-        *covered_activity
+        covered_activity
             .entry((
                 message.session_id.clone(),
                 source_timestamp,
                 message.tokens.total(),
             ))
-            .or_insert(0usize) += 1;
+            .or_default()
+            .push_back(index);
         *covered_fallback_timestamps
             .entry((message.session_id.clone(), source_timestamp))
             .or_insert(0usize) += 1;
     }
 
-    let mut selected = Vec::with_capacity(messages.len());
-    for message in messages {
-        if is_unified_log_message(&message) {
-            selected.push(message);
+    let mut keep = vec![true; messages.len()];
+    let mut transfers = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if is_unified_log_message(message) {
             continue;
         }
 
@@ -1256,32 +1312,26 @@ pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<Uni
         // turn, so their clocks never agree exactly. Match a usage record by
         // its complete token breakdown and call count instead, for single-call
         // turns as well as multi-call ones.
-        let aggregate_covered = (message.message_count > 1 || is_legacy_usage_message(&message))
-            && covered_turn_aggregates
+        let mut covering_rows = if message.message_count > 1 || is_legacy_usage_message(message) {
+            covered_turn_aggregates
                 .get_mut(&aggregate_key)
-                .is_some_and(|count| {
-                    if *count == 0 {
-                        false
-                    } else {
-                        *count -= 1;
-                        true
-                    }
-                });
-        let key = (
-            message.session_id.clone(),
-            message.timestamp,
-            message.tokens.total(),
-        );
-        let covered = aggregate_covered
-            || covered_activity.get_mut(&key).is_some_and(|count| {
-                if *count == 0 {
-                    false
-                } else {
-                    *count -= 1;
-                    true
-                }
-            })
-            || (is_legacy_fallback_message(&message)
+                .and_then(VecDeque::pop_front)
+        } else {
+            None
+        };
+        if covering_rows.is_none() {
+            let key = (
+                message.session_id.clone(),
+                message.timestamp,
+                message.tokens.total(),
+            );
+            covering_rows = covered_activity
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front)
+                .map(|row| vec![row]);
+        }
+        let covered = covering_rows.is_some()
+            || (is_legacy_fallback_message(message)
                 && covered_fallback_timestamps
                     .get_mut(&(message.session_id.clone(), message.timestamp))
                     .is_some_and(|count| {
@@ -1292,12 +1342,23 @@ pub fn prefer_unified_log_messages(mut messages: Vec<UnifiedMessage>) -> Vec<Uni
                             true
                         }
                     }));
-        if !covered {
-            selected.push(message);
+        if covered {
+            keep[index] = false;
+            if let Some(rows) = covering_rows.filter(|_| message.has_authoritative_cost()) {
+                transfers.push((rows, message.cost));
+            }
         }
     }
 
-    selected
+    for (rows, reported) in transfers {
+        transfer_reported_cost(&mut messages, &rows, reported);
+    }
+
+    messages
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(message, keep)| keep.then_some(message))
+        .collect()
 }
 
 fn is_unified_log_message(message: &UnifiedMessage) -> bool {
@@ -2238,12 +2299,66 @@ mod tests {
         let messages = prefer_unified_log_messages(vec![legacy, unified, uncovered]);
 
         assert_eq!(messages.len(), 2);
-        assert!(messages
+        let unified = messages
             .iter()
-            .any(|message| message.dedup_key.as_deref() == Some("grok-unified:covered:e1")));
+            .find(|message| message.dedup_key.as_deref() == Some("grok-unified:covered:e1"))
+            .expect("unified row kept");
+        // The usage record's reported cost moves to the row that replaces it.
+        assert!(unified.has_authoritative_cost());
+        assert!((unified.cost - 0.117).abs() < 1e-12);
         assert!(messages
             .iter()
             .any(|message| message.dedup_key.as_deref() == Some("grok:covered:prompt:p2")));
+    }
+
+    #[test]
+    fn selector_splits_reported_turn_cost_by_unified_estimates() {
+        let mut legacy = test_message("covered", "grok:covered:prompt:turn");
+        legacy.timestamp = 1_700_000_003_000;
+        legacy.tokens = TokenBreakdown {
+            input: 300,
+            output: 30,
+            ..Default::default()
+        };
+        legacy.message_count = 2;
+        legacy.cost = 8.0;
+        legacy.mark_provider_reported_cost();
+
+        let mut first = test_message("covered", "grok-unified:covered:first");
+        first.timestamp = 1_700_000_001_000;
+        first.tokens = TokenBreakdown {
+            input: 100,
+            output: 10,
+            ..Default::default()
+        };
+        first.is_turn_start = true;
+        first.cost = 1.0;
+        first.mark_estimated_cost();
+
+        let mut second = test_message("covered", "grok-unified:covered:second");
+        second.timestamp = 1_700_000_002_000;
+        second.tokens = TokenBreakdown {
+            input: 200,
+            output: 20,
+            ..Default::default()
+        };
+        second.cost = 3.0;
+        second.mark_estimated_cost();
+
+        let messages = prefer_unified_log_messages(vec![legacy, first, second]);
+
+        assert_eq!(messages.len(), 2);
+        let cost_of = |key: &str| {
+            let message = messages
+                .iter()
+                .find(|message| message.dedup_key.as_deref() == Some(key))
+                .unwrap();
+            assert!(message.has_authoritative_cost());
+            message.cost
+        };
+        // 8.0 split 1:3 by the list-price estimates, not 1:2 by tokens.
+        assert!((cost_of("grok-unified:covered:first") - 2.0).abs() < 1e-12);
+        assert!((cost_of("grok-unified:covered:second") - 6.0).abs() < 1e-12);
     }
 
     #[test]
