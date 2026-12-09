@@ -1146,15 +1146,25 @@ fn unified_turn_coverage(
     coverage
 }
 
-/// Claims the first unified turn in `candidates` none of whose rows is
-/// consumed yet.
+/// Claims an unconsumed unified turn from `candidates`. With `written_at`, a
+/// turn qualifies only if it started at or before that time (a usage record is
+/// written when its turn completes), and the latest such turn wins, so identical
+/// token signatures in one session resolve to the nearest preceding turn.
 fn claim_unified_turn(
     candidates: Option<&Vec<Vec<usize>>>,
+    messages: &[UnifiedMessage],
     consumed: &mut [bool],
+    written_at: Option<i64>,
 ) -> Option<Vec<usize>> {
-    let rows = candidates?
+    let available = candidates?
         .iter()
-        .find(|rows| !rows.is_empty() && rows.iter().all(|&row| !consumed[row]))?;
+        .filter(|rows| !rows.is_empty() && rows.iter().all(|&row| !consumed[row]));
+    let rows = match written_at {
+        Some(written_at) => available
+            .filter(|rows| messages[rows[0]].timestamp <= written_at)
+            .max_by_key(|rows| messages[rows[0]].timestamp)?,
+        None => available.into_iter().next()?,
+    };
     for &row in rows {
         consumed[row] = true;
     }
@@ -1338,10 +1348,16 @@ pub fn prefer_unified_log_messages_with_estimates(
         // `inference_done` rows are written at different moments of the same
         // turn, so their clocks never agree exactly. Match a usage record by
         // its complete token breakdown and call count instead, for single-call
-        // turns as well as multi-call ones.
+        // turns as well as multi-call ones, against a turn that started before
+        // the record was written.
         let is_usage_record = is_legacy_usage_message(message);
         let mut covering_rows = if message.message_count > 1 || is_usage_record {
-            claim_unified_turn(covered_turn_aggregates.get(&aggregate_key), &mut consumed)
+            claim_unified_turn(
+                covered_turn_aggregates.get(&aggregate_key),
+                &messages,
+                &mut consumed,
+                is_usage_record.then_some(message.timestamp),
+            )
         } else {
             None
         };
@@ -2454,6 +2470,53 @@ mod tests {
             keys,
             vec!["grok-unified:covered:only", "grok:covered:usage:b"]
         );
+    }
+
+    #[test]
+    fn selector_matches_usage_record_to_nearest_preceding_unified_turn() {
+        let tokens = TokenBreakdown {
+            input: 800,
+            output: 60,
+            ..Default::default()
+        };
+        let unified_at = |key: &str, timestamp: i64| {
+            let mut message = test_message("covered", key);
+            message.timestamp = timestamp;
+            message.tokens = tokens.clone();
+            message.is_turn_start = true;
+            message
+        };
+        let usage_at = |key: &str, timestamp: i64, cost: f64| {
+            let mut message = test_message("covered", key);
+            message.timestamp = timestamp;
+            message.tokens = tokens.clone();
+            message.message_count = 1;
+            message.cost = cost;
+            message.mark_provider_reported_cost();
+            message
+        };
+
+        let messages = prefer_unified_log_messages(vec![
+            // Written before any unified turn started: cannot be one of them.
+            usage_at("grok:covered:prompt:early", 1_700_000_000_500, 1.0),
+            usage_at("grok:covered:prompt:late", 1_700_000_005_100, 2.0),
+            unified_at("grok-unified:covered:first", 1_700_000_001_000),
+            unified_at("grok-unified:covered:second", 1_700_000_005_000),
+        ]);
+
+        let find = |key: &str| {
+            messages
+                .iter()
+                .find(|message| message.dedup_key.as_deref() == Some(key))
+        };
+        assert!(find("grok:covered:prompt:early").is_some());
+        assert!(find("grok:covered:prompt:late").is_none());
+        assert!(!find("grok-unified:covered:first")
+            .unwrap()
+            .has_authoritative_cost());
+        let second = find("grok-unified:covered:second").unwrap();
+        assert!(second.has_authoritative_cost());
+        assert!((second.cost - 2.0).abs() < 1e-12);
     }
 
     #[test]
