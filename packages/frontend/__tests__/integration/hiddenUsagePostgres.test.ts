@@ -59,6 +59,8 @@ describe.skipIf(!enabled)("hidden usage across public readers (PostgreSQL)", () 
 
   const hiderDay1 = {
     lmstudio: { ...cell(1000, 0), models: { "qwen-mlx": cell(1000, 0) } },
+    // Legacy shape under the hidden client: an empty map beside a `modelId`.
+    LMSTUDIO: { ...cell(0, 0), models: {}, modelId: "secret-model" },
     claude: {
       ...cell(500, 5),
       models: { opus: cell(400, 4), "local-x": cell(100, 1) },
@@ -90,7 +92,7 @@ describe.skipIf(!enabled)("hidden usage across public readers (PostgreSQL)", () 
           VALUES (${who.user}, ${githubIdBase - index}, ${who.username}, ${hidden ? tx.json(hidden) : null})`;
         await tx`INSERT INTO submissions (id, user_id, total_tokens, total_cost, input_tokens, output_tokens, date_start, date_end, sources_used, models_used)
           VALUES (${who.submission}, ${who.user}, ${total}, ${cost}, ${total * 0.6}, ${total * 0.4}, ${day1}, ${days.at(-1)![0]},
-            ${hidden ? ["lmstudio", "claude", "kilocode", "cursor"] : ["claude"]}, ${hidden ? ["qwen-mlx", "opus", "local-x", "legacy-model"] : ["opus"]})`;
+            ${hidden ? ["lmstudio", "claude", "kilocode", "cursor"] : ["claude"]}, ${hidden ? ["qwen-mlx", "opus", "local-x", "legacy-model", "secret-model"] : ["opus"]})`;
         await tx`INSERT INTO submitted_devices (id, user_id, device_key) VALUES (${who.device}, ${who.user}, ${who.device})`;
         for (const [date, breakdown, tokens, dayCost] of days) {
           await tx`INSERT INTO daily_breakdown (submission_id, submitted_device_id, date, tokens, cost, input_tokens, output_tokens, source_breakdown)
@@ -159,7 +161,8 @@ describe.skipIf(!enabled)("hidden usage across public readers (PostgreSQL)", () 
       const { data } = result;
       expect(data.stats).toMatchObject({ totalTokens: 3800, totalCost: 5, inputTokens: 2280, outputTokens: 1520 });
       // `cursor` and `legacy-model` are only known from submission metadata
-      // (legacy rows without a breakdown), so they stay listed.
+      // (legacy rows without a breakdown), so they stay listed. `secret-model`
+      // only ran under the hidden client, so it does not.
       expect(data.clients).toEqual(["claude", "cursor"]);
       expect(data.models).toEqual(["opus", "legacy-model"]);
       expect(data.modelUsage.map((usage) => usage.model)).toEqual(["opus"]);
@@ -196,6 +199,6 @@ describe.skipIf(!enabled)("hidden usage across public readers (PostgreSQL)", () 
       ["claude", 500],
       ["kilo", 300],
     ]);
-    expect(entries.models.map((entry) => entry.key)).toEqual(["qwen-mlx", "opus", "unknown", "local-x"]);
+    expect(entries.models.map((entry) => entry.key)).toEqual(["qwen-mlx", "opus", "unknown", "local-x", "secret-model"]);
   });
 });

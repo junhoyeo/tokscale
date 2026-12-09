@@ -349,6 +349,11 @@ async function getPublicProfileData(
         const models = entry?.models
           ? Object.keys(entry.models)
           : entry?.modelId ? [entry.modelId] : [];
+        // Under a hidden client, a legacy `modelId` beside an empty map is
+        // hidden too: keep its name out of the metadata fallback.
+        if (models.length === 0 && entry?.modelId && isHiddenClient(hiddenList, client)) {
+          models.push(entry.modelId);
+        }
         for (const model of models) breakdownNames.models.add(model);
       }
     }
