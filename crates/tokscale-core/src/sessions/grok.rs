@@ -1148,7 +1148,7 @@ fn unified_turn_coverage(
 
 /// Moves a covered legacy row's provider-reported cost onto the unified rows
 /// that replace it. The turn total stays exactly what Grok reported; it is
-/// split by each row's list-price estimate when one is available (so a
+/// split by each row's list-price estimate when every row has one (so a
 /// long-context call keeps its larger share), otherwise by token count.
 fn transfer_reported_cost(messages: &mut [UnifiedMessage], rows: &[usize], reported: f64) {
     if rows.is_empty()
@@ -1162,8 +1162,9 @@ fn transfer_reported_cost(messages: &mut [UnifiedMessage], rows: &[usize], repor
         .iter()
         .map(|&row| messages[row].cost.max(0.0))
         .collect();
-    let estimate_total: f64 = estimates.iter().sum();
-    let weights: Vec<f64> = if estimate_total > 0.0 {
+    // A row without a usable estimate would get no share, so fall back to
+    // token weights unless every row is priced.
+    let weights: Vec<f64> = if estimates.iter().all(|estimate| *estimate > 0.0) {
         estimates
     } else {
         rows.iter()
@@ -2359,6 +2360,40 @@ mod tests {
         // 8.0 split 1:3 by the list-price estimates, not 1:2 by tokens.
         assert!((cost_of("grok-unified:covered:first") - 2.0).abs() < 1e-12);
         assert!((cost_of("grok-unified:covered:second") - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn selector_splits_reported_cost_by_tokens_when_an_estimate_is_missing() {
+        let mut legacy = test_message("covered", "grok:covered:prompt:turn");
+        legacy.timestamp = 1_700_000_003_000;
+        legacy.tokens.input = 300;
+        legacy.message_count = 2;
+        legacy.cost = 9.0;
+        legacy.mark_provider_reported_cost();
+
+        let mut priced = test_message("covered", "grok-unified:covered:priced");
+        priced.timestamp = 1_700_000_001_000;
+        priced.tokens.input = 100;
+        priced.is_turn_start = true;
+        priced.cost = 1.0;
+        priced.mark_estimated_cost();
+
+        // No usable price for this call, so its estimate is zero.
+        let mut unpriced = test_message("covered", "grok-unified:covered:unpriced");
+        unpriced.timestamp = 1_700_000_002_000;
+        unpriced.tokens.input = 200;
+
+        let messages = prefer_unified_log_messages(vec![legacy, priced, unpriced]);
+
+        let cost_of = |key: &str| {
+            messages
+                .iter()
+                .find(|message| message.dedup_key.as_deref() == Some(key))
+                .unwrap()
+                .cost
+        };
+        assert!((cost_of("grok-unified:covered:priced") - 3.0).abs() < 1e-12);
+        assert!((cost_of("grok-unified:covered:unpriced") - 6.0).abs() < 1e-12);
     }
 
     #[test]
