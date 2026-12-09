@@ -64,8 +64,9 @@ describe.skipIf(!enabled)("hidden usage across public readers (PostgreSQL)", () 
       models: { opus: cell(400, 4), "local-x": cell(100, 1) },
     },
   };
+  // Stored with stray case and whitespace: every matcher must still fold it to `lmstudio`.
   const hiderDay2 = {
-    lmstudio: { ...cell(2000, 0), models: { "qwen-mlx": cell(2000, 0) } },
+    " LMStudio": { ...cell(2000, 0), models: { "qwen-mlx": cell(2000, 0) } },
     kilocode: { ...cell(300, 0) },
   };
   const plainDay1 = { claude: { ...cell(450, 4.5), models: { opus: cell(450, 4.5) } } };

@@ -18,7 +18,7 @@ import { partitionedCache } from "./partitionedCache";
 import { foldModelMixes, type ModelMixRollup } from "@/lib/benchmarks/usage";
 import { sql, type SQL } from "drizzle-orm";
 import { db } from "@/lib/db";
-import { isHiddenCellSql, modelCellsSql } from "@/lib/hiddenUsage/sql";
+import { isHiddenCellSql, isHiddenClientSql, isHiddenModelSql, modelCellsSql } from "@/lib/hiddenUsage/sql";
 import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import {
   buildModelCatalog,
@@ -100,9 +100,13 @@ async function loadHideLists(): Promise<string> {
   }
 }
 
+function hideListOf(hideLists: string): SQL {
+  return sql`(${hideLists}::jsonb -> u.id::text)`;
+}
+
 /** A cell the account hid (by client or by model). */
 function hiddenCell(hideLists: string): SQL {
-  return isHiddenCellSql(sql`(${hideLists}::jsonb -> u.id::text)`, sql`c.key`, sql`m.key`);
+  return isHiddenCellSql(hideListOf(hideLists), sql`c.key`, sql`m.key`);
 }
 
 function visibleCell(hideLists: string): SQL {
@@ -160,20 +164,22 @@ export async function computeCatalog(): Promise<ModelCatalog> {
 }
 
 export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> {
-  return (await computeFactsWithHidden(window)).facts;
+  return (await computeFactsWithHidden(window)).facts.filter((fact) => !fact.modelHidden);
 }
 
 /**
- * Facts of visible cells, plus the current-window tokens of hidden cells whose
- * model is identified. Hidden cells never become facts, so nothing names them;
- * their tokens still count as identified in coverage, whose denominator (the
- * per-user totals) includes them.
+ * Facts for the period rollup. A cell whose model is hidden under a visible
+ * client stays a fact flagged `modelHidden`: it still counts toward that
+ * client's agent row, but never names its model. Cells of a hidden client are
+ * not facts at all; only their identified tokens are returned, for coverage,
+ * whose denominator (the per-user totals) includes them.
  */
 async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: UsageFact[]; hiddenIdentifiedTokens: number }> {
   const hideLists = await loadHideLists();
   const rows = await db.execute<Record<string, unknown>>(sql`
     SELECT s.user_id::text AS user_id, c.key AS client, m.key AS model, (d.date >= ${window.start}) AS current,
-      ${hiddenCell(hideLists)} AS hidden,
+      ${isHiddenClientSql(hideListOf(hideLists), sql`c.key`)} AS hidden_client,
+      ${isHiddenModelSql(hideListOf(hideLists), sql`m.key`)} AS hidden_model,
       SUM(${CELL_TOKENS}) AS tokens,
       SUM(COALESCE((m.value->>'cost')::float8, 0)) AS cost,
       SUM(COALESCE((m.value->>'input')::float8, 0)) AS input,
@@ -189,17 +195,18 @@ async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: U
       AND jsonb_typeof(d.source_breakdown) = 'object'
       AND jsonb_typeof(c.value) = 'object'
       AND ${CELL_TOKENS} > 0
-    GROUP BY 1, 2, 3, 4, 5
+    GROUP BY 1, 2, 3, 4, 5, 6
   `);
+  const flag = (value: unknown) => value === true || value === "t";
   let hiddenIdentifiedTokens = 0;
-  const visibleRows = rows.filter((r) => {
-    if (r.hidden !== true && r.hidden !== "t") return true;
-    if ((r.current === true || r.current === "t") && isIdentifiedModelKey(modelKey(String(r.model)))) {
+  const clientVisibleRows = rows.filter((r) => {
+    if (!flag(r.hidden_client)) return true;
+    if (flag(r.current) && isIdentifiedModelKey(modelKey(String(r.model)))) {
       hiddenIdentifiedTokens += Math.max(0, num(r.tokens));
     }
     return false;
   });
-  const facts = visibleRows.map((r) => ({
+  const facts = clientVisibleRows.map((r) => ({
     userId: String(r.user_id),
     client: String(r.client),
     model: String(r.model),
@@ -211,6 +218,7 @@ async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: U
     cacheRead: num(r.cache_read),
     cacheWrite: num(r.cache_write),
     reasoning: num(r.reasoning),
+    ...(flag(r.hidden_model) ? { modelHidden: true } : {}),
   }));
   return { facts, hiddenIdentifiedTokens };
 }

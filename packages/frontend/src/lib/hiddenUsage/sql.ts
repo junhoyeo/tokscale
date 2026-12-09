@@ -11,12 +11,13 @@ import { HIDDEN_USAGE_CLIENT_ALIASES } from "./index";
  * the unit suites' template-recording `sql` mocks can render them.
  */
 
-/** Lowercased client key with legacy aliases folded. */
+/** Client key normalized like `normalizeHiddenClientKey`: trimmed, lowercased, aliases folded. */
 export function normalizedClientKeySql(clientKey: SQL): SQL {
+  const lowered = sql`lower(btrim(${clientKey}))`;
   return Object.entries(HIDDEN_USAGE_CLIENT_ALIASES).reduce(
     (expression, [from, to]) =>
-      sql`(CASE WHEN lower(${clientKey}) = ${from}::text THEN ${to}::text ELSE ${expression} END)`,
-    sql`lower(${clientKey})`,
+      sql`(CASE WHEN ${lowered} = ${from}::text THEN ${to}::text ELSE ${expression} END)`,
+    lowered,
   );
 }
 

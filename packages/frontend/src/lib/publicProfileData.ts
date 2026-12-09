@@ -32,7 +32,6 @@ import {
   isHiddenClient,
   isHiddenModel,
   parseHiddenUsage,
-  UNKNOWN_MODEL_KEY,
   type UsageParts,
 } from "@/lib/hiddenUsage";
 
@@ -338,15 +337,18 @@ async function getPublicProfileData(
   // entries add it back so they still match the stored totals.
   const hiddenList = parseHiddenUsage(user.hiddenUsage);
   const hiddenByDate = new Map<string, UsageParts>();
-  // Every client and model any breakdown mentions, hidden or not.
+  // Every client and model the day aggregation below can surface, hidden or
+  // not, read the same way it reads them: a `models` map, even an empty one,
+  // wins over a legacy `modelId`. Names only known from submission metadata
+  // stay listed through the fallback further down.
   const breakdownNames = { clients: new Set<string>(), models: new Set<string>() };
   if (hiddenList) {
     for (const day of rawDailyData) {
       for (const [client, entry] of Object.entries(day.sourceBreakdown ?? {})) {
         breakdownNames.clients.add(normalizeClientId(client));
-        const models = entry?.models && Object.keys(entry.models).length > 0
+        const models = entry?.models
           ? Object.keys(entry.models)
-          : [entry?.modelId || UNKNOWN_MODEL_KEY];
+          : entry?.modelId ? [entry.modelId] : [];
         for (const model of models) breakdownNames.models.add(model);
       }
     }
