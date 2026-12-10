@@ -73,6 +73,7 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Copilot is dispatched by namespace before the other envelope versions.
 const COPILOT_CACHE_FORMAT_VERSION: u32 = 16;
 const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
+const DROID_CACHE_FORMAT_VERSION: u32 = 18;
 // Gemini appends the headless request scope beside each entry's messages.
 const GEMINI_CACHE_FORMAT_VERSION: u32 = 15;
 const _: () = assert!(GEMINI_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
@@ -929,6 +930,33 @@ impl SourceFingerprint {
         };
         let related_paths = std::iter::once(("messages.jsonl".to_string(), messages));
         Self::check_path_with_related_mode(path, related_paths, cached, mode)
+    }
+
+    fn droid_transcript(&self) -> Option<&RelatedFileFingerprint> {
+        self.related_files
+            .iter()
+            .find(|file| file.suffix == "session.jsonl" && file.exists)
+    }
+
+    pub(crate) fn droid_transcript_size(&self) -> Option<u64> {
+        self.droid_transcript().map(|file| file.size)
+    }
+
+    /// Validate the old samples at their original offsets. New tail sample
+    /// positions shift on append and cannot be compared directly.
+    pub(crate) fn droid_transcript_prefix_matches(&self, current: &Self) -> Option<bool> {
+        let Some((previous, current)) = self.droid_transcript().zip(current.droid_transcript())
+        else {
+            return Some(false);
+        };
+        if previous == current {
+            return Some(true);
+        }
+        if previous.path != current.path || previous.size > current.size {
+            return Some(false);
+        }
+        let samples = compute_sample_hashes(&current.path.to_path_buf(), previous.size)?;
+        Some(samples == previous.sample_hashes)
     }
 
     pub(crate) fn check_droid_path_samples_only(
@@ -2466,7 +2494,10 @@ fn parser_version(client: ClientId) -> u32 {
         // timeline, so cached v8 entries for those sessions are rebuilt.
         // v9->v10: reply counts follow their transcript timestamps rather
         // than the first record per model, fixing date-filtered counts.
-        ClientId::Droid => 10,
+        // v10->v11: bounded oversized transcript samples and cumulative
+        // deltas preserve dated allocations as an oversized session grows.
+        // Keep v10 entries that could still read the whole transcript.
+        ClientId::Droid => 11,
         // v1->v2: `compaction/summary` events carry the provider-reported cost
         // of DSH's summarize call and used to fall through unread, so v1
         // entries undercount every session that compacted (#1152). DSH has not
@@ -2729,6 +2760,9 @@ pub(crate) struct CachedSourceEntry {
     /// retained history, does not change.
     #[serde(skip)]
     pub claude_checkpoint: Option<crate::sessions::claudecode::ClaudeCheckpoint>,
+    /// Serialized separately in the Droid namespace envelope.
+    #[serde(skip)]
+    pub droid_checkpoint: Option<crate::sessions::droid::DroidCheckpoint>,
 }
 
 /// TokenBreakdown wire layout used by cache formats 4 through 8, before
@@ -3123,6 +3157,7 @@ impl From<LegacyCachedSourceEntryV7> for CachedSourceEntry {
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3158,6 +3193,7 @@ impl From<LegacyCachedSourceEntryV8> for CachedSourceEntry {
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3284,6 +3320,7 @@ impl<C: Into<CodexIncrementalCache>> From<LegacyCachedSourceEntryV10<C>> for Cac
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3348,6 +3385,7 @@ impl From<LegacyCachedSourceEntryV9> for CachedSourceEntry {
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3382,6 +3420,7 @@ impl From<LegacyCachedSourceEntryV4> for CachedSourceEntry {
             opencode_incremental: None,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3416,6 +3455,7 @@ impl From<LegacyCachedSourceEntryV5> for CachedSourceEntry {
             opencode_incremental: None,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3467,6 +3507,7 @@ impl From<LegacyCachedSourceEntryV6> for CachedSourceEntry {
             opencode_incremental: None,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3493,6 +3534,7 @@ impl CachedSourceEntry {
             opencode_incremental: None,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 1,
         }
     }
@@ -3520,6 +3562,14 @@ impl CachedSourceEntry {
         self.micode_metadata.as_ref().is_some_and(|metadata| {
             metadata.len() == self.messages.len() && metadata.iter().all(|row| row.is_valid())
         })
+    }
+
+    pub(crate) fn with_droid_checkpoint(
+        mut self,
+        checkpoint: crate::sessions::droid::DroidCheckpoint,
+    ) -> Self {
+        self.droid_checkpoint = Some(checkpoint);
+        self
     }
 
     /// Attach the mark a later OpenCode scan resumes from.
@@ -3571,6 +3621,7 @@ impl CachedSourceEntry {
             billing_identity_generation: self.billing_identity_generation,
             micode_metadata: self.micode_metadata.take(),
             claude_checkpoint: self.claude_checkpoint.take(),
+            droid_checkpoint: self.droid_checkpoint.take(),
         }
     }
 
@@ -4419,6 +4470,23 @@ impl SourceMessageCache {
                             // entry never saw. Union it in rather than replacing
                             // wholesale — see `absorb_retained_history`.
                             if let Some(stored) = merged_entries.remove(key) {
+                                // A Droid allocation depends on what earlier scans
+                                // saw. Keep a concurrent writer's same snapshot,
+                                // and reject an older scan if the source changed
+                                // again before it acquired the shard lock.
+                                if identity.namespace == ClientId::Droid.as_str()
+                                    && (entry.fingerprint == stored.fingerprint
+                                        || !matches!(
+                                            SourceFingerprint::check_droid_path_samples_only(
+                                                &key.path.to_path_buf(),
+                                                Some(&entry.fingerprint),
+                                            ),
+                                            Some(FingerprintStatus::Unchanged)
+                                        ))
+                                {
+                                    merged_entries.insert(key.clone(), stored);
+                                    continue;
+                                }
                                 entry.absorb_retained_history(&stored);
                             }
                             entry.remove_claude_synthetic_placeholders();
@@ -4517,11 +4585,46 @@ fn read_shard_with_limit(
     identity: CacheIdentity,
     max_shard_bytes: u64,
 ) -> ShardReadStatus {
-    validate_shard_entries(
+    let status = validate_shard_entries(
         read_shard_with_limit_unchecked(path, identity, max_shard_bytes),
         identity,
         path,
-    )
+    );
+    if !matches!(status, ShardReadStatus::Stale)
+        || identity.namespace != ClientId::Droid.as_str()
+        || identity.parser_version != 11
+    {
+        return status;
+    }
+
+    // An upgraded CLI may first see a live transcript after it crossed the
+    // size ceiling. Preserve its last observed allocation if the previous
+    // parser could read the transcript. Older oversized entries only hold
+    // the last settings mtime and must instead be reconstructed.
+    let previous = CacheIdentity {
+        parser_version: 10,
+        ..identity
+    };
+    match validate_shard_entries(
+        read_shard_with_limit_unchecked(path, previous, max_shard_bytes),
+        previous,
+        path,
+    ) {
+        ShardReadStatus::Loaded(mut entries) | ShardReadStatus::Migrated(mut entries) => {
+            entries.retain(|entry| {
+                entry
+                    .fingerprint
+                    .droid_transcript_size()
+                    .is_some_and(|size| size <= crate::sessions::droid::MAX_TRANSCRIPT_BYTES)
+            });
+            for entry in &mut entries {
+                entry.parser_version = identity.parser_version;
+            }
+            ShardReadStatus::Migrated(entries)
+        }
+        ShardReadStatus::Invalid(error) => ShardReadStatus::Invalid(error),
+        _ => status,
+    }
 }
 
 fn validate_shard_entries(
@@ -4609,6 +4712,42 @@ fn read_shard_with_limit_unchecked(
         || envelope.parser_version != identity.parser_version
     {
         return ShardReadStatus::Stale;
+    }
+
+    if envelope.format_version == DROID_CACHE_FORMAT_VERSION {
+        if identity.namespace != ClientId::Droid.as_str() {
+            return ShardReadStatus::Stale;
+        }
+        type DroidWireEntry = (
+            CachedSourceEntry,
+            Option<crate::sessions::droid::DroidCheckpoint>,
+        );
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<DroidWireEntry>>(&envelope.payload)
+        {
+            Ok(entries) => {
+                let mut restored = Vec::with_capacity(entries.len());
+                for (mut entry, checkpoint) in entries {
+                    entry.droid_checkpoint = checkpoint;
+                    if let Some(checkpoint) = checkpoint {
+                        if checkpoint.pending_messages > entry.messages.len()
+                            || entry
+                                .fingerprint
+                                .droid_transcript_size()
+                                .is_none_or(|size| checkpoint.accrued_offset > size)
+                        {
+                            return ShardReadStatus::Invalid(
+                                "Droid checkpoint is out of bounds".into(),
+                            );
+                        }
+                    }
+                    restored.push(entry);
+                }
+                ShardReadStatus::Loaded(restored)
+            }
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
     }
 
     if identity.namespace == ClientId::Copilot.as_str() {
@@ -5033,12 +5172,21 @@ fn write_shard_with_limit(
     entries: &[CachedSourceEntry],
     max_shard_bytes: u64,
 ) -> std::io::Result<()> {
+    let is_droid = identity.namespace == ClientId::Droid.as_str() && identity.parser_version >= 11;
     let is_micode = identity.namespace == ClientId::MiMoCode.as_str();
     let is_copilot = identity.namespace == ClientId::Copilot.as_str();
     let is_claude = identity.namespace == ClientId::Claude.as_str();
     let is_gemini = identity.namespace == ClientId::Gemini.as_str();
     let is_hindsight = identity.namespace == ClientId::Hindsight.as_str();
-    let payload = if is_copilot {
+    let payload = if is_droid {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry, entry.droid_checkpoint))
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
+    } else if is_copilot {
         let entries: Vec<_> = entries
             .iter()
             .map(|entry| {
@@ -5104,7 +5252,9 @@ fn write_shard_with_limit(
     }
     .map_err(std::io::Error::other)?;
     let envelope = CachedShardEnvelope {
-        format_version: if is_copilot {
+        format_version: if is_droid {
+            DROID_CACHE_FORMAT_VERSION
+        } else if is_copilot {
             COPILOT_CACHE_FORMAT_VERSION
         } else if is_micode {
             MICODE_CACHE_FORMAT_VERSION
@@ -8706,7 +8856,93 @@ mod tests {
         // A finished Droid session's settings.json is never rewritten again, so
         // its fingerprint keeps matching and only the version bump discards the
         // v1 lock-timestamp anchor.
-        assert_eq!(parser_version(ClientId::Droid), 10);
+        assert_eq!(parser_version(ClientId::Droid), 11);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn droid_v10_cache_keeps_small_baselines_and_discards_oversized_mtime_rows() {
+        let temp = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(temp.path());
+        let previous = CacheIdentity::for_client_at_version(ClientId::Droid, 10);
+        let current = CacheIdentity::for_client(ClientId::Droid);
+        for (stem, transcript_size) in [
+            ("small", 11),
+            ("large", crate::sessions::droid::MAX_TRANSCRIPT_BYTES + 1),
+        ] {
+            let settings = temp.path().join(format!("{stem}.settings.json"));
+            let transcript = temp.path().join(format!("{stem}.jsonl"));
+            std::fs::write(&settings, "{}").unwrap();
+            File::create(&transcript)
+                .unwrap()
+                .set_len(transcript_size)
+                .unwrap();
+            let fingerprint =
+                match SourceFingerprint::check_droid_path_samples_only(&settings, None).unwrap() {
+                    FingerprintStatus::Changed(fingerprint) => fingerprint,
+                    FingerprintStatus::Unchanged => unreachable!(),
+                };
+            let legacy = CachedSourceEntry::new(
+                previous,
+                &settings,
+                fingerprint,
+                vec![keyed_message("droid", stem, "legacy")],
+                Vec::new(),
+                None,
+            );
+            let path = cache_shard_path(previous, &settings);
+            ensure_cache_dir(path.parent().unwrap()).unwrap();
+            write_shard_with_limit(&path, previous, &[legacy], MAX_CACHE_SHARD_BYTES).unwrap();
+
+            let ShardReadStatus::Migrated(entries) = read_shard(&path, current) else {
+                panic!("expected a selective Droid v10 migration");
+            };
+            assert_eq!(entries.len(), usize::from(stem == "small"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn droid_cache_does_not_let_a_stale_scan_replace_a_newer_checkpoint() {
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_dir.path());
+        let source_dir = TempDir::new().unwrap();
+        let settings = source_dir.path().join("session.settings.json");
+        let transcript = source_dir.path().join("session.jsonl");
+        let identity = CacheIdentity::for_client(ClientId::Droid);
+
+        let snapshot = |contents: &str, checkpoint| {
+            std::fs::write(&settings, contents).unwrap();
+            let fingerprint = SourceFingerprint::from_droid_path(&settings).unwrap();
+            CachedSourceEntry::new(
+                identity,
+                &settings,
+                fingerprint,
+                vec![keyed_message("droid", "session", contents)],
+                Vec::new(),
+                None,
+            )
+            .with_droid_checkpoint(crate::sessions::droid::DroidCheckpoint {
+                accrued_offset: checkpoint,
+                pending_messages: 0,
+            })
+        };
+
+        std::fs::write(&transcript, "previous").unwrap();
+        let mut stale = SourceMessageCache::load();
+        stale.insert(snapshot("old", 8));
+        std::fs::write(&transcript, "previous; latest").unwrap();
+        let mut current = SourceMessageCache::load();
+        current.insert(snapshot("new snapshot", 16));
+        current.save_if_dirty();
+        stale.save_if_dirty();
+
+        let restored = SourceMessageCache::load().get(identity, &settings).unwrap();
+        assert_eq!(restored.droid_checkpoint.unwrap().accrued_offset, 16);
+        assert_eq!(
+            restored.messages[0].dedup_key.as_deref(),
+            Some("new snapshot")
+        );
     }
 
     #[test]
