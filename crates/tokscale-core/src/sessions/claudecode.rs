@@ -239,16 +239,21 @@ fn parent_session_paths_for_cache_bounded(
     let Ok(mut reader) = open_transcript(sidechain_path) else {
         return Vec::new();
     };
+    let line_limit =
+        is_compressed_transcript(sidechain_path).then_some(MAX_CLAUDE_ARCHIVE_LINE_BYTES);
     let mut consumed: u64 = 0;
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        let read = match reader.read_line(&mut line) {
+        let read = match read_transcript_line(&mut reader, &mut line, line_limit) {
             Ok(0) => break,
             Ok(read) => read,
             Err(_) => break,
         };
         consumed = consumed.saturating_add(read as u64);
+        let Ok(line) = std::str::from_utf8(&line) else {
+            break;
+        };
         if let Ok(entry) = serde_json::from_str::<ClaudeEntry>(line.trim_end()) {
             if entry.is_sidechain {
                 if let Some(parent_session_id) = entry
@@ -293,18 +298,25 @@ fn lookup_subagent_type_in_parent(
 }
 
 fn build_parent_subagent_type_lookup(parent_path: &Path) -> Option<HashMap<String, String>> {
-    let reader = open_transcript(parent_path).ok()?;
+    let mut reader = open_transcript(parent_path).ok()?;
+    let line_limit = is_compressed_transcript(parent_path).then_some(MAX_CLAUDE_ARCHIVE_LINE_BYTES);
 
     // tool_use.id → subagent_type
     let mut tool_use_types: HashMap<String, String> = HashMap::new();
     // tool_use_id → agentId (from tool_result text)
     let mut agent_id_links: HashMap<String, String> = HashMap::new();
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) if is_compressed_transcript(parent_path) => return None,
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match read_transcript_line(&mut reader, &mut line, line_limit) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) if line_limit.is_some() => return None,
             Err(_) => continue,
+        }
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -608,12 +620,9 @@ struct ClaudeParseStart {
 const CLAUDE_READ_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_ARCHIVE_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-// Check decoded chunks before BufRead can append them to a line buffer. Every
-// archive reader, including parent attribution, shares these limits.
 struct ClaudeArchiveReader<R> {
     decoder: R,
     remaining_bytes: u64,
-    line_bytes: usize,
 }
 
 impl<R: Read> Read for ClaudeArchiveReader<R> {
@@ -630,20 +639,29 @@ impl<R: Read> Read for ClaudeArchiveReader<R> {
                 )
             })?;
 
-        for part in buf[..count].split_inclusive(|byte| *byte == b'\n') {
-            self.line_bytes += part.len();
-            if self.line_bytes > MAX_CLAUDE_ARCHIVE_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "decoded Claude transcript line exceeds archive line limit",
-                ));
-            }
-            if part.ends_with(b"\n") {
-                self.line_bytes = 0;
-            }
-        }
         Ok(count)
     }
+}
+
+// An oversized record is consumed with an empty buffer, leaving the next
+// record intact. Decoder errors and the total archive limit still propagate.
+fn read_transcript_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: Option<usize>,
+) -> io::Result<usize> {
+    let Some(limit) = limit else {
+        return reader.read_until(b'\n', line);
+    };
+    let read = (&mut *reader).take(limit as u64).read_until(b'\n', line)?;
+    if read < limit || line.last() == Some(&b'\n') {
+        return Ok(read);
+    }
+    let skipped = reader.skip_until(b'\n')?;
+    if skipped != 0 {
+        line.clear();
+    }
+    Ok(read + skipped)
 }
 
 fn is_compressed_transcript(path: &Path) -> bool {
@@ -671,7 +689,6 @@ fn open_transcript(path: &Path) -> io::Result<Box<dyn BufRead>> {
             ClaudeArchiveReader {
                 decoder,
                 remaining_bytes: MAX_ARCHIVE_BYTES,
-                line_bytes: 0,
             },
         )));
     }
@@ -960,10 +977,11 @@ fn parse_claude_lines(
     // the file grows), a headless message, or a read error.
     let mut checkpoint_blocked = context.is_json;
     let compressed = is_compressed_transcript(path);
+    let line_limit = compressed.then_some(MAX_CLAUDE_ARCHIVE_LINE_BYTES);
 
     loop {
         raw_line.clear();
-        match reader.read_until(b'\n', &mut raw_line) {
+        match read_transcript_line(&mut reader, &mut raw_line, line_limit) {
             Ok(0) => break,
             Ok(read) => {
                 if let Some(prefix_hasher) = prefix_hasher.as_mut() {
@@ -2612,7 +2630,6 @@ mod tests {
             let mut reader = ClaudeArchiveReader {
                 decoder: data,
                 remaining_bytes: 3,
-                line_bytes: 0,
             };
             let mut output = Vec::new();
             let result = reader.read_to_end(&mut output);
@@ -2626,26 +2643,62 @@ mod tests {
     }
 
     #[test]
-    fn compressed_transcript_reader_enforces_line_limit_across_chunks() {
-        for (data, is_valid) in [(&b"x\nnext\n"[..], true), (&b"xyz\n"[..], false)] {
-            let reader = ClaudeArchiveReader {
-                decoder: data,
-                remaining_bytes: MAX_ARCHIVE_BYTES,
-                line_bytes: MAX_CLAUDE_ARCHIVE_LINE_BYTES - 2,
-            };
-            let mut reader = BufReader::with_capacity(1, reader);
+    fn compressed_transcript_line_limit_recovers_across_chunks() {
+        for capacity in [1, 32] {
+            let mut reader = BufReader::with_capacity(capacity, &b"one\noversized\nlast"[..]);
             let mut line = Vec::new();
-            let result = reader.read_until(b'\n', &mut line);
-            if is_valid {
-                assert_eq!(result.unwrap(), 2);
-                line.clear();
-                assert_eq!(reader.read_until(b'\n', &mut line).unwrap(), 5);
-                assert_eq!(line, b"next\n");
-            } else {
-                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-                assert_eq!(line, b"xy");
-            }
+            assert_eq!(
+                read_transcript_line(&mut reader, &mut line, Some(4)).unwrap(),
+                4
+            );
+            assert_eq!(line, b"one\n");
+            line.clear();
+            assert_eq!(
+                read_transcript_line(&mut reader, &mut line, Some(4)).unwrap(),
+                10
+            );
+            assert!(line.is_empty());
+            assert_eq!(
+                read_transcript_line(&mut reader, &mut line, Some(4)).unwrap(),
+                4
+            );
+            assert_eq!(line, b"last");
         }
+    }
+
+    #[test]
+    fn compressed_transcript_keeps_usage_around_an_oversized_record() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("conversation.jsonl.zst");
+        let mut archive = zstd::Encoder::new(std::fs::File::create(&path).unwrap(), 0).unwrap();
+        let first = r#"{"type":"assistant","timestamp":"2026-09-21T10:00:00Z","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}"#;
+        let last = r#"{"type":"assistant","timestamp":"2026-09-21T10:00:01Z","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":40,"output_tokens":10}}}"#;
+        writeln!(archive, "{first}").unwrap();
+        write!(archive, r#"{{"type":"user","message":{{"content":""#).unwrap();
+        io::copy(
+            &mut io::repeat(b'x').take(MAX_CLAUDE_ARCHIVE_LINE_BYTES as u64),
+            &mut archive,
+        )
+        .unwrap();
+        writeln!(archive, "\"}}}}").unwrap();
+        writeln!(archive, "{last}").unwrap();
+        archive.finish().unwrap();
+
+        let parsed = parse_claude_file_with_checkpoint(&path, None);
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[0].tokens.output, 50);
+        assert_eq!(parsed.messages[1].tokens.output, 10);
+        assert!(parsed.cacheable);
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"not a zstd frame").unwrap();
+        drop(file);
+        let corrupt = parse_claude_file_with_checkpoint(&path, None);
+        assert!(corrupt.messages.is_empty());
+        assert!(!corrupt.cacheable);
     }
 
     #[test]
