@@ -747,7 +747,14 @@ struct NativePrompt {
 impl NativePrompt {
     fn from_usage(usage: &Value) -> Option<Self> {
         let ratio = usage.get("context_usage_ratio")?.as_f64()?;
-        let measured = extract_i64(usage.get("input_tokens"))?;
+        // Gemini counters already exclude cache hits in extract_usage_breakdown.
+        if usage.get("promptTokenCount").is_some() || usage.get("candidatesTokenCount").is_some() {
+            return None;
+        }
+        let measured = match usage.get("input_tokens") {
+            None | Some(Value::Null) => 0,
+            Some(value) => extract_i64(Some(value))?,
+        };
         (ratio > 0.0 && ratio <= 1.0 && measured >= 0).then_some(Self { ratio, measured })
     }
 
@@ -765,6 +772,14 @@ impl NativePrompt {
 /// requests. Never borrow a window across a model switch or subagent. A
 /// contradictory sample makes this scope ineligible for reconstruction.
 fn normalize_native_prompts(turns: &mut [AssembledAssistantTurn]) {
+    let scope = |turn: &AssembledAssistantTurn| {
+        (
+            turn.session_id.clone(),
+            turn.parent_session_id.clone(),
+            turn.raw_model.clone(),
+            turn.provider_id.clone(),
+        )
+    };
     let mut windows = HashMap::new();
     for turn in turns.iter() {
         let Some(sample) = turn.native_prompt else {
@@ -779,7 +794,7 @@ fn normalize_native_prompts(turns: &mut [AssembledAssistantTurn]) {
             continue;
         }
         windows
-            .entry((turn.session_id.clone(), turn.raw_model.clone()))
+            .entry(scope(turn))
             .and_modify(|known| {
                 if *known != Some(window) {
                     *known = None;
@@ -792,23 +807,47 @@ fn normalize_native_prompts(turns: &mut [AssembledAssistantTurn]) {
         let Some(sample) = turn.native_prompt else {
             continue;
         };
+        // Use the measured input if present. Scrubbing may remove just
+        // that bucket while leaving output, reasoning and cache counts intact.
+        let prompt = if sample.measured > 0 {
+            Some(sample.measured)
+        } else {
+            turn.prompt_token_hint.or_else(|| {
+                let window = windows.get(&scope(turn)).copied().flatten()?;
+                Some((sample.ratio * window as f64).round() as i64)
+            })
+        };
+        let Some(prompt) = prompt else { continue };
         if let Some(tokens) = &mut turn.authoritative_tokens {
-            // Merge streaming snapshots in the original units. Taking the
-            // max of already-subtracted fragments can count cache hits twice.
-            if tokens.input == sample.measured && tokens.cache_read <= tokens.input {
-                tokens.input -= tokens.cache_read;
+            // Merge snapshots before subtracting cache reads, exactly once.
+            if tokens.input == sample.measured && tokens.cache_read <= prompt {
+                tokens.input = prompt - tokens.cache_read;
             }
-        } else if turn.prompt_token_hint.is_none() {
-            if let Some(Some(window)) =
-                windows.get(&(turn.session_id.clone(), turn.raw_model.clone()))
-            {
-                turn.prompt_token_hint = Some((sample.ratio * *window as f64).round() as i64);
-            }
+        } else {
+            turn.prompt_token_hint = Some(prompt);
         }
     }
 }
 
 impl AssembledAssistantTurn {
+    fn merge_usage(
+        &mut self,
+        breakdown: Option<(TokenBreakdown, bool)>,
+        sample: Option<NativePrompt>,
+    ) {
+        if let Some((tokens, split)) = breakdown {
+            self.merge_authoritative(tokens, split);
+        }
+        if let Some(sample) = sample {
+            if self
+                .native_prompt
+                .is_none_or(|prior| prior.measured <= sample.measured)
+            {
+                self.native_prompt = Some(sample);
+            }
+        }
+    }
+
     fn merge_authoritative(&mut self, incoming: TokenBreakdown, incoming_split: bool) {
         if let Some(existing) = &mut self.authoritative_tokens {
             match (incoming_split, self.reports_cache_split) {
@@ -1168,9 +1207,11 @@ pub fn parse_qoder_file_with_migration_ledger(
                 let Some(data) = value.get("data") else {
                     return;
                 };
-                let Some((breakdown, reports_split)) = extract_usage_breakdown(data) else {
+                let usage = extract_usage_breakdown(data);
+                let native_prompt = NativePrompt::from_usage(data);
+                if usage.is_none() && native_prompt.is_none() {
                     return;
-                };
+                }
                 let raw_model_candidate = data
                     .get("model")
                     .and_then(Value::as_str)
@@ -1222,7 +1263,7 @@ pub fn parse_qoder_file_with_migration_ledger(
                     .unwrap_or(fallback_timestamp);
 
                 if let Some(&existing_idx) = turn_index_by_key.get(&turn_key) {
-                    turns[existing_idx].merge_authoritative(breakdown, reports_split);
+                    turns[existing_idx].merge_usage(usage, native_prompt);
                 } else {
                     let idx = turns.len();
                     turn_index_by_key.insert(turn_key.clone(), idx);
@@ -1239,13 +1280,13 @@ pub fn parse_qoder_file_with_migration_ledger(
                         workspace_key: workspace_key.clone(),
                         workspace_label: workspace_label.clone(),
                         agent: None,
-                        authoritative_tokens: Some(breakdown),
-                        reports_cache_split: reports_split,
+                        reports_cache_split: usage.as_ref().is_some_and(|(_, split)| *split),
+                        authoritative_tokens: usage.map(|(tokens, _)| tokens),
                         input_context_chars: 0,
                         output_chars: 0,
                         reasoning_chars: 0,
-                        prompt_token_hint: None,
-                        native_prompt: None,
+                        prompt_token_hint: pending_prompt_token_hint.take(),
+                        native_prompt,
                     });
                     pending_turn_start = false;
                 }
@@ -1397,17 +1438,7 @@ pub fn parse_qoder_file_with_migration_ledger(
 
                 if let Some(&existing_idx) = turn_index_by_key.get(&turn_key) {
                     let turn = &mut turns[existing_idx];
-                    if let Some((breakdown, reports_split)) = usage_breakdown {
-                        turn.merge_authoritative(breakdown, reports_split);
-                    }
-                    if let Some(sample) = native_prompt {
-                        if turn
-                            .native_prompt
-                            .is_none_or(|prior| prior.measured <= sample.measured)
-                        {
-                            turn.native_prompt = Some(sample);
-                        }
-                    }
+                    turn.merge_usage(usage_breakdown, native_prompt);
                     turn.output_chars = turn.output_chars.saturating_add(out_chars);
                     turn.reasoning_chars = turn.reasoning_chars.saturating_add(reas_chars);
                     if let Some(ts) = parsed_ts {
@@ -1432,13 +1463,22 @@ pub fn parse_qoder_file_with_migration_ledger(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if sidechain_agent_cache.is_none() {
-                    sidechain_agent_cache =
-                        resolve_subagent_name(path, is_sidechain, entry_agent_id);
-                }
+                // Only a dedicated subagent transcript has a file-wide agent.
+                // Inline sidechains must not change the scope of later parent rows.
+                let agent = if is_subagent_file {
+                    if sidechain_agent_cache.is_none() {
+                        sidechain_agent_cache =
+                            resolve_subagent_name(path, is_sidechain, entry_agent_id);
+                    }
+                    sidechain_agent_cache.clone()
+                } else if row_is_subagent {
+                    resolve_subagent_name(path, is_sidechain, entry_agent_id)
+                } else {
+                    None
+                };
 
                 let (effective_session_id, parent_session_id) =
-                    if is_sidechain || sidechain_agent_cache.is_some() {
+                    if row_is_subagent || is_subagent_file {
                         let subagent_session = entry_agent_id
                             .map(|aid| format!("{resolved_session}:agent:{aid}"))
                             .unwrap_or_else(|| fallback_session_id.clone());
@@ -1476,7 +1516,7 @@ pub fn parse_qoder_file_with_migration_ledger(
                     dedup_key: format!("qoder:{turn_key}"),
                     workspace_key: workspace_key.clone(),
                     workspace_label: workspace_label.clone(),
-                    agent: sidechain_agent_cache.clone(),
+                    agent,
                     authoritative_tokens,
                     reports_cache_split,
                     input_context_chars: input_snapshot,
@@ -1614,6 +1654,89 @@ mod tests {
         assert_eq!(rows[0].tokens.input, 100);
         assert_eq!(rows[3].tokens.input, 20);
         assert_eq!(rows[4].tokens.input, 80);
+    }
+
+    #[test]
+    fn qoder_recovers_partial_native_input_without_replacing_other_buckets() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "{}", r#"{"type":"token-stats","promptTokenCount":500}
+{"type":"assistant","message":{"id":"a","model":"m","usage":{"context_usage_ratio":0.5,"output_tokens":30,"cache_read_input_tokens":100,"cache_creation_input_tokens":15}}}
+{"type":"assistant","message":{"id":"b","model":"m","usage":{"context_usage_ratio":0.25,"input_tokens":0,"output_tokens":20,"cache_read_input_tokens":200}}}
+{"type":"assistant","message":{"id":"c","model":"m","usage":{"context_usage_ratio":0.5,"input_tokens":2000}}}"#).unwrap();
+        let rows = parse_qoder_file(file.path());
+        assert_eq!(
+            rows[0].tokens,
+            TokenBreakdown {
+                input: 400,
+                output: 30,
+                cache_read: 100,
+                cache_write: 15,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            rows[1].tokens,
+            TokenBreakdown {
+                input: 800,
+                output: 20,
+                cache_read: 200,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn qoder_structured_fragments_use_native_measurement_once() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file,"{}",r#"{"type":"model.response.completed","request_id":"a","data":{"model":"m","output_tokens":19}}
+{"type":"model.response.completed","request_id":"a","data":{"model":"m","context_usage_ratio":0.5,"input_tokens":1000,"cache_read_input_tokens":900}}
+{"type":"model.response.completed","request_id":"b","data":{"model":"m","context_usage_ratio":0.2,"output_tokens":3}}"#).unwrap();
+        let rows = parse_qoder_file(file.path());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].tokens,
+            TokenBreakdown {
+                input: 100,
+                cache_read: 900,
+                output: 19,
+                ..Default::default()
+            }
+        );
+        assert_eq!(rows[1].tokens.input, 400);
+    }
+
+    #[test]
+    fn qoder_separates_provider_and_inline_sidechain_windows() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut file = std::fs::File::create(&path).unwrap();
+        for (i, (provider, sidechain, input)) in [
+            ("openai", false, 2000),
+            ("anthropic", false, 3000),
+            ("openai", true, 4000),
+            ("openai", true, 0),
+            ("openai", false, 0),
+            ("anthropic", false, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"type":"assistant","sessionId":"s","isSidechain":sidechain,
+              "message":{"id":i.to_string(),"model":"m","provider":provider,
+              "usage":{"context_usage_ratio":0.5,"input_tokens":input,"output_tokens":1}}})
+            )
+            .unwrap();
+        }
+        let rows = parse_qoder_file(&path);
+        assert_eq!(
+            rows.iter().map(|m| m.tokens.input).collect::<Vec<_>>(),
+            [2000, 3000, 4000, 4000, 2000, 3000]
+        );
+        assert!(rows[3].parent_session_id.is_some());
+        assert!(rows[4].parent_session_id.is_none());
     }
 
     #[test]
