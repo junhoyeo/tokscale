@@ -10342,6 +10342,11 @@ mod tests {
     }
 
     #[test]
+    fn test_commandcode_parser_version() {
+        assert_eq!(parser_version(ClientId::CommandCode), 2);
+    }
+
+    #[test]
     fn test_qoder_parser_version() {
         assert_eq!(parser_version(ClientId::Qoder), 5);
     }
