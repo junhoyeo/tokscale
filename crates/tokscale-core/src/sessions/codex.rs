@@ -1704,9 +1704,37 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         .pending_usage_record
                         .as_ref()
                         .is_some_and(|record| record.reported_by(emitted_usage));
+                    // Settlement can use report order or matching totals alone.
+                    // Model attribution is stricter: require all buckets and
+                    // any available turn/model identities to agree. Never put
+                    // response evidence into the rollout replay key.
+                    let mut confirmed_response = None;
                     if reports_pending {
-                        // The same response: counted once, from here.
-                        state.pending_usage_record = None;
+                        confirmed_response = state
+                            .pending_usage_record
+                            .take()
+                            .filter(|record| {
+                                record.usage == emitted_usage
+                                    && !state.session_owned_by_openclaw
+                                    && record
+                                        .turn_id
+                                        .as_deref()
+                                        .zip(state.current_turn_id.as_deref())
+                                        .is_none_or(|(recorded, current)| recorded == current)
+                                    && record
+                                        .model
+                                        .as_deref()
+                                        .zip(model.as_deref())
+                                        .is_none_or(|(recorded, current)| recorded == current)
+                            })
+                            .and_then(|record| record.response_id)
+                            .filter(|id| {
+                                !id.is_empty()
+                                    && id.len() <= 512
+                                    && id.trim() == id
+                                    && !id.contains(char::is_control)
+                            })
+                            .map(crate::sessions::SharedStr::from);
                     } else if state.take_settled_usage_record(emitted_usage) {
                         // A late report of a response whose record was
                         // already counted on its own. The baseline moves on,
@@ -1749,6 +1777,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         timestamp,
                         tokens,
                     );
+                    message.codex_response_id = confirmed_response;
                     message.service_tier = state
                         .request_service_tier
                         .clone()
@@ -6018,6 +6047,35 @@ mod tests {
             .unwrap()
             .starts_with("codex:token_count")));
         assert_eq!(total_tokens(&messages), 385);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.codex_response_id.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("resp-1"), Some("resp-2"), Some("resp-3")]
+        );
+    }
+
+    #[test]
+    fn codex_weak_confirmation_settles_usage_without_gateway_evidence() {
+        let ts = "2026-10-01T00:01:00Z";
+        for (id, turn, usage) in [
+            ("resp", "turn-1", (100, 79, 10)),
+            ("resp", "turn-1", (101, 80, 10)),
+            ("resp", "different", (100, 80, 10)),
+            (" ", "turn-1", (100, 80, 10)),
+        ] {
+            let file = create_test_file(
+                &(session_meta_line("codex_vscode")
+                    + &turn_lines(ts, "turn-1")
+                    + &record_line(ts, turn, id, usage)
+                    + &token_count_line(ts, (100, 80, 10), (100, 80, 10))),
+            );
+            let messages = parse_codex_file(file.path());
+            assert_eq!(messages.len(), 1);
+            assert_eq!(total_tokens(&messages), 110);
+            assert!(messages[0].codex_response_id.is_none(), "{turn}, {usage:?}");
+        }
     }
 
     #[test]
@@ -6099,6 +6157,10 @@ mod tests {
 
         assert_eq!(second.messages.len(), 1);
         assert_eq!(total_tokens(&second.messages), 110);
+        assert_eq!(
+            second.messages[0].codex_response_id.as_deref(),
+            Some("resp-1")
+        );
         assert!(second.state.pending_usage_record.is_none());
     }
 
