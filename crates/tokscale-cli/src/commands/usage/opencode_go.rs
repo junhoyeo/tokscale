@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -57,13 +58,13 @@ struct ErrorDetail {
     message: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AuthDocument {
     #[serde(rename = "opencode-go")]
     opencode_go: Option<AuthEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type")]
 enum AuthEntry {
     #[serde(rename = "api")]
@@ -90,10 +91,6 @@ fn read_key_from_auth_at(path: &Path) -> Option<String> {
     parse_key_from_auth(&content)
 }
 
-fn read_key_from_auth() -> Option<String> {
-    read_key_from_auth_at(&auth_path())
-}
-
 fn parse_key_from_auth(content: &str) -> Option<String> {
     let doc: AuthDocument = serde_json::from_str(content).ok()?;
     match doc.opencode_go? {
@@ -102,14 +99,136 @@ fn parse_key_from_auth(content: &str) -> Option<String> {
     }
 }
 
-fn read_api_key_at(path: &Path) -> Result<String> {
-    if let Some(key) = read_key_from_auth_at(path) {
-        return Ok(key);
+// Deliberately omit Debug and the refresh token. OpenCode owns renewal.
+struct GoCredential {
+    bearer: String,
+    organization: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum StoredCredential {
+    #[serde(rename = "oauth")]
+    OAuth {
+        access: String,
+        expires: u64,
+        metadata: Option<ConsoleMetadata>,
+    },
+    #[serde(rename = "key", alias = "api")]
+    Key {
+        key: String,
+        metadata: Option<ConsoleMetadata>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct ConsoleMetadata {
+    server: Option<String>,
+    #[serde(rename = "orgID")]
+    organization: Option<String>,
+}
+
+fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>> {
+    if !path.try_exists()? {
+        return Ok(None);
     }
-    if let Ok(key) = std::env::var("OPENCODE_API_KEY") {
-        if !key.trim().is_empty() {
-            return Ok(key);
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("Cannot read the OpenCode credential database")?;
+    db.busy_timeout(std::time::Duration::from_millis(500))?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='credential')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+
+    // OpenCode v2 signs in through the shared Console integration. A
+    // migrated opencode-go key can coexist with that live session. Resolve
+    // one row per integration before inspecting its type or expiry, so an
+    // expired selection cannot silently switch to a different account.
+    let mut query = db
+        .prepare(
+            "SELECT CASE WHEN length(CAST(value AS BLOB)) <= 65536 THEN value END
+         FROM credential WHERE integration_id = ?1 AND (active = 1 OR active IS NULL)
+         ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+        )
+        .context("Cannot read OpenCode v2 credentials")?;
+    for integration in ["opencode", "opencode-go"] {
+        let raw: Option<Option<String>> = query
+            .query_row([integration], |row| row.get(0))
+            .optional()?;
+        let Some(raw) = raw else { continue };
+        let raw = raw.context("Invalid or oversized OpenCode credential")?;
+        let stored: StoredCredential = serde_json::from_str(&raw).map_err(|_| {
+            anyhow::anyhow!("Invalid OpenCode credential. Run '/connect' in OpenCode.")
+        })?;
+        let (bearer, metadata) = match stored {
+            StoredCredential::OAuth {
+                access,
+                expires,
+                metadata,
+            } => {
+                if expires != 0 && expires <= now_ms {
+                    anyhow::bail!(
+                        "OpenCode OAuth session expired. Run '/connect' in OpenCode to refresh."
+                    );
+                }
+                (access, metadata)
+            }
+            StoredCredential::Key { key, metadata } if integration == "opencode-go" => {
+                (key, metadata)
+            }
+            _ => continue,
+        };
+        if let Some(server) = metadata.as_ref().and_then(|m| m.server.as_deref()) {
+            // A private Console token must never go to the public quota API.
+            if !matches!(
+                server.trim_end_matches('/'),
+                "https://opencode.ai/console"
+                    | "https://console.opencode.ai"
+                    | "https://opencode.ai"
+            ) {
+                return Ok(None);
+            }
         }
+        anyhow::ensure!(
+            !bearer.trim().is_empty(),
+            "Empty OpenCode credential. Run '/connect' in OpenCode."
+        );
+        return Ok(Some(GoCredential {
+            bearer,
+            organization: metadata
+                .and_then(|m| m.organization)
+                .filter(|org| !org.trim().is_empty()),
+        }));
+    }
+    Ok(None)
+}
+
+fn credential_at(path: &Path) -> Result<Option<GoCredential>> {
+    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    if let Some(credential) = database_credential(&path.with_file_name("opencode.db"), now)? {
+        return Ok(Some(credential));
+    }
+    let key = read_key_from_auth_at(path).or_else(|| {
+        std::env::var("OPENCODE_API_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+    });
+    Ok(key.map(|bearer| GoCredential {
+        bearer,
+        organization: None,
+    }))
+}
+
+fn read_credential_at(path: &Path) -> Result<GoCredential> {
+    if let Some(credential) = credential_at(path)? {
+        return Ok(credential);
     }
     anyhow::bail!(
         "No OpenCode Go credentials found. \
@@ -166,10 +285,8 @@ fn usage_metrics(resp: &ApiResponse) -> Vec<UsageMetric> {
 }
 
 pub fn has_credentials() -> bool {
-    read_key_from_auth().is_some()
-        || std::env::var("OPENCODE_API_KEY")
-            .map(|k| !k.trim().is_empty())
-            .unwrap_or(false)
+    // Surface expired sessions and unreadable selections in the report.
+    !matches!(credential_at(&auth_path()), Ok(None))
 }
 
 /// Reads at most `max_body_bytes` of the usage response.
@@ -232,21 +349,24 @@ fn fetch_blocking_with_cap(
     auth_path: &Path,
     max_body_bytes: usize,
 ) -> Result<Vec<UsageOutput>> {
-    let api_key = read_api_key_at(auth_path)?;
+    let credential = read_credential_at(auth_path)?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
         let client = tokscale_core::http::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        let resp = client
+        let mut request = client
             .get(usage_url)
-            .header("Authorization", format!("Bearer {api_key}"))
-            .header("Accept", "application/json")
-            .send()
-            .await?;
+            .bearer_auth(&credential.bearer)
+            .header("Accept", "application/json");
+        if let Some(org) = &credential.organization {
+            request = request.header("x-org-id", org);
+        }
+        let resp = request.send().await?;
 
         let status = resp.status();
         let body = read_usage_body_with_cap(resp, max_body_bytes).await;
@@ -260,7 +380,8 @@ fn fetch_blocking_with_cap(
             let body = body
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default();
-            let server_msg = extract_error_message(&body);
+            let redact = |value: &str| value.replace(&credential.bearer, "[redacted]");
+            let server_msg = extract_error_message(&body).map(|value| redact(&value));
 
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 let detail = server_msg.unwrap_or_else(|| "API key rejected".into());
@@ -278,7 +399,7 @@ fn fetch_blocking_with_cap(
             }
             anyhow::bail!(
                 "usage request failed (HTTP {status}): {}",
-                server_msg.unwrap_or_else(|| body.chars().take(200).collect::<String>())
+                server_msg.unwrap_or_else(|| redact(&body).chars().take(200).collect::<String>())
             );
         }
 
@@ -406,7 +527,7 @@ mod tests {
         .unwrap();
         let _guard = EnvVarGuard::set("OPENCODE_API_KEY", "sk-from-env");
 
-        let key = read_api_key_at(&path).unwrap();
+        let key = read_credential_at(&path).unwrap().bearer;
         assert_eq!(key, "sk-from-file");
     }
 
@@ -417,7 +538,7 @@ mod tests {
         let path = tmp.path().join("no-file.json");
         let _guard = EnvVarGuard::set("OPENCODE_API_KEY", "sk-env-fallback");
 
-        let key = read_api_key_at(&path).unwrap();
+        let key = read_credential_at(&path).unwrap().bearer;
         assert_eq!(key, "sk-env-fallback");
     }
 
@@ -428,7 +549,7 @@ mod tests {
         let path = tmp.path().join("no-file.json");
         let _guard = EnvVarGuard::remove("OPENCODE_API_KEY");
 
-        let err = read_api_key_at(&path).unwrap_err();
+        let err = read_credential_at(&path).err().expect("no credential");
         assert!(
             err.to_string().contains("/connect"),
             "error should guide the user: {err}"
@@ -442,7 +563,7 @@ mod tests {
         let path = tmp.path().join("no-file.json");
         let _guard = EnvVarGuard::set("OPENCODE_API_KEY", "   ");
 
-        assert!(read_api_key_at(&path).is_err());
+        assert!(read_credential_at(&path).is_err());
     }
 
     #[test]
@@ -655,6 +776,120 @@ mod tests {
             }
         });
         (format!("{base}{USAGE_PATH}"), log)
+    }
+
+    fn credential_db(dir: &Path) -> Connection {
+        let db = Connection::open(dir.join("opencode.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, active INTEGER,
+                                      time_created INTEGER NOT NULL, value TEXT NOT NULL);",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn v2_active_console_session_beats_stale_files_and_newer_accounts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data = tmp.path().join("opencode");
+        std::fs::create_dir(&data).unwrap();
+        let _xdg = EnvVarGuard::set("XDG_DATA_HOME", tmp.path().to_str().unwrap());
+        let _key = EnvVarGuard::set("OPENCODE_API_KEY", "env");
+        let db = credential_db(&data);
+        db.execute_batch(r#"
+            INSERT INTO credential VALUES
+                ('a','opencode',1,1,'{"type":"oauth","access":"selected","refresh":"ignore","expires":0,"metadata":{"orgID":"team","server":"https://opencode.ai/console"}}'),
+                ('b','opencode',0,9,'{"type":"oauth","access":"inactive","expires":0}'),
+                ('c','opencode-go',1,8,'{"type":"key","key":"old-migrated"}'),
+                ('d','other',1,10,'{"type":"oauth","access":"unrelated","expires":0}');"#).unwrap();
+        let before = db
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        let auth = write_auth(&data, "old-file");
+        let (url, log) = spawn_usage_server(200, FULL_USAGE_BODY);
+        assert_eq!(
+            read_credential_at(&auth).unwrap().organization.as_deref(),
+            Some("team")
+        );
+        assert_eq!(fetch_blocking(&url, &auth).unwrap()[0].metrics.len(), 3);
+        assert_eq!(log.lock().unwrap()[0].bearer.as_deref(), Some("selected"));
+        let after = db
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn v2_expiry_is_actionable_and_never_retries_an_old_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let auth = write_auth(tmp.path(), "stale");
+        let db = credential_db(tmp.path());
+        db.execute_batch(
+            r#"INSERT INTO credential VALUES
+            ('a','opencode',NULL,1,'{"type":"oauth","access":"old","expires":0}'),
+            ('b','opencode',NULL,2,'{"type":"oauth","access":"secret","expires":500}');"#,
+        )
+        .unwrap();
+        let path = tmp.path().join("opencode.db");
+        assert_eq!(
+            database_credential(&path, 499).unwrap().unwrap().bearer,
+            "secret"
+        );
+        let (url, log) = spawn_usage_server(200, FULL_USAGE_BODY);
+        let err = fetch_blocking(&url, &auth).unwrap_err().to_string();
+        assert!(err.contains("expired") && err.contains("/connect"));
+        assert!(!err.contains("secret"));
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn v2_database_only_discovery_and_legacy_fallback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _xdg = EnvVarGuard::set("XDG_DATA_HOME", tmp.path().to_str().unwrap());
+        let _key = EnvVarGuard::remove("OPENCODE_API_KEY");
+        let data = tmp.path().join("opencode");
+        std::fs::create_dir(&data).unwrap();
+        assert!(!has_credentials());
+        assert!(!data.join("opencode.db").exists());
+        let db = credential_db(&data);
+        db.execute_batch(
+            r#"INSERT INTO credential VALUES
+            ('a','opencode-go',1,1,'{"type":"key","key":"go-key"}');"#,
+        )
+        .unwrap();
+        assert!(has_credentials());
+        assert_eq!(read_credential_at(&auth_path()).unwrap().bearer, "go-key");
+        db.execute_batch("DROP TABLE credential").unwrap();
+        assert!(!has_credentials());
+        write_auth(&data, "legacy");
+        assert_eq!(read_credential_at(&auth_path()).unwrap().bearer, "legacy");
+    }
+
+    #[test]
+    fn v2_ignores_other_integrations_and_private_consoles() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = credential_db(tmp.path());
+        let path = tmp.path().join("opencode.db");
+        db.execute_batch(
+            r#"INSERT INTO credential VALUES
+            ('a','another',1,1,'{"type":"oauth","access":"unrelated","expires":0}'),
+            ('b','opencode',1,2,'{"type":"key","key":"zen-only"}');"#,
+        )
+        .unwrap();
+        assert!(database_credential(&path, 0).unwrap().is_none());
+        db.execute_batch(r#"UPDATE credential SET value =
+            '{"type":"oauth","access":"private","expires":0,"metadata":{"server":"https://opencode.ai.example.org/console"}}'
+            WHERE id = 'b'"#).unwrap();
+        assert!(database_credential(&path, 0).unwrap().is_none());
+        for invalid in ["not json".to_string(), "x".repeat(65537)] {
+            db.execute("UPDATE credential SET value=?1 WHERE id='b'", [&invalid])
+                .unwrap();
+            assert!(database_credential(&path, 0).is_err());
+        }
     }
 
     #[test]
