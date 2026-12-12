@@ -958,7 +958,7 @@ fn orca_conversation_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> 
     let mut bases = ["AppData/Roaming", "Library/Application Support", ".config"]
         .map(|dir| join_native_path(Path::new(home_dir), dir))
         .to_vec();
-    if use_env_roots {
+    if use_env_roots && cfg!(any(windows, target_os = "linux")) {
         let variable = if cfg!(windows) {
             "APPDATA"
         } else {
@@ -6479,7 +6479,7 @@ mod tests {
         assert_eq!(orca_conversation_roots(home_str, false), expected);
         assert_eq!(
             built_in_extra_scan_paths_for(home_str, &enabled, true).len(),
-            4
+            expected.len() + usize::from(cfg!(any(windows, target_os = "linux")))
         );
         assert!(built_in_extra_scan_paths_for(home_str, &HashSet::new(), true).is_empty());
         let settings = serde_json::from_value(serde_json::json!({

@@ -12427,7 +12427,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn test_antigravity_v2_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
+    fn test_antigravity_previous_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -12509,15 +12509,11 @@ mod tests {
             ),
         ] {
             let current_identity = CacheIdentity::for_client(client);
-            let version = if client == ClientId::AntigravityCli {
-                4
-            } else {
-                3
-            };
+            let version = parser_version(client);
             assert_eq!(current_identity.parser_version, version);
             let stale_identity = CacheIdentity {
                 namespace: current_identity.namespace,
-                parser_version: 2,
+                parser_version: current_identity.parser_version - 1,
             };
             let fingerprint = SourceFingerprint::from_path(path).unwrap();
             let stale_message = UnifiedMessage::new(
@@ -12556,7 +12552,7 @@ mod tests {
                 SourceMessageCache::load()
                     .get(current_identity, path)
                     .is_none(),
-                "stale v2 entry for {client:?} must not match v{version} lookup identity"
+                "previous entry for {client:?} must not match v{version} lookup identity"
             );
         }
 

@@ -113,8 +113,8 @@ fn parse_antigravity_db_file_with_v1(
     parse_antigravity_db_file_inner(path, client, true, false)
 }
 
-/// Only replicas of a conversation found under an Orca agent home need
-/// fallback identities. Leave standalone databases and extension rows alone.
+/// Parse a CLI database whose filename also occurs in an Orca agent home.
+/// Assign copy keys to ID-less rows in both the default and Orca stores.
 pub(crate) fn parse_cli_replica(
     path: &Path,
     include_v1: bool,
@@ -182,18 +182,26 @@ fn parse_antigravity_db_file_inner(
     let mut seen_response_ids: HashSet<String> = HashSet::new();
     let mut v1_messages = Vec::new();
     let mut seen_v1_response_ids: HashSet<String> = HashSet::new();
+    let mut unindexed_occurrences = HashMap::new();
     for (gen_idx, blob) in &rows {
-        // A copied prefix may lack response IDs. Require the same database
-        // name, generation position and original protobuf bytes. Timestamps
-        // can come from mtime and drift on copy. Equal usage alone is weak.
-        let identify_copy = |message: &mut UnifiedMessage| {
+        // NULL indices have no guaranteed order in SQL. Number occurrences
+        // per payload so a reordered copy still matches, and identical calls
+        // within one database survive. Both recounts use the same ordinal.
+        let mut copy_key = None;
+        let mut identify_copy = |message: &mut UnifiedMessage| {
             if replica && message.dedup_key.is_none() {
-                if let Some(idx) = gen_idx {
-                    message.dedup_key = Some(format!(
-                        "orca:gen:{session_id}:{idx}:{:x}",
-                        Sha256::digest(blob)
-                    ));
-                }
+                let key = copy_key.get_or_insert_with(|| {
+                    let digest = Sha256::digest(blob);
+                    match gen_idx {
+                        Some(idx) => format!("orca:gen:{session_id}:{idx}:{digest:x}"),
+                        None => {
+                            let occurrence = unindexed_occurrences.entry(digest).or_insert(0usize);
+                            *occurrence += 1;
+                            format!("orca:unindexed:{session_id}:{occurrence}:{digest:x}")
+                        }
+                    }
+                });
+                message.dedup_key = Some(key.clone());
             }
         };
         // `fallback_ms` is the per-row timestamp fallback; each row prefers its
@@ -1319,6 +1327,37 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn orca_null_indices_preserve_multiplicity_when_replicas_reorder_rows() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let a = build_row(Some("gemini-3-flash-a"), None, "");
+        let b = build_row(Some("other-model"), None, "");
+        let keys = |dir: &Path, rows: &[Vec<u8>]| {
+            let path = dir.join("same.db");
+            write_conversation(&path, rows);
+            Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE gen_metadata SET idx = NULL", [])
+                .unwrap();
+            let (messages, legacy, complete) = parse_cli_replica(&path, true);
+            assert!(complete);
+            let collect = |rows: Vec<UnifiedMessage>| {
+                rows.into_iter()
+                    .map(|m| m.dedup_key.unwrap())
+                    .collect::<HashSet<_>>()
+            };
+            let current = collect(messages);
+            assert_eq!(current, collect(legacy));
+            current
+        };
+        let original = keys(left.path(), &[a.clone(), a.clone(), b.clone()]);
+        let copy = keys(right.path(), &[b, a]);
+        assert_eq!(original.len(), 3);
+        assert_eq!(copy.len(), 2);
+        assert!(copy.is_subset(&original));
     }
 
     fn build_trajectory_meta() -> Vec<u8> {
