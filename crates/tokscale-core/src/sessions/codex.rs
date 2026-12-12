@@ -189,7 +189,7 @@ impl CodexTokenUsage {
 /// to accounting but is not an explicit zero when comparing response IDs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexUsageFields {
-    input_and_output: bool,
+    valid_for_attribution: bool,
     cached: bool,
     reasoning: bool,
 }
@@ -197,8 +197,17 @@ pub(crate) struct CodexUsageFields {
 impl CodexUsageFields {
     fn from_usage(usage: &CodexTokenUsage) -> Self {
         Self {
-            input_and_output: usage.input_tokens.is_some_and(|n| n >= 0)
-                && usage.output_tokens.is_some_and(|n| n >= 0),
+            // Check raw counters before normalization clamps negatives to zero
+            // or chooses the larger of the two cache aliases.
+            valid_for_attribution: usage.input_tokens.is_some_and(|n| n >= 0)
+                && usage.output_tokens.is_some_and(|n| n >= 0)
+                && usage.cached_input_tokens.is_none_or(|n| n >= 0)
+                && usage.cache_read_input_tokens.is_none_or(|n| n >= 0)
+                && usage.reasoning_output_tokens.is_none_or(|n| n >= 0)
+                && usage
+                    .cached_input_tokens
+                    .zip(usage.cache_read_input_tokens)
+                    .is_none_or(|(a, b)| a == b),
             cached: usage.cached_input_tokens.is_some() || usage.cache_read_input_tokens.is_some(),
             reasoning: usage.reasoning_output_tokens.is_some(),
         }
@@ -211,8 +220,8 @@ impl CodexUsageFields {
         emitted: CodexTotals,
     ) -> bool {
         let fields = Self::from_usage(report);
-        self.input_and_output
-            && fields.input_and_output
+        self.valid_for_attribution
+            && fields.valid_for_attribution
             && recorded.reports_same_response(emitted)
             && (!self.cached || !fields.cached || recorded.cached == emitted.cached)
             && (!self.reasoning || !fields.reasoning || recorded.reasoning == emitted.reasoning)
@@ -539,7 +548,7 @@ impl CodexPendingUsageRecord {
     /// explicit to avoid matching a conflicting nonzero token_count.
     pub(crate) fn legacy_usage_fields(&self) -> CodexUsageFields {
         CodexUsageFields {
-            input_and_output: self.usage.input > 0 && self.usage.output > 0,
+            valid_for_attribution: self.usage.input > 0 && self.usage.output > 0,
             cached: true,
             reasoning: true,
         }
@@ -6119,15 +6128,48 @@ mod tests {
         );
     }
 
+    fn parse_usage_pair(
+        recorded: &serde_json::Value,
+        reported: &serde_json::Value,
+    ) -> Vec<UnifiedMessage> {
+        use serde_json::json;
+        let ts = "2026-10-01T00:01:00Z";
+        let record = json!({
+            "type": "token_usage_record",
+            "timestamp": ts,
+            "payload": {
+                "thread_id": COMPACTION_THREAD,
+                "turn_id": "turn-1",
+                "response_id": "resp",
+                "usage": recorded
+            }
+        });
+        let report = json!({
+            "type": "event_msg",
+            "timestamp": ts,
+            "payload": { "type": "token_count", "info": { "last_token_usage": reported } }
+        });
+        let file = create_test_file(
+            &(session_meta_line("codex_vscode")
+                + &turn_lines(ts, "turn-1")
+                + &format!("{record}\n{report}\n")),
+        );
+        parse_codex_file(file.path())
+    }
+
     #[test]
     fn codex_response_ids_require_matching_reported_splits_but_allow_missing_ones() {
         use serde_json::json;
-        let ts = "2026-10-01T00:01:00Z";
         let full = json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":80,"reasoning_output_tokens":3});
         let minimal = json!({"input_tokens":100,"output_tokens":10});
         for (recorded, reported, expected) in [
             (minimal.clone(), full.clone(), true),
             (full.clone(), minimal.clone(), true),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":80,"cache_read_input_tokens":0}),
+                full.clone(),
+                false,
+            ),
             (
                 json!({"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":80}),
                 full.clone(),
@@ -6149,15 +6191,7 @@ mod tests {
                 false,
             ),
         ] {
-            let record = json!({"type":"token_usage_record","timestamp":ts,"payload":{
-                "thread_id":COMPACTION_THREAD,"turn_id":"turn-1","response_id":"resp","usage":recorded}});
-            let report = json!({"type":"event_msg","timestamp":ts,"payload":{"type":"token_count","info":{"last_token_usage":reported}}});
-            let file = create_test_file(
-                &(session_meta_line("codex_vscode")
-                    + &turn_lines(ts, "turn-1")
-                    + &format!("{record}\n{report}\n")),
-            );
-            let rows = parse_codex_file(file.path());
+            let rows = parse_usage_pair(&recorded, &reported);
             assert_eq!(rows.len(), 1);
             assert_eq!(
                 rows[0].codex_response_id.as_deref(),
@@ -6168,6 +6202,29 @@ mod tests {
                 rows[0].tokens.cache_read,
                 reported["cached_input_tokens"].as_i64().unwrap_or(0)
             );
+        }
+    }
+
+    #[test]
+    fn codex_invalid_splits_cannot_confirm_a_response_after_normalization() {
+        use serde_json::json;
+        let valid = json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":0,"reasoning_output_tokens":0});
+        for key in [
+            "cached_input_tokens",
+            "cache_read_input_tokens",
+            "reasoning_output_tokens",
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = json!(-1);
+            for (recorded, reported) in [(&invalid, &valid), (&valid, &invalid)] {
+                let rows = parse_usage_pair(recorded, reported);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(total_tokens(&rows), 110);
+                assert!(
+                    rows[0].codex_response_id.is_none(),
+                    "{recorded} / {reported}"
+                );
+            }
         }
     }
 
