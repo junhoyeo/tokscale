@@ -130,27 +130,46 @@ struct ConsoleMetadata {
     organization: Option<String>,
 }
 
+const OVERSIZED_CREDENTIAL: &str = "Oversized OpenCode credential. Run '/connect' in OpenCode.";
+
+/// Usage diagnostics show only the outer message. Keep SQLite's error code
+/// and its static description, never text supplied by the credential database.
+fn credential_db_error(error: rusqlite::Error) -> anyhow::Error {
+    let rusqlite::Error::SqliteFailure(cause, _) = error else {
+        return anyhow::anyhow!("Cannot read OpenCode credentials from opencode.db. Check the database schema and credential format.");
+    };
+    let message = if cause.code == rusqlite::ErrorCode::TooBig {
+        OVERSIZED_CREDENTIAL.to_owned()
+    } else {
+        format!("Cannot read OpenCode credentials from opencode.db. SQLite {cause}")
+    };
+    anyhow::Error::new(rusqlite::Error::SqliteFailure(cause, None)).context(message)
+}
+
 fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>> {
     if !path.try_exists()? {
         return Ok(None);
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .context("Cannot read the OpenCode credential database")?;
+        .map_err(credential_db_error)?;
     // Bound SQLite's own allocations before reading a value. The row
     // record includes its ID, integration and timestamps in addition to JSON.
     const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
-    const OVERSIZED: &str = "Oversized OpenCode credential. Run '/connect' in OpenCode.";
     db.set_limit(
         Limit::SQLITE_LIMIT_LENGTH,
         (2 * MAX_CREDENTIAL_BYTES) as i32,
     );
-    db.busy_timeout(std::time::Duration::from_millis(500))?;
-    db.pragma_update(None, "trusted_schema", false)?;
-    let has_table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='credential')",
-        [],
-        |row| row.get(0),
-    )?;
+    db.busy_timeout(std::time::Duration::from_millis(500))
+        .map_err(credential_db_error)?;
+    db.pragma_update(None, "trusted_schema", false)
+        .map_err(credential_db_error)?;
+    let has_table: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='credential')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(credential_db_error)?;
     if !has_table {
         return Ok(None);
     }
@@ -167,21 +186,14 @@ fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>>
                 ORDER BY active DESC, time_created DESC, id DESC LIMIT 1
             )",
         )
-        .context("Cannot read OpenCode v2 credentials")?;
+        .map_err(credential_db_error)?;
     for integration in ["opencode", "opencode-go"] {
         let raw: Option<String> = query
             .query_row([integration], |row| row.get(0))
             .optional()
-            .map_err(|err| {
-                let message = if err.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) {
-                    OVERSIZED
-                } else {
-                    "Cannot read the selected OpenCode credential"
-                };
-                anyhow::Error::new(err).context(message)
-            })?;
+            .map_err(credential_db_error)?;
         let Some(raw) = raw else { continue };
-        anyhow::ensure!(raw.len() <= MAX_CREDENTIAL_BYTES, OVERSIZED);
+        anyhow::ensure!(raw.len() <= MAX_CREDENTIAL_BYTES, OVERSIZED_CREDENTIAL);
         let stored: StoredCredential = serde_json::from_str(&raw).map_err(|_| {
             anyhow::anyhow!("Invalid OpenCode credential. Run '/connect' in OpenCode.")
         })?;
@@ -910,6 +922,22 @@ mod tests {
         let err = read_credential_at(&auth).err().unwrap().to_string();
         assert!(err.contains("/connect"));
         assert!(!err.contains("private") && !err.contains("example.org"));
+    }
+
+    #[test]
+    fn v2_sqlite_diagnostics_explain_failures_without_database_text() {
+        for (code, hint) in [
+            (rusqlite::ffi::SQLITE_BUSY, "locked"),
+            (rusqlite::ffi::SQLITE_CANTOPEN, "open the database"),
+        ] {
+            let err = credential_db_error(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("private-value".into()),
+            ));
+            let diagnostic = err.to_string();
+            assert!(diagnostic.contains("opencode.db") && diagnostic.contains(hint));
+            assert!(!format!("{err:#}").contains("private-value"));
+        }
     }
 
     #[test]
