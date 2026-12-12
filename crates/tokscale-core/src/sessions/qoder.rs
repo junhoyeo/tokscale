@@ -15,8 +15,8 @@
 //! - When using Qoder's managed models without token exposure enabled, Qoder
 //!   scrubs `message.usage` (either omitting `usage` or zeroing out the token
 //!   fields while retaining `credits` / `context_usage_ratio`). In that case,
-//!   this parser falls back to content-based token estimation (~4 chars/token)
-//!   across the assembled assistant turn and accumulated conversation context.
+//!   the parser prefers explicit prompt stats, then a calibrated context
+//!   ratio, and finally a character estimate (~4 chars/token).
 
 use super::utils::{
     estimate_tokens, extract_cache_write_1h, extract_i64, file_modified_timestamp_ms,
@@ -51,7 +51,9 @@ use std::time::Duration;
 ///   imported external-client prefixes (e.g. Codex) are skipped instead of
 ///   triggering character-count fallback estimation, while keeping native
 ///   Qoder turns appended after import.
-pub const QODER_PARSER_BASE_VERSION: u32 = 5;
+/// - Version 6: Native prompt counts include cache hits. Scrubbed usage can
+///   recover the prompt size from a measured context window.
+pub const QODER_PARSER_BASE_VERSION: u32 = 6;
 
 const CLIENT_ID: &str = "qoder";
 const DEFAULT_PROVIDER: &str = "qoder";
@@ -731,6 +733,79 @@ struct AssembledAssistantTurn {
     output_chars: usize,
     reasoning_chars: usize,
     prompt_token_hint: Option<i64>,
+    native_prompt: Option<NativePrompt>,
+}
+
+/// Only Qoder's native counters are cache-inclusive. A Claude-shaped
+/// transcript on its own is insufficient evidence of this convention.
+#[derive(Clone, Copy)]
+struct NativePrompt {
+    ratio: f64,
+    measured: i64,
+}
+
+impl NativePrompt {
+    fn from_usage(usage: &Value) -> Option<Self> {
+        let ratio = usage.get("context_usage_ratio")?.as_f64()?;
+        let measured = extract_i64(usage.get("input_tokens"))?;
+        (ratio > 0.0 && ratio <= 1.0 && measured >= 0).then_some(Self { ratio, measured })
+    }
+
+    fn window(self) -> Option<i64> {
+        let window = (self.measured as f64 / self.ratio).round();
+        // A tiny or corrupted ratio must never create a gigantic estimate.
+        // This is a sanity ceiling for inference, not a default context size.
+        (1.0..=16_777_216.0)
+            .contains(&window)
+            .then_some(window as i64)
+    }
+}
+
+/// Calibrate after assembly: a measured request may come *after* scrubbed
+/// requests. Never borrow a window across a model switch or subagent. A
+/// contradictory sample makes this scope ineligible for reconstruction.
+fn normalize_native_prompts(turns: &mut [AssembledAssistantTurn]) {
+    let mut windows = HashMap::new();
+    for turn in turns.iter() {
+        let Some(sample) = turn.native_prompt else {
+            continue;
+        };
+        let Some(window) = sample.window() else {
+            continue;
+        };
+        if !turn.authoritative_tokens.as_ref().is_some_and(|tokens| {
+            tokens.input == sample.measured && tokens.cache_read <= sample.measured
+        }) {
+            continue;
+        }
+        windows
+            .entry((turn.session_id.clone(), turn.raw_model.clone()))
+            .and_modify(|known| {
+                if *known != Some(window) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(window));
+    }
+
+    for turn in turns {
+        let Some(sample) = turn.native_prompt else {
+            continue;
+        };
+        if let Some(tokens) = &mut turn.authoritative_tokens {
+            // Merge streaming snapshots in the original units. Taking the
+            // max of already-subtracted fragments can count cache hits twice.
+            if tokens.input == sample.measured && tokens.cache_read <= tokens.input {
+                tokens.input -= tokens.cache_read;
+            }
+        } else if turn.prompt_token_hint.is_none() {
+            if let Some(Some(window)) =
+                windows.get(&(turn.session_id.clone(), turn.raw_model.clone()))
+            {
+                turn.prompt_token_hint = Some((sample.ratio * *window as f64).round() as i64);
+            }
+        }
+    }
 }
 
 impl AssembledAssistantTurn {
@@ -1170,6 +1245,7 @@ pub fn parse_qoder_file_with_migration_ledger(
                         output_chars: 0,
                         reasoning_chars: 0,
                         prompt_token_hint: None,
+                        native_prompt: None,
                     });
                     pending_turn_start = false;
                 }
@@ -1278,6 +1354,7 @@ pub fn parse_qoder_file_with_migration_ledger(
 
                 let usage_val = find_non_null_usage(&value, message_val);
                 let usage_breakdown = usage_val.and_then(extract_usage_breakdown);
+                let native_prompt = usage_val.and_then(NativePrompt::from_usage);
 
                 let msg_id = message_val
                     .and_then(|m| m.get("id"))
@@ -1322,6 +1399,14 @@ pub fn parse_qoder_file_with_migration_ledger(
                     let turn = &mut turns[existing_idx];
                     if let Some((breakdown, reports_split)) = usage_breakdown {
                         turn.merge_authoritative(breakdown, reports_split);
+                    }
+                    if let Some(sample) = native_prompt {
+                        if turn
+                            .native_prompt
+                            .is_none_or(|prior| prior.measured <= sample.measured)
+                        {
+                            turn.native_prompt = Some(sample);
+                        }
                     }
                     turn.output_chars = turn.output_chars.saturating_add(out_chars);
                     turn.reasoning_chars = turn.reasoning_chars.saturating_add(reas_chars);
@@ -1398,6 +1483,7 @@ pub fn parse_qoder_file_with_migration_ledger(
                     output_chars: out_chars,
                     reasoning_chars: reas_chars,
                     prompt_token_hint: pending_prompt_token_hint.take(),
+                    native_prompt,
                 });
 
                 pending_turn_start = false;
@@ -1407,6 +1493,7 @@ pub fn parse_qoder_file_with_migration_ledger(
         }
     });
 
+    normalize_native_prompts(&mut turns);
     turns
         .into_iter()
         .filter_map(AssembledAssistantTurn::into_unified_message)
@@ -1418,6 +1505,125 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::{NamedTempFile, TempDir};
+
+    fn native_turns(rows: &[(&str, &str, Value)]) -> Vec<UnifiedMessage> {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "user", "message": {"role": "user", "content": "a".repeat(400)}
+            })
+        )
+        .unwrap();
+        for (id, model, usage) in rows {
+            writeln!(file, "{}", serde_json::json!({
+                "type":"assistant", "sessionId":"s",
+                "message":{"id":id, "role":"assistant", "model":model, "content":"text", "usage":usage}
+            })).unwrap();
+        }
+        parse_qoder_file(file.path())
+    }
+
+    #[test]
+    fn qoder_reconstructs_scrubbed_usage_from_later_native_measurements() {
+        use serde_json::json;
+        let rows = native_turns(&[
+            (
+                "a",
+                "qmodel",
+                json!({"input_tokens":0, "context_usage_ratio":0.13201}),
+            ),
+            (
+                "b",
+                "qmodel",
+                json!({"input_tokens":100000, "context_usage_ratio":0.5, "cache_read_input_tokens":0}),
+            ),
+            (
+                "b",
+                "qmodel",
+                json!({"input_tokens":100000, "context_usage_ratio":0.5, "cache_read_input_tokens":97500, "output_tokens":50}),
+            ),
+            (
+                "c",
+                "qmodel",
+                json!({"input_tokens":2000, "context_usage_ratio":0.01, "cache_read_input_tokens":2000}),
+            ),
+            (
+                "d",
+                "other",
+                json!({"input_tokens":0, "context_usage_ratio":0.5}),
+            ),
+        ]);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].tokens.input, 26402);
+        assert_eq!(rows[0].tokens.output, 1);
+        assert_eq!(rows[1].tokens.input, 2500);
+        assert_eq!(rows[1].tokens.cache_read, 97500);
+        assert_eq!(rows[1].tokens.total(), 100050);
+        assert_eq!(rows[2].tokens.input, 0);
+        assert_eq!(rows[2].tokens.cache_read, 2000);
+        assert_eq!(rows[3].tokens.input, 104);
+    }
+
+    #[test]
+    fn qoder_does_not_infer_from_invalid_or_conflicting_measurements() {
+        use serde_json::json;
+        for ratio in [0.0, -0.5, 1.1, 1e-20] {
+            let rows = native_turns(&[
+                (
+                    "a",
+                    "m",
+                    json!({"input_tokens":0,"context_usage_ratio":0.5}),
+                ),
+                (
+                    "b",
+                    "m",
+                    json!({"input_tokens":1000,"context_usage_ratio":ratio}),
+                ),
+            ]);
+            assert_eq!(rows[0].tokens.input, 100);
+        }
+        let rows = native_turns(&[
+            (
+                "a",
+                "m",
+                json!({"input_tokens":0, "context_usage_ratio":0.5}),
+            ),
+            (
+                "b",
+                "m",
+                json!({"input_tokens":1000, "context_usage_ratio":0.1}),
+            ),
+            (
+                "c",
+                "m",
+                json!({"input_tokens":2000, "context_usage_ratio":0.1}),
+            ),
+            (
+                "d",
+                "m",
+                json!({"input_tokens":20, "cache_read_input_tokens":30, "context_usage_ratio":0.25}),
+            ),
+            (
+                "e",
+                "m",
+                json!({"input_tokens":80, "cache_read_input_tokens":30}),
+            ),
+        ]);
+        assert_eq!(rows[0].tokens.input, 100);
+        assert_eq!(rows[3].tokens.input, 20);
+        assert_eq!(rows[4].tokens.input, 80);
+    }
+
+    #[test]
+    fn qoder_prefers_explicit_prompt_stats_to_ratio() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "{}", r#"{"type":"token-stats","promptTokenCount":123}
+{"type":"assistant","message":{"id":"a","role":"assistant","model":"m","content":"ok","usage":{"context_usage_ratio":0.5,"input_tokens":0}}}
+{"type":"assistant","message":{"id":"b","role":"assistant","model":"m","content":"ok","usage":{"context_usage_ratio":0.2,"input_tokens":2000}}}"#).unwrap();
+        assert_eq!(parse_qoder_file(file.path())[0].tokens.input, 123);
+    }
 
     #[test]
     fn test_parse_qoder_authoritative_usage_and_fragments() {
