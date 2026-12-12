@@ -62,6 +62,7 @@ use super::utils::{open_readonly_sqlite_opt, sqlite_for_each_row_on, SqliteScan}
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::{pricing, provider_identity, TokenBreakdown};
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -102,20 +103,30 @@ pub fn parse_antigravity_extension_file_with_v1(
 }
 
 fn parse_antigravity_db_file(path: &Path, client: &'static str) -> Vec<UnifiedMessage> {
-    parse_antigravity_db_file_inner(path, client, false).0
+    parse_antigravity_db_file_inner(path, client, false, false).0
 }
 
 fn parse_antigravity_db_file_with_v1(
     path: &Path,
     client: &'static str,
 ) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool) {
-    parse_antigravity_db_file_inner(path, client, true)
+    parse_antigravity_db_file_inner(path, client, true, false)
+}
+
+/// Only replicas of a conversation found under an Orca agent home need
+/// fallback identities. Leave standalone databases and extension rows alone.
+pub(crate) fn parse_cli_replica(
+    path: &Path,
+    include_v1: bool,
+) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool) {
+    parse_antigravity_db_file_inner(path, "antigravity-cli", include_v1, true)
 }
 
 fn parse_antigravity_db_file_inner(
     path: &Path,
     client: &'static str,
     include_v1: bool,
+    replica: bool,
 ) -> (Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool) {
     let Some(conn) = open_readonly_sqlite_opt(path) else {
         return (Vec::new(), Vec::new(), false);
@@ -172,6 +183,19 @@ fn parse_antigravity_db_file_inner(
     let mut v1_messages = Vec::new();
     let mut seen_v1_response_ids: HashSet<String> = HashSet::new();
     for (gen_idx, blob) in &rows {
+        // A copied prefix may lack response IDs. Require the same database
+        // name, generation position and original protobuf bytes. Timestamps
+        // can come from mtime and drift on copy. Equal usage alone is weak.
+        let identify_copy = |message: &mut UnifiedMessage| {
+            if replica && message.dedup_key.is_none() {
+                if let Some(idx) = gen_idx {
+                    message.dedup_key = Some(format!(
+                        "orca:gen:{session_id}:{idx}:{:x}",
+                        Sha256::digest(blob)
+                    ));
+                }
+            }
+        };
         // `fallback_ms` is the per-row timestamp fallback; each row prefers its
         // own per-generation wall-clock stamp (see `parse_gen_metadata`).
         // `created_ms` travels separately because only a genuinely decoded
@@ -181,6 +205,7 @@ fn parse_antigravity_db_file_inner(
             if meta.workspace_key.is_some() {
                 message.set_workspace(meta.workspace_key.clone(), meta.workspace_label.clone());
             }
+            identify_copy(&mut message);
             messages.push(message);
         }
         if include_v1 {
@@ -191,6 +216,7 @@ fn parse_antigravity_db_file_inner(
                     v1_message
                         .set_workspace(meta.workspace_key.clone(), meta.workspace_label.clone());
                 }
+                identify_copy(&mut v1_message);
                 v1_messages.push(v1_message);
             }
         }
