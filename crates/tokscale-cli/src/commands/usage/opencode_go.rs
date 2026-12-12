@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{limits::Limit, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -136,6 +136,13 @@ fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>>
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("Cannot read the OpenCode credential database")?;
+    // Bound SQLite's own allocations before reading a value. The row
+    // record includes its ID, integration and timestamps in addition to JSON.
+    const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
+    db.set_limit(
+        Limit::SQLITE_LIMIT_LENGTH,
+        (2 * MAX_CREDENTIAL_BYTES) as i32,
+    );
     db.busy_timeout(std::time::Duration::from_millis(500))?;
     db.pragma_update(None, "trusted_schema", false)?;
     let has_table: bool = db.query_row(
@@ -153,17 +160,23 @@ fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>>
     // expired selection cannot silently switch to a different account.
     let mut query = db
         .prepare(
-            "SELECT CASE WHEN length(CAST(value AS BLOB)) <= 65536 THEN value END
-         FROM credential WHERE integration_id = ?1 AND (active = 1 OR active IS NULL)
-         ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+            "SELECT value FROM credential WHERE id = (
+                SELECT id FROM credential
+                WHERE integration_id = ?1 AND (active = 1 OR active IS NULL)
+                ORDER BY active DESC, time_created DESC, id DESC LIMIT 1
+            )",
         )
         .context("Cannot read OpenCode v2 credentials")?;
     for integration in ["opencode", "opencode-go"] {
-        let raw: Option<Option<String>> = query
+        let raw: Option<String> = query
             .query_row([integration], |row| row.get(0))
-            .optional()?;
+            .optional()
+            .context("Cannot read the selected OpenCode credential")?;
         let Some(raw) = raw else { continue };
-        let raw = raw.context("Invalid or oversized OpenCode credential")?;
+        anyhow::ensure!(
+            raw.len() <= MAX_CREDENTIAL_BYTES,
+            "Oversized OpenCode credential"
+        );
         let stored: StoredCredential = serde_json::from_str(&raw).map_err(|_| {
             anyhow::anyhow!("Invalid OpenCode credential. Run '/connect' in OpenCode.")
         })?;
@@ -193,7 +206,9 @@ fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>>
                     | "https://console.opencode.ai"
                     | "https://opencode.ai"
             ) {
-                return Ok(None);
+                anyhow::bail!(
+                    "The selected OpenCode Console cannot be used for public Go quotas. Run '/connect' in OpenCode to select a public account."
+                );
             }
         }
         anyhow::ensure!(
@@ -870,7 +885,8 @@ mod tests {
     }
 
     #[test]
-    fn v2_ignores_other_integrations_and_private_consoles() {
+    #[serial_test::serial]
+    fn v2_private_console_cannot_fall_back_to_another_account() {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = credential_db(tmp.path());
         let path = tmp.path().join("opencode.db");
@@ -884,7 +900,40 @@ mod tests {
         db.execute_batch(r#"UPDATE credential SET value =
             '{"type":"oauth","access":"private","expires":0,"metadata":{"server":"https://opencode.ai.example.org/console"}}'
             WHERE id = 'b'"#).unwrap();
-        assert!(database_credential(&path, 0).unwrap().is_none());
+        let _key = EnvVarGuard::set("OPENCODE_API_KEY", "env-fallback");
+        let auth = write_auth(tmp.path(), "file-fallback");
+        let err = read_credential_at(&auth).err().unwrap().to_string();
+        assert!(err.contains("/connect"));
+        assert!(!err.contains("private") && !err.contains("example.org"));
+    }
+
+    #[test]
+    fn v2_sqlite_limits_selected_values_before_deserialization() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = credential_db(tmp.path());
+        let path = tmp.path().join("opencode.db");
+        db.execute_batch(
+            r#"INSERT INTO credential VALUES
+          ('a','opencode',NULL,1,zeroblob(1048576)),
+          ('b','opencode',1,2,'{"type":"oauth","access":"current","expires":0}');"#,
+        )
+        .unwrap();
+        assert_eq!(
+            database_credential(&path, 0).unwrap().unwrap().bearer,
+            "current"
+        );
+        db.execute(
+            "UPDATE credential SET value=zeroblob(1048576) WHERE id='b'",
+            [],
+        )
+        .unwrap();
+        let error = database_credential(&path, 0).err().unwrap();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::TooBig)
+        );
         for invalid in ["not json".to_string(), "x".repeat(65537)] {
             db.execute("UPDATE credential SET value=?1 WHERE id='b'", [&invalid])
                 .unwrap();
