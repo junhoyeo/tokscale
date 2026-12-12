@@ -447,3 +447,29 @@ fn mcode_active_history_keeps_usage_after_an_oversized_row() {
     assert_eq!(local.messages.len(), 2);
     assert_eq!(local.messages.iter().map(|m| m.input).sum::<i64>(), 90);
 }
+
+#[test]
+#[serial_test::serial]
+fn mcode_oversized_first_row_cannot_hide_a_parent_snapshot() {
+    use std::io::{self, Read, Write};
+    let home = tempfile::tempdir().unwrap();
+    let (dir, opts) = runtime(home.path(), "session");
+    let revision = write_rows(
+        &dir.join("snapshots/g000000000000--checkpoint.jsonl"),
+        &[call("msg-old", "old", "MiniMax-M3", 99)],
+    );
+    let active = dir.join("messages.jsonl");
+    let mut first = call("msg-first", "turn", "MiniMax-M3", 40);
+    first["history_artifact"] = marker(0, "checkpoint", &revision);
+    let later = call("msg-later", "turn", "MiniMax-M3", 50);
+    write_rows(&active, &[first.clone(), later.clone()]);
+    assert_eq!(parse_local_clients(opts.clone()).unwrap().messages.len(), 3);
+
+    // Keep the same valid marker beyond the row limit, then a readable
+    // call. Returning only that call would silently drop the prior history.
+    let mut file = fs::File::create(active).unwrap();
+    io::copy(&mut io::repeat(b' ').take(32 * 1024 * 1024), &mut file).unwrap();
+    writeln!(file, "{first}\n{later}").unwrap();
+    drop(file);
+    assert!(parse_local_clients(opts).unwrap().messages.is_empty());
+}

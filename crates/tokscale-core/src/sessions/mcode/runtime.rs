@@ -212,14 +212,12 @@ fn history(
         stamps.push(stamp(&path)?);
         let mut reader = BufReader::new(File::open(&path).ok()?);
         let mut record = row(&mut reader, &mut bytes, MAX_ROW)?;
-        // A later row cannot supply a missing first-row history marker.
-        // Snapshot revisions cover every record, so never accept a partial
-        // snapshot even if its remaining records happen to match the digest.
-        let next = match &record {
-            HistoryRow::Record(item) => parent(item, expected.as_ref().map(|p| p.generation))?,
-            HistoryRow::Oversized if expected.is_none() => None,
-            _ => return None,
+        // Only the first record can link a parent. If it is unreadable,
+        // neither the cache nor the parser can assume generation zero.
+        let HistoryRow::Record(first_row) = &record else {
+            return None;
         };
+        let next = parent(first_row, expected.as_ref().map(|p| p.generation))?;
         if let Some(out) = output.as_deref_mut() {
             let mut digest = Sha256::new();
             digest.update(b"[");
@@ -232,6 +230,8 @@ fn history(
                         record = row(&mut reader, &mut bytes, MAX_ROW)?;
                         continue;
                     }
+                    // Snapshot revisions cover every record, including
+                    // oversized rows. Never verify a partial snapshot.
                     HistoryRow::Oversized => return None,
                 };
                 if expected.is_some() {
