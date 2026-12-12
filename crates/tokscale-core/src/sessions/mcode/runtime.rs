@@ -137,22 +137,33 @@ fn parent(row: &Value, expected: Option<u64>) -> Option<Option<Parent>> {
     }))
 }
 
-fn row(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> Option<Option<Value>> {
+enum HistoryRow {
+    Record(Value),
+    Oversized,
+    End,
+}
+
+fn row(reader: &mut impl BufRead, bytes: &mut Vec<u8>, limit: u64) -> Option<HistoryRow> {
     loop {
         bytes.clear();
         let n = reader
             .by_ref()
-            .take(MAX_ROW + 1)
+            .take(limit + 1)
             .read_until(b'\n', bytes)
             .ok()?;
         if n == 0 {
-            return Some(None);
+            return Some(HistoryRow::End);
         }
-        if n as u64 > MAX_ROW {
-            return None;
+        if n as u64 > limit {
+            // The extra byte can be the newline itself. In that case the
+            // next unread byte already belongs to the following record.
+            if bytes.last() != Some(&b'\n') {
+                reader.skip_until(b'\n').ok()?;
+            }
+            return Some(HistoryRow::Oversized);
         }
         if !bytes.iter().all(u8::is_ascii_whitespace) {
-            return serde_json::from_slice(bytes).ok().map(Some);
+            return serde_json::from_slice(bytes).ok().map(HistoryRow::Record);
         }
     }
 }
@@ -200,13 +211,29 @@ fn history(
     loop {
         stamps.push(stamp(&path)?);
         let mut reader = BufReader::new(File::open(&path).ok()?);
-        let mut record = row(&mut reader, &mut bytes)?;
-        let next = parent(record.as_ref()?, expected.as_ref().map(|p| p.generation))?;
+        let mut record = row(&mut reader, &mut bytes, MAX_ROW)?;
+        // A later row cannot supply a missing first-row history marker.
+        // Snapshot revisions cover every record, so never accept a partial
+        // snapshot even if its remaining records happen to match the digest.
+        let next = match &record {
+            HistoryRow::Record(item) => parent(item, expected.as_ref().map(|p| p.generation))?,
+            HistoryRow::Oversized if expected.is_none() => None,
+            _ => return None,
+        };
         if let Some(out) = output.as_deref_mut() {
             let mut digest = Sha256::new();
             digest.update(b"[");
             let mut first = true;
-            while let Some(mut item) = record {
+            loop {
+                let mut item = match record {
+                    HistoryRow::Record(item) => item,
+                    HistoryRow::End => break,
+                    HistoryRow::Oversized if expected.is_none() => {
+                        record = row(&mut reader, &mut bytes, MAX_ROW)?;
+                        continue;
+                    }
+                    HistoryRow::Oversized => return None,
+                };
                 if expected.is_some() {
                     if !first {
                         digest.update(b",");
@@ -225,7 +252,7 @@ fn history(
                     out.push(call);
                 }
                 first = false;
-                record = row(&mut reader, &mut bytes)?;
+                record = row(&mut reader, &mut bytes, MAX_ROW)?;
             }
             if let Some(link) = &expected {
                 digest.update(b"]");
@@ -463,4 +490,37 @@ pub(crate) fn reconcile(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcode_oversized_row_drains_exactly_one_record() {
+        for oversized in ["1234\n", "1234567890\n", "1234567890\r\n", "1234567890"] {
+            let input = if oversized.ends_with('\n') {
+                format!("{oversized}42\n")
+            } else {
+                oversized.to_owned()
+            };
+            let mut reader = BufReader::with_capacity(2, input.as_bytes());
+            let mut buf = Vec::new();
+            assert!(matches!(
+                row(&mut reader, &mut buf, 4),
+                Some(HistoryRow::Oversized)
+            ));
+            assert_eq!(buf.len(), 5);
+            if oversized.ends_with('\n') {
+                assert!(matches!(
+                    row(&mut reader, &mut buf, 4),
+                    Some(HistoryRow::Record(n)) if n == 42
+                ));
+            }
+            assert!(matches!(
+                row(&mut reader, &mut buf, 4),
+                Some(HistoryRow::End)
+            ));
+        }
+    }
 }

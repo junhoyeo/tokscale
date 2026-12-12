@@ -429,3 +429,21 @@ async fn mcode_single_owner_for_flat_envelope_and_runtime_copies_of_one_turn() {
         assert!(all.iter().any(|m| m.model_id == "m1"));
     }
 }
+
+#[test]
+#[serial_test::serial]
+fn mcode_active_history_keeps_usage_after_an_oversized_row() {
+    use std::io::{Seek, SeekFrom, Write};
+    let home = tempfile::tempdir().unwrap();
+    let (dir, opts) = runtime(home.path(), "session");
+    let mut file = fs::File::create(dir.join("messages.jsonl")).unwrap();
+    writeln!(file, "{}", call("msg-a", "turn", "MiniMax-M3", 40)).unwrap();
+    // A sparse gap exercises the real row limit without a large test fixture.
+    file.seek(SeekFrom::Current(32 * 1024 * 1024 + 100))
+        .unwrap();
+    writeln!(file, "\n{}", call("msg-b", "turn", "MiniMax-M3", 50)).unwrap();
+    drop(file);
+    let local = parse_local_clients(opts).unwrap();
+    assert_eq!(local.messages.len(), 2);
+    assert_eq!(local.messages.iter().map(|m| m.input).sum::<i64>(), 90);
+}
