@@ -139,6 +139,7 @@ fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>>
     // Bound SQLite's own allocations before reading a value. The row
     // record includes its ID, integration and timestamps in addition to JSON.
     const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
+    const OVERSIZED: &str = "Oversized OpenCode credential. Run '/connect' in OpenCode.";
     db.set_limit(
         Limit::SQLITE_LIMIT_LENGTH,
         (2 * MAX_CREDENTIAL_BYTES) as i32,
@@ -171,12 +172,16 @@ fn database_credential(path: &Path, now_ms: u64) -> Result<Option<GoCredential>>
         let raw: Option<String> = query
             .query_row([integration], |row| row.get(0))
             .optional()
-            .context("Cannot read the selected OpenCode credential")?;
+            .map_err(|err| {
+                let message = if err.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig) {
+                    OVERSIZED
+                } else {
+                    "Cannot read the selected OpenCode credential"
+                };
+                anyhow::Error::new(err).context(message)
+            })?;
         let Some(raw) = raw else { continue };
-        anyhow::ensure!(
-            raw.len() <= MAX_CREDENTIAL_BYTES,
-            "Oversized OpenCode credential"
-        );
+        anyhow::ensure!(raw.len() <= MAX_CREDENTIAL_BYTES, OVERSIZED);
         let stored: StoredCredential = serde_json::from_str(&raw).map_err(|_| {
             anyhow::anyhow!("Invalid OpenCode credential. Run '/connect' in OpenCode.")
         })?;
@@ -934,10 +939,12 @@ mod tests {
                 .and_then(|e| e.sqlite_error_code()),
             Some(rusqlite::ErrorCode::TooBig)
         );
+        assert!(error.to_string().contains("/connect"));
         for invalid in ["not json".to_string(), "x".repeat(65537)] {
             db.execute("UPDATE credential SET value=?1 WHERE id='b'", [&invalid])
                 .unwrap();
-            assert!(database_credential(&path, 0).is_err());
+            let error = database_credential(&path, 0).err().unwrap();
+            assert!(error.to_string().contains("/connect"));
         }
     }
 
