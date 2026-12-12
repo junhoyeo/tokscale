@@ -185,6 +185,40 @@ impl CodexTokenUsage {
     }
 }
 
+/// Presence is separate from arithmetic: a missing split contributes zero
+/// to accounting but is not an explicit zero when comparing response IDs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CodexUsageFields {
+    input_and_output: bool,
+    cached: bool,
+    reasoning: bool,
+}
+
+impl CodexUsageFields {
+    fn from_usage(usage: &CodexTokenUsage) -> Self {
+        Self {
+            input_and_output: usage.input_tokens.is_some_and(|n| n >= 0)
+                && usage.output_tokens.is_some_and(|n| n >= 0),
+            cached: usage.cached_input_tokens.is_some() || usage.cache_read_input_tokens.is_some(),
+            reasoning: usage.reasoning_output_tokens.is_some(),
+        }
+    }
+
+    fn confirms(
+        self,
+        recorded: CodexTotals,
+        report: &CodexTokenUsage,
+        emitted: CodexTotals,
+    ) -> bool {
+        let fields = Self::from_usage(report);
+        self.input_and_output
+            && fields.input_and_output
+            && recorded.reports_same_response(emitted)
+            && (!self.cached || !fields.cached || recorded.cached == emitted.cached)
+            && (!self.reasoning || !fields.reasoning || recorded.reasoning == emitted.reasoning)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexTotals {
     input: i64,
@@ -449,6 +483,10 @@ pub(crate) struct CodexParseState {
     /// keeps it across incremental re-parses.
     #[serde(default)]
     pub pending_usage_record: Option<CodexPendingUsageRecord>,
+    /// Only consulted while the corresponding record is pending. Keep
+    /// the record layout itself readable by the v19 cache migration.
+    #[serde(default)]
+    pub pending_usage_fields: CodexUsageFields,
     /// Usage of the latest records emitted on their own, at most
     /// [`SETTLED_USAGE_RECORD_LIMIT`], oldest first.
     ///
@@ -496,6 +534,17 @@ pub(crate) struct CodexPendingUsageRecord {
 }
 
 impl CodexPendingUsageRecord {
+    /// Parser 19 stored normalized totals. Only a positive input and output
+    /// prove both counters were present. Treat ambiguous zero splits as
+    /// explicit to avoid matching a conflicting nonzero token_count.
+    pub(crate) fn legacy_usage_fields(&self) -> CodexUsageFields {
+        CodexUsageFields {
+            input_and_output: self.usage.input > 0 && self.usage.output > 0,
+            cached: true,
+            reasoning: true,
+        }
+    }
+
     /// Whether usage a token_count emits reports this record's response.
     fn reported_by(&self, emitted: CodexTotals) -> bool {
         self.usage.reports_same_response(emitted)
@@ -868,6 +917,11 @@ fn record_limit_for_path(_path: &Path) -> usize {
 }
 
 impl CodexParseState {
+    fn take_pending_usage_record(&mut self) -> Option<CodexPendingUsageRecord> {
+        self.pending_usage_fields = CodexUsageFields::default();
+        self.pending_usage_record.take()
+    }
+
     /// Consume the settled record `emitted` reports, if there is one; see
     /// [`CodexParseState::settled_usage_records`].
     fn take_settled_usage_record(&mut self, emitted: CodexTotals) -> bool {
@@ -1153,6 +1207,11 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         if let Some(service_tier) = service_tier.clone() {
                             state.request_service_tier = Some(service_tier);
                         }
+                        state.pending_usage_fields = payload
+                            .usage
+                            .as_ref()
+                            .map(CodexUsageFields::from_usage)
+                            .unwrap_or_default();
                         state.pending_usage_record = payload
                             .usage
                             .as_ref()
@@ -1614,7 +1673,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         // The record just before a replayed parent snapshot
                         // is the parent's replayed record of that response,
                         // which the parent rollout counts already.
-                        state.pending_usage_record = None;
+                        state.take_pending_usage_record();
                         continue;
                     }
                     state.forked_child_inherited_baseline = None;
@@ -1705,16 +1764,21 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         .as_ref()
                         .is_some_and(|record| record.reported_by(emitted_usage));
                     // Settlement can use report order or matching totals alone.
-                    // Model attribution is stricter: require all buckets and
-                    // any available turn/model identities to agree. Never put
+                    // Attribution requires explicit input/output, agreement
+                    // on shared splits, and compatible turn/model IDs. Never put
                     // response evidence into the rollout replay key.
                     let mut confirmed_response = None;
                     if reports_pending {
+                        let fields = state.pending_usage_fields;
                         confirmed_response = state
-                            .pending_usage_record
-                            .take()
+                            .take_pending_usage_record()
                             .filter(|record| {
-                                record.usage == emitted_usage
+                                info.last_token_usage
+                                    .as_ref()
+                                    .or(info.total_token_usage.as_ref())
+                                    .is_some_and(|report| {
+                                        fields.confirms(record.usage, report, emitted_usage)
+                                    })
                                     && !state.session_owned_by_openclaw
                                     && record
                                         .turn_id
@@ -1733,8 +1797,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                                     && id.len() <= 512
                                     && id.trim() == id
                                     && !id.contains(char::is_control)
-                            })
-                            .map(crate::sessions::SharedStr::from);
+                            });
                     } else if state.take_settled_usage_record(emitted_usage) {
                         // A late report of a response whose record was
                         // already counted on its own. The baseline moves on,
@@ -1758,7 +1821,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                     } else {
                         // Outside compaction the next report confirms the
                         // record by order (see `pending_usage_record`).
-                        state.pending_usage_record = None;
+                        state.take_pending_usage_record();
                     }
 
                     let parsed_timestamp = parse_codex_entry_timestamp(entry.timestamp.as_deref());
@@ -2007,7 +2070,7 @@ fn emit_unconfirmed_usage_record(
     fallback_timestamp_indices: &mut Vec<usize>,
     pending_model_messages: &mut Vec<PendingCodexMessage>,
 ) {
-    let Some(record) = state.pending_usage_record.take() else {
+    let Some(record) = state.take_pending_usage_record() else {
         return;
     };
     let tokens = record.usage.into_tokens();
@@ -6054,6 +6117,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some("resp-1"), Some("resp-2"), Some("resp-3")]
         );
+    }
+
+    #[test]
+    fn codex_response_ids_require_matching_reported_splits_but_allow_missing_ones() {
+        use serde_json::json;
+        let ts = "2026-10-01T00:01:00Z";
+        let full = json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":80,"reasoning_output_tokens":3});
+        let minimal = json!({"input_tokens":100,"output_tokens":10});
+        for (recorded, reported, expected) in [
+            (minimal.clone(), full.clone(), true),
+            (full.clone(), minimal.clone(), true),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":80}),
+                full.clone(),
+                true,
+            ),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}),
+                full.clone(),
+                false,
+            ),
+            (
+                full.clone(),
+                json!({"input_tokens":100,"output_tokens":10,"reasoning_output_tokens":0}),
+                false,
+            ),
+            (
+                json!({"input_tokens":100}),
+                json!({"input_tokens":100,"output_tokens":0}),
+                false,
+            ),
+        ] {
+            let record = json!({"type":"token_usage_record","timestamp":ts,"payload":{
+                "thread_id":COMPACTION_THREAD,"turn_id":"turn-1","response_id":"resp","usage":recorded}});
+            let report = json!({"type":"event_msg","timestamp":ts,"payload":{"type":"token_count","info":{"last_token_usage":reported}}});
+            let file = create_test_file(
+                &(session_meta_line("codex_vscode")
+                    + &turn_lines(ts, "turn-1")
+                    + &format!("{record}\n{report}\n")),
+            );
+            let rows = parse_codex_file(file.path());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].codex_response_id.as_deref(),
+                expected.then_some("resp"),
+                "{recorded} / {reported}"
+            );
+            assert_eq!(
+                rows[0].tokens.cache_read,
+                reported["cached_input_tokens"].as_i64().unwrap_or(0)
+            );
+        }
     }
 
     #[test]

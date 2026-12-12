@@ -224,7 +224,7 @@ pub struct UnifiedMessage {
     /// Response evidence for a confirmed Codex token_count. Kept separate
     /// from replay identity and persisted only in the Codex cache envelope.
     #[serde(skip)]
-    pub codex_response_id: Option<SharedStr>,
+    pub codex_response_id: Option<String>,
 }
 
 /// The `uuid` of the last Claude Code transcript entry a Claude row covers.

@@ -1283,6 +1283,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: Default::default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1427,6 +1428,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: Default::default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1573,6 +1575,11 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: state
+                .pending_usage_record
+                .as_ref()
+                .map(|record| record.legacy_usage_fields())
+                .unwrap_or_default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             current_model: state.current_model,
             thread_service_tier: state.thread_service_tier,
@@ -4624,7 +4631,7 @@ fn read_shard_with_limit_unchecked(
         if envelope.format_version != CODEX_CACHE_FORMAT_VERSION {
             return ShardReadStatus::Stale;
         }
-        type CodexWireEntry = (CachedSourceEntry, Vec<Option<crate::sessions::SharedStr>>);
+        type CodexWireEntry = (CachedSourceEntry, Vec<Option<String>>);
         return match bincode::options()
             .with_limit(max_shard_bytes)
             .deserialize::<Vec<CodexWireEntry>>(&envelope.payload)
@@ -5578,6 +5585,10 @@ mod tests {
         assert!(pending.parse_succeeded);
         assert_eq!(pending.messages.len(), 1);
         assert_eq!(pending.messages[0].tokens.total(), 330);
+        assert_eq!(
+            pending.messages[0].codex_response_id.as_deref(),
+            Some("response-pending")
+        );
         assert_eq!(pending.messages[0].billing_identity.id(), Some("gateway"));
         assert_eq!(
             pending.messages[0].service_tier.as_deref(),
