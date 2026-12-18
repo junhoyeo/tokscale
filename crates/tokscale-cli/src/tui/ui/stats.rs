@@ -1,9 +1,10 @@
+use ratatui::layout::Flex;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::widgets::{
-    format_cost, format_tokens, get_client_color, get_client_display_name,
-    truncate_ellipsis_to_width_with_marker, viewport_scrollbar_state,
+    allocate_segment_cells, display_width, format_cost, format_tokens, get_client_color,
+    get_client_display_name, truncate_ellipsis_to_width_with_marker, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, ClickAction};
 use crate::tui::data::{ContributionDay, StatsWindow};
@@ -158,7 +159,6 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope
         frame,
         app,
         Rect::new(inner.x, inner.y, inner.width, inner.height.min(1)),
-        scope,
     );
     let graph = match &app.data.graph {
         Some(g) => g,
@@ -257,7 +257,7 @@ fn render_graph(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope
     }
 }
 
-fn render_controls(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsScope) {
+fn render_controls(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
     }
@@ -274,15 +274,7 @@ fn render_controls(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsSc
     let buttons = [
         (
             StatsPicker::Metric,
-            if selection.metric == GraphMetric::CacheHitRate {
-                format!(
-                    "{} {}",
-                    tr(lang, selection.metric.label()),
-                    CacheMetric::HitRate.format(&scope.tokens, app.glyphs)
-                )
-            } else {
-                tr(lang, selection.metric.label()).to_string()
-            },
+            tr(lang, selection.metric.label()).to_string(),
         ),
         (
             StatsPicker::Harness,
@@ -303,37 +295,48 @@ fn render_controls(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsSc
     ];
     drop(selection);
 
-    let mut x = area.x;
-    for (index, (picker, label)) in buttons.into_iter().enumerate() {
-        let remaining = area.right().saturating_sub(x);
-        if remaining == 0 {
-            break;
-        }
-        let slots = 3 - index as u16;
-        let reserved = (slots - 1) * 6;
-        let max_width = if remaining > reserved {
-            remaining - reserved
-        } else {
-            remaining.div_ceil(slots)
-        };
-        let arrow = app.glyphs.scrollbar_down;
-        let chrome = 4 + Line::raw(arrow).width();
-        let label = truncate_ellipsis_to_width_with_marker(
-            &label,
-            usize::from(max_width).saturating_sub(chrome),
-            app.glyphs.ellipsis,
-        );
-        let text = if usize::from(max_width) >= chrome {
-            format!("[{label} {arrow}] ")
-        } else {
-            arrow.to_string()
-        };
-        let width = (Line::raw(text.as_str()).width() as u16).min(max_width);
-        let rect = Rect::new(x, area.y, width, 1);
-        frame.render_widget(
-            Paragraph::new(text).style(app.theme.accent_control_style()),
-            rect,
-        );
+    let arrow = app.glyphs.scrollbar_down;
+    let suffix = 1 + display_width(arrow);
+    let widths = buttons
+        .each_ref()
+        .map(|(_, label)| display_width(label) + suffix);
+    // Reserve two cells between controls before trimming long filter values.
+    let available = usize::from(area.width);
+    let gaps = available.saturating_sub(buttons.len()).min(4);
+    let budgets = allocate_segment_cells(&widths, available - gaps);
+    let controls: Vec<_> = buttons
+        .into_iter()
+        .zip(budgets)
+        .filter_map(|((picker, label), width)| {
+            if width == 0 {
+                return None;
+            }
+            let label = truncate_ellipsis_to_width_with_marker(
+                &label,
+                width.saturating_sub(suffix),
+                app.glyphs.ellipsis,
+            );
+            let text = if label.is_empty() {
+                arrow.to_string()
+            } else {
+                format!("{label} {arrow}")
+            };
+            Some((picker, text))
+        })
+        .collect();
+    let lengths = controls.iter().map(|(_, text)| display_width(text) as u16);
+    let free = area.width - lengths.clone().sum::<u16>();
+    let flex = if free >= 8 {
+        Flex::SpaceAround
+    } else {
+        Flex::SpaceBetween
+    };
+    let rects = Layout::horizontal(lengths.map(Constraint::Length))
+        .flex(flex)
+        .split(area);
+    let style = Style::default().fg(app.theme.accent).bold();
+    for ((picker, text), &rect) in controls.into_iter().zip(rects.iter()) {
+        frame.render_widget(Paragraph::new(text).style(style), rect);
         app.add_click_area(
             rect,
             ClickAction::StatsPicker {
@@ -341,7 +344,6 @@ fn render_controls(frame: &mut Frame, app: &mut App, area: Rect, scope: &StatsSc
                 anchor: rect,
             },
         );
-        x += width;
     }
 }
 
@@ -509,29 +511,50 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
         |hour| format!("{hour:02}:00"),
     );
 
-    let col1_width = if is_narrow { 36u16 } else { 60u16 };
+    let col1_width = inner.width.min(if is_narrow { 36 } else { 60 });
     let col2_x = inner.x + col1_width;
     let y_max = inner.y + inner.height;
 
     let mut y = inner.y;
 
-    let row1_label = if is_narrow {
-        tr(lang, MessageKey::StatsFavoriteModelShort)
-    } else {
-        tr(lang, MessageKey::StatsFavoriteModel)
+    let cache_rate = |width: u16| {
+        let width = usize::from(width);
+        let metric = CacheMetric::HitRate;
+        let value = metric.format_for_width(&scope.tokens, app.glyphs, width);
+        let label = [tr(lang, MessageKey::StatsCacheHitRate), metric.label(lang)]
+            .into_iter()
+            .find(|label| display_width(label) + 1 + display_width(&value) <= width);
+        let mut spans = Vec::new();
+        if let Some(label) = label {
+            spans.push(Span::styled(label, Style::default().fg(app.theme.muted)));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(value, app.theme.count_style()));
+        Line::from(spans)
     };
-    let row1 = Line::from(vec![
-        Span::styled(row1_label, Style::default().fg(app.theme.muted)),
-        Span::raw(" "),
-        Span::styled(
-            truncate_model_name(
-                favorite_model_name,
-                if is_narrow { 15 } else { 30 },
-                app.glyphs.ellipsis,
-            ),
-            Style::default().fg(model_color),
-        ),
-    ]);
+    // The normal cache row is fifth. Keep the selected metric visible in short panels.
+    let row1 =
+        if inner.height < 5 && app.stats.selection.borrow().metric == GraphMetric::CacheHitRate {
+            cache_rate(col1_width)
+        } else {
+            let row1_label = if is_narrow {
+                tr(lang, MessageKey::StatsFavoriteModelShort)
+            } else {
+                tr(lang, MessageKey::StatsFavoriteModel)
+            };
+            Line::from(vec![
+                Span::styled(row1_label, Style::default().fg(app.theme.muted)),
+                Span::raw(" "),
+                Span::styled(
+                    truncate_model_name(
+                        favorite_model_name,
+                        if is_narrow { 15 } else { 30 },
+                        app.glyphs.ellipsis,
+                    ),
+                    Style::default().fg(model_color),
+                ),
+            ])
+        };
     frame.render_widget(Paragraph::new(row1), Rect::new(inner.x, y, col1_width, 1));
 
     let tokens_label = if is_narrow {
@@ -669,19 +692,8 @@ fn render_stats_panel(frame: &mut Frame, app: &App, area: Rect, scope: &StatsSco
     if y >= y_max {
         return;
     }
-    let cache_rate = Line::from(vec![
-        Span::styled(
-            tr(lang, MessageKey::StatsCacheHitRate),
-            Style::default().fg(app.theme.muted),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            CacheMetric::HitRate.format(&scope.tokens, app.glyphs),
-            app.theme.count_style(),
-        ),
-    ]);
     frame.render_widget(
-        Paragraph::new(cache_rate),
+        Paragraph::new(cache_rate(inner.width)),
         Rect::new(inner.x, y, inner.width, 1),
     );
 
@@ -1104,6 +1116,72 @@ mod tests {
         let mut app = App::new_with_cached_data(config, None).unwrap();
         app.settings.tui_language = TuiLanguage::En;
         app
+    }
+
+    #[test]
+    fn graph_controls_share_space_and_keep_the_graph_background() {
+        use crate::tui::themes::{TerminalColorMode, Theme, ThemeName};
+        let mut app = make_app();
+        app.theme =
+            Theme::from_name_with_color_mode_light(ThemeName::Blue, TerminalColorMode::FullColor);
+        app.settings.tui_language = TuiLanguage::ZhCn;
+        app.stats.selection.borrow_mut().metric = GraphMetric::CacheHitRate;
+        for width in [120, 43, 32, 16, 7, 3, 1] {
+            if width == 32 {
+                app.stats
+                    .selection
+                    .borrow_mut()
+                    .filters
+                    .models
+                    .insert("a-very-long-model-name-with-中文".into());
+            }
+            app.clear_click_areas();
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    frame.render_widget(Block::default().bg(app.theme.background), area);
+                    render_controls(frame, &mut app, area);
+                })
+                .unwrap();
+            let cells = terminal.backend().buffer().content();
+            let text: String = cells.iter().map(|cell| cell.symbol()).collect();
+            assert!(!text.contains('%'));
+            // Ratatui resets the continuation cell of each wide glyph.
+            assert!(cells
+                .iter()
+                .filter(|cell| cell.symbol() != " ")
+                .all(|cell| cell.bg == app.theme.background));
+            assert_eq!(app.click_areas.len(), usize::min(width as usize, 3));
+            for click in &app.click_areas {
+                assert!(
+                    matches!(click.action, ClickAction::StatsPicker {anchor, ..} if anchor == click.rect)
+                );
+                assert_eq!(cells[click.rect.x as usize].fg, app.theme.accent);
+                assert_eq!(
+                    cells[click.rect.right() as usize - 1].symbol(),
+                    app.glyphs.scrollbar_down
+                );
+            }
+            if width >= 7 {
+                let gaps: Vec<_> = app
+                    .click_areas
+                    .windows(2)
+                    .map(|pair| pair[1].rect.x - pair[0].rect.right())
+                    .collect();
+                assert!(
+                    gaps[0].abs_diff(gaps[1]) <= 1 && gaps.iter().all(|g| *g >= 2),
+                    "{width} {text:?}"
+                );
+            }
+            if width == 120 {
+                assert!(app.click_areas[0].rect.x > 0);
+                assert_eq!(
+                    app.click_areas[0].rect.width as usize,
+                    display_width("缓存命中率") + 2
+                );
+            }
+        }
     }
 
     #[test]
