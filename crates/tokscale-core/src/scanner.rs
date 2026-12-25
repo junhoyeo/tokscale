@@ -956,6 +956,11 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                                 .is_some_and(|dir| dir.join("updates.jsonl").is_file()))
                 }
                 "unified.jsonl" => file_name == "unified.jsonl",
+                "usage.jsonl" => {
+                    file_name == "usage.jsonl"
+                        && (path.parent() == Some(Path::new(root))
+                            || path.parent().and_then(Path::parent) == Some(Path::new(root)))
+                }
                 "events.jsonl" => file_name == "events.jsonl",
                 // Muse Code: one `session.jsonl` per session directory at any
                 // depth under `muse/sessions/`, including `subagent/<uuid>/`.
