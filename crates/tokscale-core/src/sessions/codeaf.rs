@@ -169,8 +169,8 @@ mod tests {
             message.workspace_key.as_deref(),
             Some("/home/u/.codeaf/v3/projects/-p/s/work")
         );
-        // 2026-12-04T12:56:45Z
-        assert_eq!(message.timestamp, 1794800205000);
+        // 2026-12-04T12:56:45.454032253Z truncated to milliseconds.
+        assert_eq!(message.timestamp, 1_796_389_005_454);
         assert_eq!(message.tokens.input, 12319);
         assert_eq!(message.tokens.output, 3);
         assert_eq!(message.tokens.cache_read, 0);

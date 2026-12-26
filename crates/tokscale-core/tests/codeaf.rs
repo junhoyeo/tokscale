@@ -2,10 +2,12 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serial_test::serial;
+use tokscale_core::pricing::{ModelPricing, PricingService};
 use tokscale_core::scanner::ScannerSettings;
 use tokscale_core::{parse_local_unified_messages_with_pricing_uncached, LocalParseOptions};
 
@@ -18,7 +20,7 @@ fn isolate_codeaf_environment() -> common::EnvGuard {
     guard
 }
 
-fn write_log(dir: &Path) -> PathBuf {
+fn write_log(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let path = dir.join("usage.jsonl");
     fs::write(
@@ -33,7 +35,14 @@ fn write_log(dir: &Path) -> PathBuf {
         ),
     )
     .unwrap();
-    path
+    let backup = dir.join("backup");
+    fs::create_dir_all(&backup).unwrap();
+    // No ID, so deduplication cannot hide accidental discovery.
+    fs::write(
+        backup.join("usage.jsonl"),
+        r#"{"at":"2026-12-01T00:00:00Z","model":"glm-5.3-flash","in":99}"#,
+    )
+    .unwrap();
 }
 
 fn codeaf_options(home: &Path, use_env_roots: bool) -> LocalParseOptions {
@@ -55,8 +64,6 @@ async fn codeaf_v3_log_is_discovered_and_parsed() {
     let home_dir = common::temp_home();
     let home = home_dir.path();
     write_log(&home.join(".codeaf/v3"));
-    // A copy of the same log under a nested directory must not be scanned.
-    write_log(&home.join(".codeaf/v3/projects/backup"));
 
     let messages =
         parse_local_unified_messages_with_pricing_uncached(codeaf_options(home, false), None)
@@ -92,4 +99,40 @@ async fn codeaf_home_override_is_honored() {
     let count = messages.iter().filter(|m| m.client == "codeaf").count();
     std::env::remove_var("CODEAF_HOME");
     assert_eq!(count, 2);
+}
+
+#[tokio::test]
+#[serial]
+async fn codeaf_prices_two_short_calls_at_base_rates() {
+    let home = common::temp_home();
+    let dir = home.path().join(".codeaf/v3");
+    fs::create_dir_all(&dir).unwrap();
+    // Two 120k calls cross the 200k threshold only when summed.
+    fs::write(dir.join("usage.jsonl"), concat!(
+        r#"{"at":"2026-12-04T12:56:45Z","provider":"xai","model":"grok-4.5","calls":2,"in":240000}"#,
+        "\n",
+        r#"{"at":"2026-12-04T12:56:46Z","provider":"xai","model":"grok-4.5","calls":1,"in":240000}"#,
+    )).unwrap();
+    let rates = ModelPricing {
+        input_cost_per_token: Some(0.000002),
+        input_cost_per_token_above_200k_tokens: Some(0.000004),
+        output_cost_per_token: Some(0.000006),
+        output_cost_per_token_above_200k_tokens: Some(0.000012),
+        cache_read_input_token_cost: Some(0.0000003),
+        cache_read_input_token_cost_above_200k_tokens: Some(0.0000006),
+        ..Default::default()
+    };
+    let pricing = PricingService::new(
+        HashMap::from([("xai/grok-4.5".into(), rates)]),
+        HashMap::new(),
+    );
+    let messages = parse_local_unified_messages_with_pricing_uncached(
+        codeaf_options(home.path(), false),
+        Some(&pricing),
+    )
+    .await
+    .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!((messages[0].cost - 0.48).abs() < 1e-7);
+    assert!((messages[1].cost - 0.96).abs() < 1e-7);
 }
