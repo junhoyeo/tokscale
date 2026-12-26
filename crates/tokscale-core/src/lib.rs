@@ -4234,8 +4234,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     for message in &mut all_messages {
         apply_pricing_if_available(message, pricing);
     }
-    let mut copilot_otel_coverage =
-        sessions::copilot_session_state::OtelCoverage::new(&all_messages);
+    let copilot_otel_coverage = sessions::copilot_session_state::OtelCoverage::new(&all_messages);
     let mut copilot_desktop_sessions: HashSet<SharedStr> = HashSet::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         let mut desktop_msgs = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
@@ -4257,48 +4256,23 @@ fn parse_all_messages_streaming<S: MessageSink>(
         && scan_result.copilot_desktop_db.is_none()
         && scan_result.copilot_vscode_sessions.is_empty())
     .then(CopilotRecountBuilder::default);
-    let (copilot_cli_turn_index, mut copilot_source_reads) = copilot_otel_coverage
-        .visit_session_state(
-            &scan_result.copilot_session_state_files,
-            &copilot_desktop_sessions,
-            |file_path, usage| {
-                let sessions::copilot_session_state::CopilotUsage {
-                    mut message,
-                    duplicated_output,
-                } = usage;
-                machine_labeler.label_messages(file_path, std::slice::from_mut(&mut message));
-                apply_pricing_if_available(&mut message, pricing);
-                if let Some(proof) = &mut copilot_proof {
-                    proof.record(&message, duplicated_output, &flush_context);
-                }
-                all_messages.push(message);
-            },
-        );
-    if let Some(db_path) = &scan_result.copilot_session_store_db {
-        let (store_rows, read_ok) =
-            sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
-        copilot_source_reads.discovered += 1;
-        copilot_source_reads.unreadable += usize::from(!read_ok);
-        for usage in store_rows {
-            let message = &usage.message;
-            if copilot_desktop_sessions.contains(&message.session_id)
-                || copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp)
-                || copilot_otel_coverage.overlaps(&usage)
-            {
-                continue;
-            }
+    let copilot_source_reads = copilot_otel_coverage.visit_native(
+        &scan_result.copilot_session_state_files,
+        scan_result.copilot_session_store_db.as_deref(),
+        &copilot_desktop_sessions,
+        |path, usage| {
             let sessions::copilot_session_state::CopilotUsage {
                 mut message,
                 duplicated_output,
             } = usage;
-            machine_labeler.label_messages(db_path, std::slice::from_mut(&mut message));
+            machine_labeler.label_messages(path, std::slice::from_mut(&mut message));
             apply_pricing_if_available(&mut message, pricing);
             if let Some(proof) = &mut copilot_proof {
                 proof.record(&message, duplicated_output, &flush_context);
             }
             all_messages.push(message);
-        }
-    }
+        },
+    );
     if copilot_source_reads.discovered > 0 {
         source_reads.insert(ClientId::Copilot.as_str().to_string(), copilot_source_reads);
     }
@@ -8991,7 +8965,7 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         })
         .collect();
     copilot_unified_msgs = sessions::copilot::merge_copilot_messages(copilot_unified_msgs);
-    let mut copilot_otel_coverage =
+    let copilot_otel_coverage =
         sessions::copilot_session_state::OtelCoverage::new(&copilot_unified_msgs);
     let mut copilot_desktop_sessions: HashSet<SharedStr> = HashSet::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
@@ -9003,25 +8977,12 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
             copilot_unified_msgs.push(message);
         }
     }
-    let (copilot_cli_turn_index, _) = copilot_otel_coverage.visit_session_state(
+    copilot_otel_coverage.visit_native(
         &scan_result.copilot_session_state_files,
+        scan_result.copilot_session_store_db.as_deref(),
         &copilot_desktop_sessions,
         |_, usage| copilot_unified_msgs.push(usage.message),
     );
-    if let Some(db_path) = &scan_result.copilot_session_store_db {
-        let (store_rows, _) =
-            sessions::copilot_session_store::parse_copilot_session_store_with_coverage(db_path);
-        for usage in store_rows {
-            let message = &usage.message;
-            if copilot_desktop_sessions.contains(&message.session_id)
-                || copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp)
-                || copilot_otel_coverage.overlaps(&usage)
-            {
-                continue;
-            }
-            copilot_unified_msgs.push(usage.message);
-        }
-    }
     {
         let existing_dedup_keys: HashSet<String> = copilot_unified_msgs
             .iter()
