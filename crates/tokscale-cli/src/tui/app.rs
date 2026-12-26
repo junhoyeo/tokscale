@@ -5627,6 +5627,9 @@ mod tests {
             rendered.contains("Offline: showing cached usage"),
             "{rendered}"
         );
+
+        app.handle_click_action(ClickAction::OpenRepository, Instant::now());
+        assert_eq!(app.status_message.as_deref(), Some(REPOSITORY_URL));
     }
 
     #[test]
