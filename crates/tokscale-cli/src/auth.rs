@@ -253,7 +253,7 @@ fn should_auto_open_browser() -> bool {
 }
 
 pub(crate) fn open_browser(url: &str) -> bool {
-    if !should_auto_open_browser() {
+    if tokscale_core::network::is_offline() || !should_auto_open_browser() {
         return false;
     }
 
