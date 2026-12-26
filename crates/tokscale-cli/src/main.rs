@@ -836,10 +836,40 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
     }
 }
 
+impl Cli {
+    fn validate_filter_placement(&self) -> Result<()> {
+        // Only the bare command reads the root filters. Subcommands parse their own.
+        if self.command.is_none() {
+            return Ok(());
+        }
+
+        let misplaced: Vec<_> = [
+            (!self.clients.clients.is_empty(), "-c/--client"),
+            (self.date.today, "--today"),
+            (self.date.yesterday, "--yesterday"),
+            (self.date.week, "--week"),
+            (self.date.month, "--month"),
+            (self.date.since.is_some(), "--since"),
+            (self.date.until.is_some(), "--until"),
+            (self.date.year.is_some(), "--year"),
+        ]
+        .into_iter()
+        .filter_map(|(set, flag)| set.then_some(flag))
+        .collect();
+        anyhow::ensure!(
+            misplaced.is_empty(),
+            "Move {} after the subcommand or remove unsupported filters. Filters before a subcommand would be ignored.",
+            misplaced.join(", ")
+        );
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     use std::io::IsTerminal;
 
     let cli = Cli::parse();
+    cli.validate_filter_placement()?;
     if cli.debug {
         tokscale_core::enable_codex_usage_debug();
     }
@@ -2864,7 +2894,7 @@ fn run_models_report(
         }
 
         emit_cursor_setup_warnings(&context.cursor_setup_warnings);
-        let total_performance = aggregate_model_report_performance(&report.entries);
+        let (total_all, total_performance) = aggregate_model_report(&report.entries);
         let term_width = crossterm::terminal::size()
             .map(|(w, _)| w as usize)
             .unwrap_or(120);
@@ -2919,12 +2949,7 @@ fn run_models_report(
                             .map(capitalize_client)
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total_tokens = model_entry_total_tokens(entry);
                         table.add_row(vec![
                             Cell::new(capitalized_clients),
                             Cell::new(crate::tui::ui::widgets::get_provider_display_name(
@@ -2945,12 +2970,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_tokens = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -2969,7 +2988,7 @@ fn run_models_report(
                         Cell::new(format_currency(report.total_cost))
                             .fg(Color::Yellow)
                             .set_alignment(CellAlignment::Right),
-                        Cell::new(format_cost_per_million(report.total_cost, total_tokens))
+                        Cell::new(format_cost_per_million(report.total_cost, total_all))
                             .fg(Color::Yellow)
                             .set_alignment(CellAlignment::Right),
                     ]);
@@ -2987,12 +3006,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total_tokens = model_entry_total_tokens(entry);
                         table.add_row(vec![
                             Cell::new(capitalize_client(&entry.client)),
                             Cell::new(crate::tui::ui::widgets::get_provider_display_name(
@@ -3013,12 +3027,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_tokens = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3037,7 +3045,7 @@ fn run_models_report(
                         Cell::new(format_currency(report.total_cost))
                             .fg(Color::Yellow)
                             .set_alignment(CellAlignment::Right),
-                        Cell::new(format_cost_per_million(report.total_cost, total_tokens))
+                        Cell::new(format_cost_per_million(report.total_cost, total_all))
                             .fg(Color::Yellow)
                             .set_alignment(CellAlignment::Right),
                     ]);
@@ -3057,12 +3065,7 @@ fn run_models_report(
                     table.set_header(header);
 
                     for entry in &report.entries {
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total_tokens = model_entry_total_tokens(entry);
                         let session_label = entry
                             .session_id
                             .clone()
@@ -3082,12 +3085,6 @@ fn run_models_report(
                         table.add_row(row);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     let mut total_row = Vec::with_capacity(6);
                     if show_client {
                         total_row.push(
@@ -3167,12 +3164,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total = model_entry_total_tokens(entry);
 
                         let clients_str = entry.merged_clients.as_deref().unwrap_or(&entry.client);
                         let capitalized_clients = clients_str
@@ -3206,12 +3198,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3263,12 +3249,7 @@ fn run_models_report(
                     table.set_header(header);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total = model_entry_total_tokens(entry);
                         let session_label = entry
                             .session_id
                             .clone()
@@ -3298,12 +3279,6 @@ fn run_models_report(
                         table.add_row(row);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     let mut total_row: Vec<Cell> = Vec::with_capacity(9);
                     total_row.push(
                         Cell::new("Total")
@@ -3358,12 +3333,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total = model_entry_total_tokens(entry);
 
                         table.add_row(vec![
                             Cell::new(capitalize_client(&entry.client)),
@@ -3392,12 +3362,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3447,12 +3411,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total = model_entry_total_tokens(entry);
                         let clients_str = entry.merged_clients.as_deref().unwrap_or(&entry.client);
                         let capitalized_clients = clients_str
                             .split(", ")
@@ -3485,12 +3444,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3536,16 +3489,10 @@ fn run_models_report(
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
-        let total_tokens = saturating_token_total(
-            report.total_input,
-            report.total_output,
-            report.total_cache_read,
-            report.total_cache_write,
-        );
         println!(
             "\x1b[90m\n  Total: {} messages, {} tokens, \x1b[32m{}\x1b[90m\x1b[0m",
             format_tokens_with_commas(report.total_messages as i64),
-            format_tokens_with_commas(total_tokens),
+            format_tokens_with_commas(total_all),
             format_currency(report.total_cost)
         );
 
@@ -3979,6 +3926,7 @@ fn run_hourly_report(
             output: i64,
             cache_read: i64,
             cache_write: i64,
+            reasoning: i64,
             message_count: i32,
             turn_count: i32,
             cost: f64,
@@ -4006,6 +3954,7 @@ fn run_hourly_report(
                     output: e.output,
                     cache_read: e.cache_read,
                     cache_write: e.cache_write,
+                    reasoning: e.reasoning,
                     message_count: e.message_count,
                     turn_count: e.turn_count,
                     cost: e.cost,
@@ -4036,6 +3985,17 @@ fn run_hourly_report(
         table.set_content_arrangement(arrangement);
         table.enforce_styling();
 
+        let cost_per_million = |entry: &tokscale_core::HourlyUsage| {
+            let total = saturating_token_total(
+                entry.input,
+                entry.output,
+                entry.cache_read,
+                entry.cache_write,
+            )
+            .saturating_add(entry.reasoning);
+            format_cost_per_million(entry.cost, total)
+        };
+
         if compact {
             table.set_header(vec![
                 Cell::new("Hour").fg(Color::Cyan),
@@ -4060,12 +4020,6 @@ fn run_hourly_report(
                 } else {
                     "—".to_string()
                 };
-                let total_tokens = saturating_token_total(
-                    entry.input,
-                    entry.output,
-                    entry.cache_read,
-                    entry.cache_write,
-                );
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
                     Cell::new(&clients_col),
@@ -4078,8 +4032,7 @@ fn run_hourly_report(
                     Cell::new(format_currency(entry.cost))
                         .fg(Color::Green)
                         .set_alignment(CellAlignment::Right),
-                    Cell::new(format_cost_per_million(entry.cost, total_tokens))
-                        .set_alignment(CellAlignment::Right),
+                    Cell::new(cost_per_million(entry)).set_alignment(CellAlignment::Right),
                 ]);
             }
         } else {
@@ -4093,6 +4046,7 @@ fn run_hourly_report(
                 Cell::new("Output").fg(Color::Cyan),
                 Cell::new("Cache R").fg(Color::Cyan),
                 Cell::new("Cache W").fg(Color::Cyan),
+                Cell::new("Reasoning").fg(Color::Cyan),
                 Cell::new("Cache×").fg(Color::Cyan),
                 Cell::new("Cost").fg(Color::Cyan),
                 Cell::new("Cost/1M").fg(Color::Cyan),
@@ -4138,13 +4092,6 @@ fn run_hourly_report(
                     "—".to_string()
                 };
 
-                let total_tokens = saturating_token_total(
-                    entry.input,
-                    entry.output,
-                    entry.cache_read,
-                    entry.cache_write,
-                );
-
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
                     Cell::new(&clients_col),
@@ -4159,14 +4106,15 @@ fn run_hourly_report(
                         .set_alignment(CellAlignment::Right),
                     Cell::new(format_tokens_with_commas(entry.cache_write))
                         .set_alignment(CellAlignment::Right),
+                    Cell::new(format_tokens_with_commas(entry.reasoning))
+                        .set_alignment(CellAlignment::Right),
                     Cell::new(&cache_hit)
                         .fg(Color::Cyan)
                         .set_alignment(CellAlignment::Right),
                     Cell::new(format_currency(entry.cost))
                         .fg(Color::Green)
                         .set_alignment(CellAlignment::Right),
-                    Cell::new(format_cost_per_million(entry.cost, total_tokens))
-                        .set_alignment(CellAlignment::Right),
+                    Cell::new(cost_per_million(entry)).set_alignment(CellAlignment::Right),
                 ]);
             }
         }
@@ -4895,11 +4843,13 @@ fn model_entry_total_tokens(entry: &tokscale_core::ModelUsage) -> i64 {
         .saturating_add(entry.reasoning.max(0))
 }
 
-fn aggregate_model_report_performance(
+fn aggregate_model_report(
     entries: &[tokscale_core::ModelUsage],
-) -> tokscale_core::ModelPerformance {
+) -> (i64, tokscale_core::ModelPerformance) {
+    let mut total_tokens = 0i64;
     let mut performance = tokscale_core::ModelPerformance::default();
     for entry in entries {
+        total_tokens = total_tokens.saturating_add(model_entry_total_tokens(entry));
         performance.total_duration_ms = performance
             .total_duration_ms
             .saturating_add(entry.performance.total_duration_ms);
@@ -4910,15 +4860,8 @@ fn aggregate_model_report_performance(
             .sample_count
             .saturating_add(entry.performance.sample_count);
     }
-    // saturating fold: model_entry_total_tokens already saturates per entry,
-    // but two saturated (i64::MAX) entries folded with plain `.sum()` can
-    // still overflow the cross-entry total.
-    let total_tokens = entries
-        .iter()
-        .map(model_entry_total_tokens)
-        .fold(0i64, i64::saturating_add);
     performance.finalize(total_tokens);
-    performance
+    (total_tokens, performance)
 }
 
 /// Format a URL as an OSC 8 clickable hyperlink for supported terminals.
@@ -5256,6 +5199,14 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                             exists: candidate.exists(),
                         });
                     }
+                }
+            }
+            if client == ClientId::Pi {
+                for root in tokscale_core::scanner::pi_roam_roots(&home_dir_str, use_env_roots) {
+                    additional_paths.push(AdditionalPath {
+                        path: root.to_string_lossy().into_owned(),
+                        exists: true,
+                    });
                 }
             }
             if client == ClientId::DevinDesktop {
@@ -9653,10 +9604,17 @@ mod tests {
             performance: tokscale_core::ModelPerformance::default(),
         };
         assert_eq!(model_entry_total_tokens(&entry), i64::MAX);
+        let entry = tokscale_core::ModelUsage {
+            input: i64::MAX - 1,
+            cache_read: 0,
+            reasoning: 2,
+            ..entry
+        };
+        assert_eq!(model_entry_total_tokens(&entry), i64::MAX);
     }
 
     #[test]
-    fn aggregate_model_report_performance_saturates_cross_entry_total() {
+    fn aggregate_model_report_saturates_cross_entry_total() {
         // model_entry_total_tokens already saturates each entry to i64::MAX;
         // folding two such entries with plain `.sum()` would still overflow.
         let make = || tokscale_core::ModelUsage {
@@ -9679,8 +9637,8 @@ mod tests {
             performance: tokscale_core::ModelPerformance::default(),
         };
         let entries = vec![make(), make()];
-        // Must not panic (debug overflow) — the saturating fold caps at i64::MAX.
-        let performance = aggregate_model_report_performance(&entries);
+        let (total, performance) = aggregate_model_report(&entries);
+        assert_eq!(total, i64::MAX);
         assert_eq!(performance.timed_tokens, 0);
     }
 
@@ -10276,6 +10234,97 @@ mod tests {
     fn test_client_flag_rejects_unknown_and_empty_values() {
         assert!(Cli::try_parse_from(["tokscale", "--client", "unknown"]).is_err());
         assert!(Cli::try_parse_from(["tokscale", "--client", ""]).is_err());
+    }
+
+    #[test]
+    fn global_flags_work_on_either_side_of_the_subcommand() {
+        for args in [
+            ["--no-spinner", "--offline", "--home", "fixture", "models"],
+            ["models", "--no-spinner", "--offline", "--home", "fixture"],
+        ] {
+            let cli = Cli::try_parse_from(["tokscale"].into_iter().chain(args)).unwrap();
+            cli.validate_filter_placement().unwrap();
+            assert!(cli.no_spinner && cli.offline);
+            assert_eq!(cli.home.as_deref(), Some("fixture"));
+        }
+    }
+
+    #[test]
+    fn headless_source_filters_are_not_root_filters() {
+        let args = [
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "--offline",
+            "--home",
+            "/source",
+        ];
+        let cli = Cli::try_parse_from(
+            ["tokscale", "--no-spinner", "headless", "codex", "--"]
+                .into_iter()
+                .chain(args),
+        )
+        .unwrap();
+        cli.validate_filter_placement().unwrap();
+        assert!(!cli.offline);
+        assert!(cli.home.is_none());
+        let Some(Commands::Headless {
+            args: forwarded, ..
+        }) = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(forwarded, args);
+    }
+
+    #[test]
+    fn submit_filter_placement() {
+        let before = Cli::try_parse_from([
+            "tokscale",
+            "--no-spinner",
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "submit",
+            "--dry-run",
+        ])
+        .unwrap();
+        let error = before.validate_filter_placement().unwrap_err().to_string();
+        assert!(error.contains("--client"));
+        assert!(error.contains("--since"));
+        assert!(error.contains("after the subcommand"));
+
+        let after = Cli::try_parse_from([
+            "tokscale",
+            "--no-spinner",
+            "submit",
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "--dry-run",
+        ])
+        .unwrap();
+        after.validate_filter_placement().unwrap();
+        let Some(Commands::Submit {
+            clients,
+            date,
+            dry_run,
+            ..
+        }) = after.command
+        else {
+            panic!()
+        };
+        assert!(dry_run);
+        assert_eq!(
+            effective_submit_clients(build_submit_client_filter(clients)),
+            ["codex"]
+        );
+        let (since, until) = build_date_filter_for_date(&date, chrono::NaiveDate::MIN);
+        assert_eq!(since.as_deref(), Some("2026-01-03"));
+        assert_eq!(until, None);
     }
 
     #[test]

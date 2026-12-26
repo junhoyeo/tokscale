@@ -3459,6 +3459,8 @@ fn test_hourly_cursor_explicit_missing_cache_reports_setup_warning_json() {
 
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["entries"], serde_json::json!([]));
+    assert_eq!(json["totalCost"], 0.0);
     assert_cursor_setup_warning(&json);
 }
 
@@ -4909,6 +4911,64 @@ fn missing_codex_usage_task_report_warns_and_excludes_injected_context() {
 }
 
 #[test]
+fn test_models_counts_codex_reasoning_once_across_groupings() {
+    let tmp = create_empty_fixture_dir();
+    let sessions = tmp.path().join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("session-1.jsonl"),
+        r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}
+{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":0,"output_tokens":3000,"reasoning_output_tokens":1000,"total_tokens":13000}}}}
+"#,
+    )
+    .unwrap();
+    let config = sandbox_config_dir(tmp.path());
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("custom-pricing.json"),
+        r#"{"models":{"gpt-5.4":{"input_cost_per_million_tokens":10,"output_cost_per_million_tokens":10}}}"#,
+    )
+    .unwrap();
+
+    for group in [
+        "model",
+        "client,model",
+        "client,provider,model",
+        "workspace,model",
+        "session,model",
+        "client,session,model",
+        "machine,model",
+    ] {
+        let output = offline_cmd_with_home(tmp.path())
+            .args([
+                "--no-spinner",
+                "--offline",
+                "models",
+                "--light",
+                "-c",
+                "codex",
+                "--group-by",
+                group,
+            ])
+            .assert()
+            .success();
+        let table = String::from_utf8_lossy(&output.get_output().stdout);
+        assert!(
+            table.contains("1 messages, 13,000 tokens"),
+            "{group}: {table}"
+        );
+        assert_eq!(table.matches("$0.13").count(), 3, "{group}: {table}");
+        // Compact layouts omit some columns. Check both row and total when shown.
+        if table.contains("Cache Read") || group.contains("session") {
+            assert_eq!(table.matches("13,000").count(), 3, "{group}: {table}");
+        }
+        if table.contains("Cost/1M") {
+            assert_eq!(table.matches("$10.00/M").count(), 2, "{group}: {table}");
+        }
+    }
+}
+
+#[test]
 fn test_hide_zero_keeps_message_counts_in_report_tables() {
     let tmp = create_empty_fixture_dir();
     add_zero_usage_opencode_message(tmp.path());
@@ -4949,6 +5009,10 @@ fn test_hide_zero_keeps_message_counts_in_report_tables() {
         };
         assert_eq!(row(label), Some("1"), "{command}: {table}");
         assert_eq!(row("Total"), Some("2"), "{command}: {table}");
+        assert_eq!(table.matches("$100.00/M").count(), 2, "{command}: {table}");
+        if command == "models" {
+            assert!(table.contains("2 messages, 321 tokens"), "{table}");
+        }
     }
 }
 
@@ -4988,6 +5052,98 @@ fn test_monthly_v2_outputs_reasoning_in_json_and_table() {
         // With no input/output/cache tokens, this finite Cost/1M value proves
         // the table's token total includes the 321 reasoning tokens.
         .stdout(predicate::str::contains("$100.00/M"));
+}
+
+fn offline_report(base: &Path, args: &[&str]) -> serde_json::Value {
+    let output = cmd_with_home(base)
+        .args(["--no-spinner", "--offline"])
+        .args(args)
+        .assert()
+        .success();
+    serde_json::from_slice(&output.get_output().stdout).unwrap()
+}
+
+fn assert_hourly_rate(base: &Path, client: &str, rate: &str) {
+    cmd_with_home(base)
+        .args([
+            "--no-spinner",
+            "--offline",
+            "hourly",
+            "--light",
+            "-c",
+            client,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(rate.to_owned()));
+}
+
+#[test]
+fn test_hourly_codex_splits_reasoning_without_changing_cost() {
+    let tmp = create_codex_fixture_dir();
+    let base = tmp.path();
+    pin_bucket_timezone(base, "UTC");
+    let pricing = r#"{"timestamp":1,"data":{"gpt-4o-mini":{"input_cost_per_token":0.00001,"output_cost_per_token":0.00001}}}"#;
+    write_canonical_pricing_cache_files(base, pricing, pricing, pricing);
+    fs::write(
+        base.join(".codex/sessions/session-1.jsonl"),
+        concat!(
+            r#"{"type":"turn_context","payload":{"model":"gpt-4o-mini"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":0,"output_tokens":3000,"reasoning_output_tokens":1000}}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let hourly = offline_report(base, &["hourly", "--json", "-c", "codex"]);
+    assert_eq!(
+        hourly["entries"],
+        serde_json::json!([{
+            "hour": "2026-01-01 00:00", "clients": ["codex"], "models": ["gpt-4o-mini"],
+            "input": 10000, "output": 2000, "cacheRead": 0, "cacheWrite": 0,
+            "reasoning": 1000, "messageCount": 1, "turnCount": 0, "cost": 0.13
+        }])
+    );
+    assert_eq!(hourly["totalCost"], 0.13);
+    let graph = offline_report(base, &["graph", "-c", "codex"]);
+    assert_eq!(graph["summary"]["totalTokens"], 13000);
+    assert_hourly_rate(base, "codex", "$10.00/M");
+}
+
+#[test]
+fn test_hourly_reconciles_with_graph_by_pinned_day() {
+    let tmp = create_bucket_timezone_fixture_dir();
+    let base = tmp.path();
+    pin_bucket_timezone(base, "Pacific/Kiritimati");
+    add_reasoning_only_opencode_message(base);
+
+    let hourly = offline_report(base, &["hourly", "--json", "-c", "opencode"]);
+    let rows = hourly["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let mut days = std::collections::BTreeMap::new();
+    for row in rows {
+        let hour = row["hour"].as_str().unwrap();
+        let day = &hour[..10];
+        assert_eq!(row["reasoning"], if day == "2026-02-16" { 321 } else { 0 });
+        let tokens: i64 = ["input", "output", "cacheRead", "cacheWrite", "reasoning"]
+            .iter()
+            .map(|key| row[key].as_i64().unwrap())
+            .sum();
+        *days.entry(day).or_insert(0i64) += tokens;
+    }
+    assert_eq!(days.len(), 2);
+    let graph = offline_report(base, &["graph", "-c", "opencode"]);
+    for day in graph["contributions"].as_array().unwrap() {
+        if day["totals"]["messages"] != 0 {
+            assert_eq!(
+                days.remove(day["date"].as_str().unwrap()),
+                day["totals"]["tokens"].as_i64()
+            );
+        }
+    }
+    assert!(days.is_empty());
+    assert_hourly_rate(base, "opencode", "$100.00/M");
 }
 
 #[test]
@@ -10002,6 +10158,92 @@ fn offline_reports_and_stale_pricing_make_no_network_connections() {
             "offline mode rewrote pricing freshness"
         );
     }
+}
+
+#[test]
+fn rejects_filters_before_subcommands() {
+    let tmp = TempDir::new().unwrap();
+    for (args, flag) in [
+        (&["-c", "codex", "models", "--json"][..], "--client"),
+        (&["--since", "2026-01-03", "models", "--json"], "--since"),
+        (&["--year", "2025", "graph"], "--year"),
+        (&["-c", "codex", "models", "--json", "-c", "pi"], "--client"),
+        (&["--until=2026-01-02", "sessions", "--json"], "--until"),
+        (&["--today", "monthly", "--json"], "--today"),
+        (&["--yesterday", "hourly", "--json"], "--yesterday"),
+        (&["--week", "time-metrics", "--json"], "--week"),
+        (&["--month", "tui"], "--month"),
+    ] {
+        cmd_with_home(tmp.path())
+            .args(["--no-spinner", "--offline"])
+            .args(args)
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(
+                predicate::str::contains(flag)
+                    .and(predicate::str::contains("after the subcommand")),
+            );
+    }
+    assert!(!sandbox_config_dir(tmp.path()).exists());
+}
+
+#[test]
+fn report_filter_placement() {
+    let tmp = TempDir::new().unwrap();
+    prime_pricing_cache(tmp.path());
+    let codex = tmp.path().join(".codex/sessions");
+    let pi = tmp.path().join(".pi/agent/sessions/--fixture--");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&pi).unwrap();
+    fs::write(
+        codex.join("codex.jsonl"),
+        concat!(
+            r#"{"type":"turn_context","payload":{"model":"gpt-4o-mini"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-02T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":95,"output_tokens":5}}}}"#,
+        ),
+    ).unwrap();
+    fs::write(
+        pi.join("pi.jsonl"),
+        concat!(
+            r#"{"type":"session","id":"pi","cwd":"/fixture"}"#,
+            "\n",
+            r#"{"type":"message","id":"msg","timestamp":"2026-01-03T12:00:00Z","message":{"role":"assistant","model":"gpt-4o-mini","provider":"openai","usage":{"input":395,"output":5}}}"#,
+        ),
+    ).unwrap();
+
+    let run = |args: &[&str]| {
+        let result = cmd_with_home(tmp.path())
+            .env("TZ", "UTC")
+            .args(["--no-spinner", "--offline"])
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
+    };
+    for (args, expected) in [
+        (&["models", "--json"][..], 500),
+        (&["models", "--json", "-c", "codex"], 100),
+        (&["models", "--json", "--since", "2026-01-03"], 400),
+        (&["--json", "-c", "codex"], 100),
+        (&["models", "--json", "-c", "codex", "-c", "pi"], 500),
+        (&["models", "--json", "-c", "codex,pi"], 500),
+    ] {
+        let report = run(args);
+        assert_eq!(
+            report["totalInput"].as_u64().unwrap() + report["totalOutput"].as_u64().unwrap(),
+            expected,
+            "{args:?}"
+        );
+    }
+    let sessions = run(&["sessions", "--json", "-c", "codex"]);
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["client"], "codex");
+    assert_eq!(
+        run(&["graph", "--year", "2025"])["summary"]["totalTokens"],
+        0
+    );
 }
 
 #[test]
