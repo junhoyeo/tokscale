@@ -66,7 +66,7 @@ fn read_thread_index(
     let mut matched = 0;
     while let Some(row) = rows.next()? {
         indexed += 1;
-        if rollout_ids.contains(&row.get::<_, String>(0)?) {
+        if rollout_ids.contains(row.get_ref(0)?.as_str()?) {
             matched += 1;
         }
     }
