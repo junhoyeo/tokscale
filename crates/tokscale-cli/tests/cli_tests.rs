@@ -6507,7 +6507,11 @@ fn test_clients_gemini_retention_uses_user_settings_with_legacy_sessions() {
     ).unwrap();
     fs::create_dir(profile.join(".gemini")).unwrap();
     let settings = profile.join(".gemini/settings.json");
-    let config = r#"{"general":{"sessionRetention":{"enabled":true,"maxAge":"7d"}}}"#;
+    let config = r#"{
+        // keep one week
+        "general": {"sessionRetention": {"enabled": true, /* local history */ "maxAge": "7d"}},
+        "unrelated": "https://example.com/\"/* literal */"
+    }"#;
     fs::write(&settings, config).unwrap();
 
     let mut cmd = cmd_with_home(tmp.path());

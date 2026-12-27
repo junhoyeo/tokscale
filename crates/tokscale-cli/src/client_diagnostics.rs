@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use tokscale_core::opencode_model_name::parse_json_with_comments;
 use tokscale_core::ClientId;
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -84,8 +85,8 @@ fn gemini_retention_diagnostic(home_dir: &Path, use_env_roots: bool) -> Option<C
         .ok()
         .filter(|value| use_env_roots && !value.trim().is_empty());
     let home = override_home.as_deref().map(Path::new).unwrap_or(home_dir);
-    let settings = match std::fs::read(home.join(".gemini/settings.json")) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok()?,
+    let settings = match std::fs::read_to_string(home.join(".gemini/settings.json")) {
+        Ok(contents) => parse_json_with_comments(&contents)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(_) => return None,
     };
@@ -98,6 +99,8 @@ fn gemini_retention_diagnostic(home_dir: &Path, use_env_roots: bool) -> Option<C
         paths: Vec::new(),
     })
 }
+
+const HOURS_PER_DAY: u128 = 24;
 
 fn gemini_retention_label(settings: &serde_json::Value) -> Option<String> {
     let mut policy = settings.as_object()?;
@@ -118,8 +121,30 @@ fn gemini_retention_label(settings: &serde_json::Value) -> Option<String> {
         return Some("configured retention policy".into());
     };
     let age = age.as_str()?;
-    let amount = age.strip_suffix(['h', 'd', 'w', 'm'])?;
-    (amount.parse::<u64>().ok()? > 0).then(|| format!("configured maxAge: {age}"))
+    let max_age = gemini_retention_hours(age)?;
+    let min_retention = policy
+        .get("minRetention")
+        .and_then(serde_json::Value::as_str)
+        .and_then(gemini_retention_hours)
+        .unwrap_or(HOURS_PER_DAY);
+    (max_age >= min_retention).then(|| format!("configured maxAge: {age}"))
+}
+
+fn gemini_retention_hours(period: &str) -> Option<u128> {
+    let (index, unit) = period.char_indices().next_back()?;
+    let hours_per_unit = match unit {
+        'h' => 1,
+        'd' => HOURS_PER_DAY,
+        'w' => 7 * HOURS_PER_DAY,
+        'm' => 30 * HOURS_PER_DAY,
+        _ => return None,
+    };
+    let amount = &period[..index];
+    if !amount.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let amount = amount.parse::<u64>().ok()?;
+    (amount > 0).then_some(u128::from(amount) * hours_per_unit)
 }
 
 pub fn diagnostics_for_empty_explicit_report(
@@ -244,7 +269,7 @@ fn diagnostic_paths(claude_root: &Path, desktop_paths: Vec<PathBuf>) -> Vec<Diag
 
 #[cfg(test)]
 mod tests {
-    use super::{diagnostics_for_clients_row, severity_color};
+    use super::{diagnostics_for_clients_row, gemini_retention_label, severity_color};
     use colored::Color;
     use tokscale_core::ClientId;
 
@@ -287,9 +312,39 @@ mod tests {
             .message
             .contains("v0.74.1 defaults to 30 days"));
         assert!(!settings.exists());
-        for contents in [r#"{"general":{"sessionRetention":{"enabled":false}}}"#, "{"] {
+        for contents in [
+            r#"{"general":{"sessionRetention":{"enabled":false}}}"#,
+            r#"{"general":{"sessionRetention":{"enabled":true, /* trailing comma */}}}"#,
+            r#"{"general":{"sessionRetention":{"enabled":tr/* invalid */ue}}}"#,
+            "{",
+        ] {
             std::fs::write(&settings, contents).unwrap();
             assert!(diagnostics().is_empty(), "{contents}");
+        }
+    }
+
+    #[test]
+    fn gemini_retention_requires_max_age_at_least_the_effective_minimum() {
+        for (max_age, min_retention, expected) in [
+            ("1h", Some("1d"), false),
+            ("1h", None, false),
+            ("24h", None, true),
+            ("1h", Some("1h"), true),
+            ("1h", Some("invalid"), false),
+            ("1d", Some("invalid"), true),
+            ("4w", Some("1m"), false),
+            ("1m", Some("4w"), true),
+        ] {
+            let mut policy = serde_json::json!({"enabled": true, "maxAge": max_age});
+            if let Some(min_retention) = min_retention {
+                policy["minRetention"] = min_retention.into();
+            }
+            let settings = serde_json::json!({"general": {"sessionRetention": policy}});
+            assert_eq!(
+                gemini_retention_label(&settings).is_some(),
+                expected,
+                "maxAge: {max_age}, minRetention: {min_retention:?}"
+            );
         }
     }
 
