@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathRoot {
     Home,
+    GeminiHome,
     ReasonixHome,
     EmpryoConfig,
     XdgData,
@@ -99,6 +100,22 @@ impl PathRoot {
     pub fn resolve_with_env_strategy(&self, home_dir: &str, use_env_roots: bool) -> String {
         match self {
             PathRoot::Home => home_dir.to_string(),
+            PathRoot::GeminiHome => {
+                let Some(home) = std::env::var("GEMINI_CLI_HOME")
+                    .ok()
+                    .filter(|value| use_env_roots && !value.trim().is_empty())
+                else {
+                    return join_home(home_dir, ".gemini");
+                };
+
+                // Older Tokscale versions treated the override as .gemini itself.
+                let root = std::path::Path::new(&home);
+                let gemini = root.join(".gemini");
+                if !gemini.join("tmp").is_dir() && root.join("tmp").is_dir() {
+                    return home;
+                }
+                gemini.to_string_lossy().into_owned()
+            }
             PathRoot::ReasonixHome => {
                 if use_env_roots {
                     if let Some(state_home) =
@@ -479,10 +496,7 @@ define_clients!(
     Gemini = 4 => {
         id: "gemini",
         display: "Gemini CLI",
-        logo: Some("https://tokscale.ai/assets/logos/gemini.png"),root: PathRoot::EnvVar {
-            var: "GEMINI_CLI_HOME",
-            fallback_relative: ".gemini",
-        },
+        logo: Some("https://tokscale.ai/assets/logos/gemini.png"),root: PathRoot::GeminiHome,
         relative: "tmp",
         pattern: "*.json|*.jsonl",
         headless: false,
