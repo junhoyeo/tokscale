@@ -106,11 +106,20 @@ pub(crate) fn parse_jsonc(contents: &str) -> Option<serde_json::Value> {
     // config fine (its file read decodes the BOM away), but serde_json rejects
     // it, which silently dropped every name in the file.
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    serde_json::from_str(contents).ok().or_else(|| {
+        let without_comments = strip_json_comments(contents);
+        serde_json::from_str(&strip_trailing_commas(&without_comments)).ok()
+    })
+}
+
+/// Parse JSON with line and block comments, but without trailing commas.
+pub fn parse_json_with_comments(contents: &str) -> Option<serde_json::Value> {
     serde_json::from_str(contents)
         .ok()
-        .or_else(|| serde_json::from_str(&strip_jsonc_syntax(contents)).ok())
+        .or_else(|| serde_json::from_str(&strip_json_comments(contents)).ok())
 }
-fn strip_jsonc_syntax(contents: &str) -> String {
+
+fn strip_json_comments(contents: &str) -> String {
     let chars: Vec<char> = contents.chars().collect();
     let mut without_comments = String::with_capacity(contents.len());
     let mut index = 0;
@@ -154,8 +163,12 @@ fn strip_jsonc_syntax(contents: &str) -> String {
         }
     }
 
-    let chars: Vec<char> = without_comments.chars().collect();
-    let mut out = String::with_capacity(without_comments.len());
+    without_comments
+}
+
+fn strip_trailing_commas(contents: &str) -> String {
+    let chars: Vec<char> = contents.chars().collect();
+    let mut out = String::with_capacity(contents.len());
     let mut index = 0;
     let mut in_string = false;
     let mut escaped = false;
