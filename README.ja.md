@@ -158,6 +158,7 @@ AI支援開発の時代において、**トークンは新しいエネルギー*
   - [カスタム価格オーバーライド](#カスタム価格オーバーライド)
   - [ソーシャルプラットフォームコマンド](#ソーシャルプラットフォームコマンド)
     - [価格が不明な場合の使用量の送信](#価格が不明な場合の使用量の送信)
+  - [過去の使用量をインポートする](#過去の使用量をインポートする)
   - [Autosubmit](#autosubmit)
   - [Cursor IDEコマンド](#cursor-ideコマンド)
   - [Antigravity コマンド](#antigravity-コマンド)
@@ -632,6 +633,36 @@ tokscale logout
 `tokscale pricing explain --json --no-spinner` でログの元のモデル ID と課金チャネルを確認します。[custom-pricing.json](#カスタム価格オーバーライド) のグローバルな `models` では、モデル ID と完全に一致するキーを使います。特定のゲートウェイだけに適用するには、`provider_overrides` に項目を追加し、`provider_id` に課金チャネルの完全な名前、`model_id` に元のモデル ID、`pricing` に単価を指定します。
 
 `tokscale pricing my-model --billing-provider gateway --source custom --no-spinner` で一致する設定を確認します。`tokscale submit --dry-run --no-spinner` で警告が消えたことを確認してから再送信し、当日の料金を更新します。
+
+### 過去の使用量をインポートする
+
+PC の移行後に元のセッションファイルが見つからなくても、clawdboard のアカウントからエクスポートしたデータや `ccusage daily --json` のレポートをローカルで確認できます。以下の例は同じ日の同じ Codex 使用量を表しています。どちらか一方を記載のファイル名で保存し、対応するコマンドを実行してください。
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+各コマンドは正規化した JSON を標準出力に書き出します。`contributions[0]` で日付 `date`（`2026-01-03`）、クライアント `clients[0].client`（`codex`）、使用量 `totals.tokens`（120 トークン）、費用 `totals.cost`（1 米ドル）を確認してください。`--dry-run` を付けると概要だけが表示されます。
+
+送信準備時に、ローカルスキャンで同じ日付・同じクライアントのトークン使用量が 0 を超えていれば、Tokscale は対応するインポート記録を除外します。Factory Cloud では、サブスクリプションの使用量（`factory-subscription`）と、自前の API キーを使った使用量（BYOK）を別々に確認します。一方のローカル記録があっても、もう一方のインポート記録は除外されません。元のセッションファイルが失われた過去の送信分は検出できません。
+
+除外後の合計をアップロードせずに確認するには、自分のファイルを指定し、`--offline` を外して `--submit --dry-run` を付けて再実行してください。残った使用量をランキングの履歴と照合し、履歴になければ `tokscale login` でログインしてから `--dry-run` を外して再実行すると、`backfill` としてアップロードされます。
 
 ### Autosubmit
 

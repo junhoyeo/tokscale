@@ -158,6 +158,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Pricing Lookup](#pricing-lookup)
   - [Social](#social)
     - [Submitting usage with missing prices](#submitting-usage-with-missing-prices)
+  - [Import historical usage](#import-historical-usage)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE Commands](#cursor-ide-commands)
   - [Antigravity Commands](#antigravity-commands)
@@ -637,6 +638,36 @@ For example, if a gateway message uses cached input and the cache-read rate is m
 Run `tokscale pricing explain --json --no-spinner` to find the raw model ID and billing channel in your logs. In [custom-pricing.json](#custom-pricing-overrides), key global `models` entries by exact model ID. For a single gateway, add a `provider_overrides` entry with the exact channel as `provider_id`, the raw `model_id`, and rates under `pricing`.
 
 Check the match with `tokscale pricing my-model --billing-provider gateway --source custom --no-spinner`. Run `tokscale submit --dry-run --no-spinner` to confirm the warning is gone, then resubmit to update the daily cost.
+
+### Import historical usage
+
+If you switched computers and lost your session files, you can still preview a clawdboard account export or a `ccusage daily --json` report locally. The examples below show the same Codex usage in two formats. Save either example under the filename shown and run its command.
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+Each command writes normalized JSON to standard output. In `contributions[0]`, check `date` (`2026-01-03`), `clients[0].client` (`codex`), `totals.tokens` (120) and `totals.cost` ($1.00). Add `--dry-run` for a summary only.
+
+When preparing a submission, Tokscale skips imported records if a local scan finds more than zero tokens for the same date and client. For Factory Cloud, it checks subscription usage (`factory-subscription`) and bring-your-own-key (BYOK) usage separately. Local usage of one kind does not exclude imported usage of the other. The scan cannot detect past submissions whose session files are gone.
+
+To preview the totals after filtering without uploading, rerun the import on your own file with `--submit --dry-run` and without `--offline`. Compare the remaining usage with your leaderboard history. If it is missing from that history, log in with `tokscale login` and rerun without `--dry-run` to upload it as `backfill`.
 
 ### Autosubmit
 

@@ -156,6 +156,7 @@
   - [价格查询](#价格查询)
   - [社交平台命令](#社交平台命令)
     - [缺少价格时如何提交用量](#缺少价格时如何提交用量)
+  - [导入历史用量](#导入历史用量)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE 命令](#cursor-ide-命令)
   - [Antigravity 命令](#antigravity-命令)
@@ -628,6 +629,36 @@ tokscale logout
 运行 `tokscale pricing explain --json --no-spinner` 查看日志中的原始模型 ID 和计费渠道。在 [custom-pricing.json](#自定义价格覆盖) 中，全局 `models` 条目以精确的模型 ID 为键。若仅针对某个网关，请在 `provider_overrides` 中添加条目，将完整的计费渠道填入 `provider_id`，原始模型 ID 填入 `model_id`，费率填入 `pricing`。
 
 用 `tokscale pricing my-model --billing-provider gateway --source custom --no-spinner` 核对匹配结果。运行 `tokscale submit --dry-run --no-spinner` 确认警告消失后，重新提交以更新当日费用。
+
+### 导入历史用量
+
+换机后找不到原始会话文件时，仍可在本地预览 clawdboard 账号导出文件或 `ccusage daily --json` 报告。下面两份示例记录的是同一天的同一笔 Codex 用量。任选一份，按标注的文件名保存后运行对应命令。
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+每条命令都会将标准化的 JSON 写到标准输出。请在 `contributions[0]` 中核对日期 `date`（`2026-01-03`）、客户端 `clients[0].client`（`codex`）、用量 `totals.tokens`（120 个 token）和费用 `totals.cost`（1 美元）。加上 `--dry-run` 只显示摘要。
+
+准备提交时，如果本机扫描发现同一天、同一客户端的 token 用量大于 0，Tokscale 会跳过对应的导入记录。对于 Factory Cloud，订阅用量（`factory-subscription`）与使用自带 API 密钥（BYOK）产生的用量分别核对。一类用量的本机记录不会导致另一类用量的导入记录被跳过。如果原始会话文件已丢失，扫描就无法识别对应的历史提交。
+
+要在不上传的情况下查看筛选后的总量，请使用自己的文件重新运行导入命令，去掉 `--offline` 并加上 `--submit --dry-run`。将剩余用量与排行榜历史记录对照。如果这部分用量不在历史记录中，请用 `tokscale login` 登录，去掉 `--dry-run` 后重新运行，即可上传并标记为 `backfill`。
 
 ### Autosubmit
 

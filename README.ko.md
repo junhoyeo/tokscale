@@ -156,6 +156,7 @@ AI 지원 개발 시대에 **토큰은 새로운 에너지**입니다. 토큰은
   - [사용자 정의 가격 오버라이드](#사용자-정의-가격-오버라이드)
   - [소셜 플랫폼 명령어](#소셜-플랫폼-명령어)
     - [가격 정보가 부족할 때 사용량 제출](#가격-정보가-부족할-때-사용량-제출)
+  - [과거 사용량 가져오기](#과거-사용량-가져오기)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE 명령어](#cursor-ide-명령어)
   - [Antigravity 명령어](#antigravity-명령어)
@@ -628,6 +629,36 @@ tokscale logout
 `tokscale pricing explain --json --no-spinner`로 로그에 기록된 원본 모델 ID와 결제 채널을 확인하세요. [custom-pricing.json](#사용자-정의-가격-오버라이드)의 전역 `models` 항목은 모델 ID와 정확히 일치하는 키를 사용합니다. 특정 게이트웨이에만 적용하려면 `provider_overrides`에 항목을 추가하고 `provider_id`에 전체 결제 채널 이름을, `model_id`에 원본 모델 ID를, `pricing`에 단가를 입력하세요.
 
 `tokscale pricing my-model --billing-provider gateway --source custom --no-spinner`로 일치하는 설정을 확인하세요. `tokscale submit --dry-run --no-spinner`로 경고가 사라졌는지 확인한 후 다시 제출해 일일 비용을 갱신하세요.
+
+### 과거 사용량 가져오기
+
+컴퓨터를 바꾼 뒤 원본 세션 파일이 없어도 clawdboard 계정에서 내보낸 데이터나 `ccusage daily --json` 보고서를 로컬에서 미리 볼 수 있습니다. 아래 두 예시는 같은 날의 동일한 Codex 사용량을 나타냅니다. 둘 중 하나를 표시된 파일 이름으로 저장하고 해당 명령을 실행하세요.
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+각 명령은 정규화된 JSON을 표준 출력으로 내보냅니다. `contributions[0]`에서 날짜 `date`(`2026-01-03`), 클라이언트 `clients[0].client`(`codex`), 사용량 `totals.tokens`(120토큰), 비용 `totals.cost`(미화 1달러)를 확인하세요. `--dry-run`을 추가하면 요약만 표시됩니다.
+
+Tokscale은 제출을 준비할 때 로컬 스캔에서 같은 날짜와 클라이언트의 토큰 사용량이 0보다 크면 가져온 데이터에서 해당 기록을 제외합니다. Factory Cloud의 구독 사용량(`factory-subscription`)과 자체 API 키(BYOK) 사용량은 따로 비교합니다. 한쪽의 로컬 기록 때문에 다른 쪽의 가져온 기록이 제외되지는 않습니다. 원본 세션 파일이 사라진 과거 제출 내역은 스캔으로 확인할 수 없습니다.
+
+업로드하지 않고 제외 후 합계를 확인하려면 본인의 파일을 지정하고 `--offline`을 빼고 `--submit --dry-run`을 붙여 다시 실행하세요. 남은 사용량을 리더보드 기록과 대조하세요. 해당 사용량이 기록에 없다면 `tokscale login`으로 로그인한 뒤 `--dry-run`을 빼고 다시 실행하면 `backfill`로 업로드됩니다.
 
 ### Autosubmit
 
