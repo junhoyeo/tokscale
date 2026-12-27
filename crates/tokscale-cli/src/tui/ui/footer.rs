@@ -156,24 +156,7 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Total tokens
     let stats = (app.current_tab == Tab::Stats).then(|| app.stats.scope(&app.data));
-    let subtotal = match app.current_tab {
-        Tab::Models if app.is_model_trend_active() => Some(sum_rows(
-            app.get_sorted_model_trend_rows()
-                .into_iter()
-                .map(|day| (day.tokens.total(), day.cost)),
-        )),
-        Tab::Monthly if app.is_monthly_detail_active() => Some(sum_rows(
-            app.get_sorted_monthly_detail_days()
-                .into_iter()
-                .map(|day| (day.tokens.total(), day.cost)),
-        )),
-        Tab::Projects if app.is_project_search_filtered() => Some(sum_rows(
-            app.get_filtered_projects()
-                .into_iter()
-                .map(|(_, project)| (project.tokens.total(), project.cost)),
-        )),
-        _ => None,
-    };
+    let subtotal = footer_subtotal(app);
     let (total_tokens, total_cost) = if let Some(scope) = stats.as_ref() {
         (scope.tokens.total(), scope.cost)
     } else if let Some((_, tokens, cost)) = subtotal {
@@ -248,12 +231,35 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(right_para, chunks[1]);
 }
 
-fn sum_rows(rows: impl ExactSizeIterator<Item = (u64, f64)>) -> (usize, u64, f64) {
-    let count = rows.len();
-    let (tokens, cost) = rows.fold((0u64, 0.0), |(tokens, cost), (row_tokens, row_cost)| {
-        (tokens.saturating_add(row_tokens), cost + row_cost)
-    });
-    (count, tokens, cost)
+fn footer_subtotal(app: &App) -> Option<(usize, u64, f64)> {
+    let mut count = 0;
+    let mut tokens = 0u64;
+    let mut cost = 0.0;
+    let mut add = |row_tokens: u64, row_cost: f64| {
+        count += 1;
+        tokens = tokens.saturating_add(row_tokens);
+        cost += row_cost;
+    };
+
+    match app.current_tab {
+        Tab::Models if app.is_model_trend_active() => {
+            for day in app.get_sorted_model_trend_rows() {
+                add(day.tokens.total(), day.cost);
+            }
+        }
+        Tab::Monthly if app.is_monthly_detail_active() => {
+            for day in app.get_sorted_monthly_detail_days() {
+                add(day.tokens.total(), day.cost);
+            }
+        }
+        Tab::Projects if app.is_project_search_filtered() => {
+            for (_, project) in app.get_filtered_projects() {
+                add(project.tokens.total(), project.cost);
+            }
+        }
+        _ => return None,
+    }
+    Some((count, tokens, cost))
 }
 
 fn current_count_label(app: &App) -> String {
