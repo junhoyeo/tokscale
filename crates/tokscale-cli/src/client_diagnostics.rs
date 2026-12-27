@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tokscale_core::ClientId;
 
@@ -18,6 +19,62 @@ pub struct ClientDiagnostic {
     pub help: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<DiagnosticPath>,
+}
+
+#[derive(Debug, serde::Serialize, PartialEq)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ThreadIndexCoverage {
+    Available {
+        indexed: usize,
+        matched: usize,
+        unconfirmed: usize,
+    },
+    Unavailable,
+}
+
+impl std::fmt::Display for ThreadIndexCoverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Codex thread index (local rollout coverage): ")?;
+        match self {
+            Self::Available { indexed, matched, unconfirmed } => write!(f,
+                "{indexed} indexed, {matched} matched, {unconfirmed} unconfirmed. Unconfirmed threads do not establish Desktop origin or missing usage."),
+            Self::Unavailable => write!(f, "unavailable"),
+        }
+    }
+}
+
+pub fn codex_thread_index(
+    sessions_path: &Path,
+    rollout_ids: &HashSet<String>,
+) -> ThreadIndexCoverage {
+    let db = sessions_path.with_file_name("state_5.sqlite");
+    read_thread_index(&db, rollout_ids).unwrap_or(ThreadIndexCoverage::Unavailable)
+}
+
+fn read_thread_index(
+    db: &Path,
+    rollout_ids: &HashSet<String>,
+) -> rusqlite::Result<ThreadIndexCoverage> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    // The index is shared across Codex entry points, including subagents.
+    // Only the primary key is needed, regardless of the optional thread_source.
+    let mut statement = conn.prepare("SELECT id FROM threads")?;
+    let mut rows = statement.query([])?;
+    let mut indexed = 0;
+    let mut matched = 0;
+    while let Some(row) = rows.next()? {
+        indexed += 1;
+        if rollout_ids.contains(&row.get::<_, String>(0)?) {
+            matched += 1;
+        }
+    }
+    Ok(ThreadIndexCoverage::Available {
+        indexed,
+        matched,
+        unconfirmed: indexed - matched,
+    })
 }
 
 const CLAUDE_DESKTOP_MESSAGE: &str =
@@ -198,6 +255,34 @@ mod tests {
     use super::{diagnostics_for_clients_row, severity_color};
     use colored::Color;
     use tokscale_core::ClientId;
+
+    #[test]
+    fn codex_index_distinguishes_unavailable_from_empty() {
+        use super::ThreadIndexCoverage::{Available, Unavailable};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state_5.sqlite");
+        let coverage =
+            || super::codex_thread_index(&dir.path().join("sessions"), &Default::default());
+        assert_eq!(coverage(), Unavailable);
+        assert!(!db.exists());
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(coverage(), Unavailable);
+        conn.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT); BEGIN EXCLUSIVE",
+        )
+        .unwrap();
+        assert_eq!(coverage(), Unavailable);
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            coverage(),
+            Available {
+                indexed: 0,
+                matched: 0,
+                unconfirmed: 0
+            }
+        );
+    }
 
     #[test]
     fn claude_retention_hint_only_for_short_retention() {

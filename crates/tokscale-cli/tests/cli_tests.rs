@@ -6270,6 +6270,77 @@ fn test_clients_command_includes_claude_transcripts_text() {
 }
 
 #[test]
+fn test_clients_codex_thread_index_matches_rollout_copies_once() {
+    let tmp = create_empty_fixture_dir();
+    // This CODEX_HOME routes both copies to OpenClaw for usage accounting.
+    let root = tmp.path().join(".openclaw/agents/main/agent/codex-home");
+    let a = "550e8400-e29b-41d4-a716-446655440000";
+    let b = "550e8400-e29b-41d4-a716-446655440001";
+    for folder in ["sessions", "archived_sessions"] {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("rollout-2026-08-30T10-00-00-{a}.jsonl")),
+            "",
+        )
+        .unwrap();
+    }
+    let db = root.join("state_5.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, thread_source TEXT,
+                              title TEXT, tokens_used INTEGER)",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads VALUES (?1, 'cli', NULL, 'private-title', 999999),
+                                    (?2, 'subagent', 'subagent', 'private-title', 999999)",
+        [a, b],
+    )
+    .unwrap();
+    drop(conn);
+    let before = fs::read(&db).unwrap();
+    let mut permissions = fs::metadata(&db).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&db, permissions).unwrap();
+
+    for json in [true, false] {
+        let mut cmd = cmd_with_home(tmp.path());
+        cmd.env("CODEX_HOME", &root)
+            .args(["--no-spinner", "--offline", "clients"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for secret in [a, b, "private-title", "999999", "state_5.sqlite"] {
+            assert!(!stdout.contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        }
+        if json {
+            let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let codex = result["clients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["client"] == "codex")
+                .unwrap();
+            assert_eq!(codex["messageCount"], 0);
+            assert_eq!(
+                codex["codexThreadIndex"],
+                serde_json::json!({
+                    "status": "available", "indexed": 2, "matched": 1, "unconfirmed": 1
+                })
+            );
+        } else {
+            assert!(stdout.contains("2 indexed, 1 matched, 1 unconfirmed"));
+        }
+    }
+    assert_eq!(fs::read(db).unwrap(), before);
+}
+
+#[test]
 fn test_clients_json_explains_cloud_coverage_without_running_providers() {
     let tmp = create_codex_fixture_dir();
     let projects = tmp.path().join(".claude/projects/test-project");
