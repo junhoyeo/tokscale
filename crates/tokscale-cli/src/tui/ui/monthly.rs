@@ -66,6 +66,16 @@ fn header_labels(
     labels
 }
 
+const TURN_WIDTH: u16 = 6;
+const METRIC_WIDTHS: [u16; 9] = [6, 10, 10, 10, 10, 8, 10, 10, 10];
+
+/// Reserve one space before each column following Month or Date.
+fn date_column_width(inner_width: u16, has_turn_data: bool) -> u16 {
+    let metrics: u16 = METRIC_WIDTHS.iter().map(|width| width + 1).sum();
+    let turns = if has_turn_data { TURN_WIDTH + 1 } else { 0 };
+    inner_width.saturating_sub(metrics + turns).min(12)
+}
+
 /// The Monthly table's column widths, index-aligned with [`header_labels`].
 ///
 /// A function rather than an inline `vec!` so
@@ -102,19 +112,9 @@ fn header_widths(
     }
     let mut widths = vec![Constraint::Length(month_col_width)];
     if has_turn_data {
-        widths.push(Constraint::Length(6));
+        widths.push(Constraint::Length(TURN_WIDTH));
     }
-    widths.extend([
-        Constraint::Length(6),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(8),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-    ]);
+    widths.extend(METRIC_WIDTHS.map(Constraint::Length));
     widths
 }
 
@@ -214,9 +214,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let is_narrow = app.is_narrow();
     let is_very_narrow = app.is_very_narrow();
     let has_turn_data = monthly.iter().any(|m| m.turn_count > 0);
+    let month_col_width = date_column_width(inner.width, has_turn_data);
+    let is_narrow = app.is_narrow() || month_col_width < 7;
     let sort_field = app.sort_field;
     let sort_direction = app.sort_direction;
     let scroll_offset = app.scroll_offset;
@@ -228,10 +229,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     let metric_cache_read_style = app.theme.metric_cache_read_style();
     let metric_cache_write_style = app.theme.metric_cache_write_style();
     let striped_row_style = app.theme.striped_row_style();
-
-    let full_layout_width: u16 = if has_turn_data { 112 } else { 105 };
-    let compact_full_date = !is_narrow && !is_very_narrow && inner.width < full_layout_width;
-    let month_col_width: u16 = if compact_full_date { 7 } else { 12 };
 
     let lang = app.settings.tui_language;
     let header_cells = header_labels(
@@ -438,9 +435,10 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let is_narrow = app.is_narrow();
     let is_very_narrow = app.is_very_narrow();
     let has_turn_data = days.iter().any(|d| d.turn_count > 0);
+    let date_col_width = date_column_width(inner.width, has_turn_data);
+    let is_narrow = app.is_narrow() || date_col_width < 7;
     let sort_field = app.sort_field;
     let sort_direction = app.sort_direction;
     let scroll_offset = app.scroll_offset;
@@ -453,12 +451,9 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     let metric_cache_write_style = app.theme.metric_cache_write_style();
     let striped_row_style = app.theme.striped_row_style();
 
-    let full_layout_width: u16 = if has_turn_data { 112 } else { 105 };
-    let compact_full_date = !is_narrow && !is_very_narrow && inner.width < full_layout_width;
-    let date_col_width: u16 = if compact_full_date { 7 } else { 12 };
     let date_fmt: &str = if is_very_narrow {
         "%m/%d"
-    } else if is_narrow || compact_full_date {
+    } else if is_narrow || date_col_width < 12 {
         "%m-%d"
     } else {
         "%Y-%m-%d"
@@ -708,6 +703,27 @@ mod tests {
     }
 
     #[test]
+    fn monthly_rows_keep_distinct_months_when_space_is_tight() {
+        for width in [80, 100] {
+            for make_month in [month, month_with_turns] {
+                let mut app = make_app(width);
+                app.data.monthly = vec![
+                    make_month("2026-10", 1_005_000, 10.05),
+                    make_month("2026-11", 5_005_000, 50.05),
+                    make_month("2026-12", 12_888_888, 128.89),
+                ];
+                let body = render_body(&mut app, width, 12);
+                for (row, label) in body.lines().skip(2).zip(["2026-12", "2026-11", "2026-10"]) {
+                    assert!(
+                        row.contains(label),
+                        "expected {label} at width {width}\n{body}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wide_terminal_renders_full_monthly_columns() {
         let mut app = make_app(130);
         app.data.monthly = vec![month("2026-05", 1000, 1.5)];
@@ -879,8 +895,7 @@ mod tests {
     fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for has_turn in [true, false] {
-                // Both first-column widths, since `compact_full_date` narrows
-                // Month/Date to 7 when the full layout does not fit.
+                // Minimum and maximum Month/Date widths in the wide layout.
                 for col_width in [7u16, 12] {
                     assert_header_layout_fits(
                         &format!("monthly/wide(turn={has_turn},month={col_width})"),
@@ -903,9 +918,7 @@ mod tests {
 
     /// At and above the width its own `Length`s add up to, the wide layout gets
     /// every cell it asked for, so every header must render in full — in every
-    /// language. Below that ratatui shrinks every column and clips English
-    /// headers too, which is the pre-existing #964-class over-ask this tab never
-    /// solved, not a localization defect.
+    /// language.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
         for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
