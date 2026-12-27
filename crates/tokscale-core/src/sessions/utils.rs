@@ -171,7 +171,7 @@ pub(crate) fn read_bounded_jsonl_bytes<R: BufRead>(
         if available.is_empty() {
             break;
         }
-        let newline = available.iter().position(|byte| *byte == b'\n');
+        let newline = memchr::memchr(b'\n', available);
         let take = newline.map_or(available.len(), |index| index + 1);
         if !oversized {
             if line.len().saturating_add(take) > max_bytes {
@@ -914,6 +914,27 @@ pub(crate) struct CamelCost {
 mod tests {
     use super::*;
     use rusqlite::ErrorCode;
+
+    #[test]
+    fn bounded_jsonl_drains_through_exactly_one_delimiter_across_buffer_boundaries() {
+        for capacity in [1, 16, 32, 64, 128, 8192] {
+            let input = format!("{}\n{}\n\nend", "a".repeat(63), "b".repeat(64));
+            let mut reader = std::io::BufReader::with_capacity(capacity, input.as_bytes());
+            let mut line = Vec::new();
+            let mut read =
+                |line: &mut Vec<u8>| read_bounded_jsonl_bytes(&mut reader, line, 64).unwrap();
+
+            assert!(matches!(read(&mut line), BoundedJsonlRead::Line(64)));
+            assert_eq!(line, &input.as_bytes()[..64]);
+            assert!(matches!(read(&mut line), BoundedJsonlRead::Oversized(65)));
+            assert!(line.is_empty());
+            assert!(matches!(read(&mut line), BoundedJsonlRead::Line(1)));
+            assert_eq!(line, b"\n");
+            assert!(matches!(read(&mut line), BoundedJsonlRead::Line(3)));
+            assert_eq!(line, b"end");
+            assert!(matches!(read(&mut line), BoundedJsonlRead::Eof));
+        }
+    }
 
     #[test]
     fn lossy_lines_survives_undecodable_bytes_and_strips_a_bom() {
