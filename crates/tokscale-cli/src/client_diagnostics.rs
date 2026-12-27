@@ -100,14 +100,13 @@ fn gemini_retention_diagnostic(home_dir: &Path, use_env_roots: bool) -> Option<C
 }
 
 fn gemini_retention_label(settings: &serde_json::Value) -> Option<String> {
-    let policy = match settings.as_object()?.get("general") {
-        Some(general) => general.as_object()?.get("sessionRetention"),
-        None => None,
-    };
-    let Some(policy) = policy else {
-        return Some("v0.74.1 defaults to 30 days".into());
-    };
-    let policy = policy.as_object()?;
+    let mut policy = settings.as_object()?;
+    for key in ["general", "sessionRetention"] {
+        policy = match policy.get(key) {
+            Some(value) => value.as_object()?,
+            None => return Some("v0.74.1 defaults to 30 days".into()),
+        };
+    }
     if policy.get("enabled").is_some_and(|enabled| enabled != true)
         || policy
             .get("maxCount")
