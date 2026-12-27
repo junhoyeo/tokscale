@@ -21,6 +21,8 @@ rayon = "1.10"
 
 # JSON parsing (with SIMD acceleration)
 simd-json = "0.14"
+# Keep the default std feature for runtime AVX2 detection on x86_64.
+memchr = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # GitHub CLI persists authenticated hosts in YAML. Use the maintained YAML
