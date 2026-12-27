@@ -148,7 +148,7 @@ AI支援開発の時代において、**トークンは新しいエネルギー*
   - [クイックスタート](#クイックスタート)
   - [前提条件](#前提条件)
   - [開発環境セットアップ](#開発環境セットアップ)
-  - [ネイティブモジュールのビルド](#ネイティブモジュールのビルド)
+  - [リリース版 CLI のビルド](#リリース版-cli-のビルド)
 - [使用方法](#使用方法)
   - [基本コマンド](#基本コマンド)
   - [TUI機能](#tui機能)
@@ -239,36 +239,24 @@ npx tokscale@latest --light
 ### 前提条件
 
 - [Node.js](https://nodejs.org/) または [Bun](https://bun.sh/)
-- （オプション）ソースからネイティブモジュールをビルドするためのRustツールチェーン
+- ソースから CLI をビルドするには Rust ツールチェーンが必要です
 
 ### 開発環境セットアップ
 
-ローカル開発またはソースからビルドする場合：
+Rust をインストールしてから、リポジトリをクローンして CLI をビルドします。
 
 ```bash
-# リポジトリをクローン
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# Bunをインストール（まだインストールしていない場合）
-curl -fsSL https://bun.sh/install | bash
-
-# 依存関係をインストール
-bun install
-
-# 開発モードでCLIを実行
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **注**: `bun run cli`はローカル開発用です。`bunx tokscale`でインストールすると、コマンドが直接実行されます。以下の使用法セクションはインストールされたバイナリコマンドを示しています。
+### リリース版 CLI のビルド
 
-### ネイティブモジュールのビルド
-
-ネイティブRustモジュールはCLI操作に**必須**です。並列ファイルスキャンとSIMD JSON解析により約10倍高速な処理を提供します：
+リポジトリのルートで次のコマンドを実行すると、最適化された CLI が `target/release/tokscale` に生成されます。
 
 ```bash
-# ネイティブコアをビルド（リポジトリルートから実行）
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **注**: `bunx tokscale@latest`でインストールすると、ネイティブバイナリはビルド済みで含まれています。ソースからのビルドはローカル開発にのみ必要です。
@@ -1188,9 +1176,9 @@ tokscale sources --json
 ### フロントエンドの実行
 
 ```bash
-cd packages/frontend
+# リポジトリのルートで実行
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 [http://localhost:3000](http://localhost:3000)を開いてソーシャルプラットフォームにアクセスしてください。
@@ -1325,17 +1313,10 @@ cargo --version
 
 ### 実行方法
 
-[開発環境セットアップ](#開発環境セットアップ)に従った後：
+デバッグビルド後、リポジトリのルートで `./target/debug/tokscale` を実行すると TUI が起動します。レポートを表示するには次のコマンドを実行します。
 
 ```bash
-# ネイティブモジュールをビルド（オプションだが推奨）
-bun run build:core
-
-# 開発モードで実行（TUIを起動）
-cd packages/cli && bun src/index.ts
-
-# またはレガシーCLIモードを使用
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1408,46 +1389,15 @@ export DATABASE_URL=postgresql://myuser:mypass@db:5432/mydb
 <details>
 <summary>高度な開発</summary>
 
-### プロジェクトスクリプト
+### ビルドとテスト
 
-| スクリプト | 説明 |
-|--------|-------------|
-| `bun run cli` | 開発モードでCLIを実行（BunでTUI） |
-| `bun run build:core` | ネイティブRustモジュールをビルド（リリース） |
-| `bun run build:cli` | CLIのTypeScriptをdist/にビルド |
-| `bun run build` | coreとCLI両方をビルド |
-| `bun run dev:frontend` | フロントエンド開発サーバーを実行 |
+以下のコマンドはリポジトリのルートで実行します。Bun スクリプトを使う前に、`bun install` で依存関係をインストールしてください。環境構築やその他のチェックについては[コントリビューションガイド](CONTRIBUTING.md#development-setup)を参照してください。
 
-**パッケージ固有スクリプト**（パッケージディレクトリ内から）：
-- `packages/cli`: `bun run dev`、`bun run tui`
-- `packages/core`: `bun run build:debug`、`bun run test`、`bun run bench`
-
-**注**: このプロジェクトは開発時に**Bun**をパッケージマネージャーとして使用しています。
-
-### テスト
-
-```bash
-# ネイティブモジュールをテスト（Rust）
-cd packages/core
-bun run test:rust      # Cargoテスト
-bun run test           # Node.js統合テスト
-bun run test:all       # 両方
-```
-
-### ネイティブモジュール開発
-
-```bash
-cd packages/core
-
-# デバッグモードでビルド（コンパイルが速い）
-bun run build:debug
-
-# リリースモードでビルド（最適化済み）
-bun run build
-
-# Rustベンチマークを実行
-bun run bench
-```
+- Rust ワークスペースのテストを実行：`cargo test --workspace --all-features`
+  macOS では `--all-features` で `apple-fm` をビルドするため、Xcode 26 以降が必要です。
+- TypeScript ランチャーを `packages/cli/dist/` にコンパイル：`bun run build:cli`
+- フロントエンドの開発サーバーを起動：`bun run dev:frontend`
+- フロントエンドのテストを実行：`bun run --cwd packages/frontend test`
 
 ### グラフコマンドオプション
 
@@ -1507,14 +1457,12 @@ tokscale graph --output packages/frontend/public/my-data.json
 - ゼロコピー文字列処理
 - マップリデュースによる効率的な並列集計
 
-#### ベンチマークの実行
+#### 処理時間の計測
+
+デバッグビルド後、リポジトリのルートで次のコマンドを実行します。`--benchmark` は 1 回の処理時間を表示するだけで、ベンチマークスイート全体は実行しません。
 
 ```bash
-# 合成データを生成
-cd packages/benchmarks && bun run generate
-
-# Rustベンチマークを実行
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -2143,11 +2091,11 @@ Tokscaleは[LiteLLMの価格データベース](https://github.com/BerriAI/litel
 
 コントリビューションを歓迎します！以下の手順に従ってください：
 
-1. リポジトリをフォーク
+1. リポジトリをフォークし、自分のフォークをクローンしてリポジトリのルートに移動
 2. 機能ブランチを作成（`git checkout -b feature/amazing-feature`）
 3. 変更を加える
-4. テストを実行（`cd packages/core && bun run test:all`）
-5. 変更をコミット（`git commit -m 'Add amazing feature'`）
+4. テストを実行（`cargo test --workspace --all-features`）
+5. 変更をステージしてコミット（`git commit -m 'feat(cli): add a model filter'`）
 6. ブランチにプッシュ（`git push origin feature/amazing-feature`）
 7. プルリクエストを開く
 

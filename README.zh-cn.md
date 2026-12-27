@@ -147,7 +147,7 @@
   - [快速开始](#快速开始)
   - [先决条件](#先决条件)
   - [开发环境设置](#开发环境设置)
-  - [构建原生模块](#构建原生模块)
+  - [构建发布版 CLI](#构建发布版-cli)
 - [使用方法](#使用方法)
   - [基本命令](#基本命令)
   - [TUI 功能](#tui-功能)
@@ -237,36 +237,24 @@ npx tokscale@latest --light
 ### 先决条件
 
 - [Node.js](https://nodejs.org/) 或 [Bun](https://bun.sh/)
-- （可选）从源码构建原生模块的 Rust 工具链
+- 从源码构建 CLI 需要 Rust 工具链
 
 ### 开发环境设置
 
-本地开发或从源码构建：
+安装 Rust 后，克隆仓库并构建 CLI：
 
 ```bash
-# 克隆仓库
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# 安装 Bun（如果尚未安装）
-curl -fsSL https://bun.sh/install | bash
-
-# 安装依赖
-bun install
-
-# 开发模式运行 CLI
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **注意**：`bun run cli` 用于本地开发。通过 `bunx tokscale` 安装后，命令直接运行。下面的使用部分显示已安装的二进制命令。
+### 构建发布版 CLI
 
-### 构建原生模块
-
-原生 Rust 模块是 CLI 操作**必需**的。它通过并行文件扫描和 SIMD JSON 解析提供约 10 倍的处理速度：
+在仓库根目录运行以下命令，生成优化后的 CLI 可执行文件 `target/release/tokscale`：
 
 ```bash
-# 构建原生核心（从仓库根目录运行）
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **注意**：通过 `bunx tokscale@latest` 安装时，原生二进制文件已预构建并包含在内。仅在本地开发时才需要从源码构建。
@@ -1190,9 +1178,9 @@ tokscale sources --json
 ### 运行前端
 
 ```bash
-cd packages/frontend
+# 在仓库根目录运行
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 打开 [http://localhost:3000](http://localhost:3000) 访问社交平台。
@@ -1327,17 +1315,10 @@ cargo --version
 
 ### 运行方法
 
-按照[开发环境设置](#开发环境设置)后，您可以：
+构建调试版后，在仓库根目录运行 `./target/debug/tokscale` 启动 TUI，或用以下命令打印报告：
 
 ```bash
-# 构建原生模块（可选但推荐）
-bun run build:core
-
-# 以开发模式运行（启动 TUI）
-cd packages/cli && bun src/index.ts
-
-# 或使用传统 CLI 模式
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1410,46 +1391,15 @@ export DATABASE_URL=postgresql://myuser:mypass@db:5432/mydb
 <details>
 <summary>高级开发</summary>
 
-### 项目脚本
+### 构建与测试
 
-| 脚本 | 描述 |
-|--------|-------------|
-| `bun run cli` | 开发模式运行 CLI（使用 Bun 的 TUI） |
-| `bun run build:core` | 构建原生 Rust 模块（发布版） |
-| `bun run build:cli` | 将 CLI TypeScript 构建到 dist/ |
-| `bun run build` | 同时构建 core 和 CLI |
-| `bun run dev:frontend` | 运行前端开发服务器 |
+以下命令均在仓库根目录运行。使用 Bun 脚本前，请先运行 `bun install` 安装依赖。环境设置和其他检查见[贡献指南](CONTRIBUTING.md#development-setup)。
 
-**特定包脚本**（从包目录内）：
-- `packages/cli`：`bun run dev`、`bun run tui`
-- `packages/core`：`bun run build:debug`、`bun run test`、`bun run bench`
-
-**注意**：此项目使用 **Bun** 作为开发时的包管理器。
-
-### 测试
-
-```bash
-# 测试原生模块（Rust）
-cd packages/core
-bun run test:rust      # Cargo 测试
-bun run test           # Node.js 集成测试
-bun run test:all       # 两者都
-```
-
-### 原生模块开发
-
-```bash
-cd packages/core
-
-# 调试模式构建（编译更快）
-bun run build:debug
-
-# 发布模式构建（优化版）
-bun run build
-
-# 运行 Rust 基准测试
-bun run bench
-```
+- 运行 Rust 工作区测试：`cargo test --workspace --all-features`
+  在 macOS 上，`--all-features` 会构建 `apple-fm`，需要 Xcode 26 或更高版本。
+- 将 TypeScript 启动器编译到 `packages/cli/dist/`：`bun run build:cli`
+- 启动前端开发服务器：`bun run dev:frontend`
+- 运行前端测试：`bun run --cwd packages/frontend test`
 
 ### 图表命令选项
 
@@ -1509,14 +1459,12 @@ tokscale graph --output packages/frontend/public/my-data.json
 - 零拷贝字符串处理
 - 使用 map-reduce 的高效并行聚合
 
-#### 运行基准测试
+#### 查看处理耗时
+
+构建调试版后，在仓库根目录运行以下命令。`--benchmark` 只显示本次运行的处理耗时，不会执行完整的基准测试。
 
 ```bash
-# 生成合成数据
-cd packages/benchmarks && bun run generate
-
-# 运行 Rust 基准测试
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -2179,11 +2127,11 @@ Tokscale 从 [LiteLLM 的价格数据库](https://github.com/BerriAI/litellm/blo
 
 欢迎贡献！请按照以下步骤操作：
 
-1. Fork 仓库
+1. Fork 仓库，克隆自己的 Fork 并进入仓库根目录
 2. 创建功能分支（`git checkout -b feature/amazing-feature`）
 3. 进行更改
-4. 运行测试（`cd packages/core && bun run test:all`）
-5. 提交更改（`git commit -m 'Add amazing feature'`）
+4. 运行测试（`cargo test --workspace --all-features`）
+5. 暂存并提交更改（`git commit -m 'feat(cli): add a model filter'`）
 6. 推送到分支（`git push origin feature/amazing-feature`）
 7. 打开 Pull Request
 
