@@ -2807,6 +2807,7 @@ fn run_models_report(
             total_output: i64,
             total_cache_read: i64,
             total_cache_write: i64,
+            total_reasoning: i64,
             total_messages: i32,
             total_cost: f64,
             processing_time_ms: u32,
@@ -2819,6 +2820,10 @@ fn run_models_report(
             diagnostics: Vec<client_diagnostics::ClientDiagnostic>,
         }
 
+        let total_reasoning = report
+            .entries
+            .iter()
+            .fold(0_i64, |total, entry| total.saturating_add(entry.reasoning));
         let output = ModelReportJson {
             group_by: group_by.to_string(),
             entries: report
@@ -2868,6 +2873,7 @@ fn run_models_report(
             total_output: report.total_output,
             total_cache_read: report.total_cache_read,
             total_cache_write: report.total_cache_write,
+            total_reasoning,
             total_messages: report.total_messages,
             total_cost: report.total_cost,
             processing_time_ms: report.processing_time_ms,
