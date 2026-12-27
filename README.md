@@ -676,7 +676,9 @@ tokscale --no-spinner --offline import --format ccusage ccusage.json
 
 Each command writes normalized JSON to standard output. In `contributions[0]`, check `date` (`2026-01-03`), `clients[0].client` (`codex`), `totals.tokens` (120) and `totals.cost` ($1.00). Add `--dry-run` for a summary only.
 
-Before uploading your own export, compare it with your leaderboard history. At submission time, Tokscale skips dates already covered by a local scan for the same client. The scan cannot detect past submissions whose session files are gone. If the usage is missing, log in with `tokscale login` and rerun the command on your file without `--offline`, adding `--submit`. Only `--submit` uploads the data, marked as `backfill`.
+When preparing a submission, Tokscale skips imported records if a local scan finds more than zero tokens for the same date and client. For Factory Cloud, it checks subscription usage (`factory-subscription`) and bring-your-own-key (BYOK) usage separately. Local usage of one kind does not exclude imported usage of the other. The scan cannot detect past submissions whose session files are gone.
+
+To preview the totals after filtering without uploading, rerun the import on your own file with `--submit --dry-run` and without `--offline`. Compare the remaining usage with your leaderboard history. If it is missing from that history, log in with `tokscale login` and rerun without `--dry-run` to upload it as `backfill`.
 
 ### Autosubmit
 

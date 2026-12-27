@@ -667,7 +667,9 @@ tokscale --no-spinner --offline import --format ccusage ccusage.json
 
 每条命令都会将标准化的 JSON 写到标准输出。请在 `contributions[0]` 中核对日期 `date`（`2026-01-03`）、客户端 `clients[0].client`（`codex`）、用量 `totals.tokens`（120 个 token）和费用 `totals.cost`（1 美元）。加上 `--dry-run` 只显示摘要。
 
-回填前，请将自己的导出文件与排行榜历史记录对照。提交时，Tokscale 会跳过本机扫描已覆盖的同日同客户端记录。原始文件已丢失的历史提交，扫描无法识别。确认用量缺失后，用 `tokscale login` 登录，将命令中的文件名换成自己的文件，去掉 `--offline` 并加上 `--submit`。只有显式指定 `--submit` 才会上传，数据会标记为 `backfill`。
+准备提交时，如果本机扫描发现同一天、同一客户端的 token 用量大于 0，Tokscale 会跳过对应的导入记录。对于 Factory Cloud，订阅用量（`factory-subscription`）与使用自带 API 密钥（BYOK）产生的用量分别核对。一类用量的本机记录不会导致另一类用量的导入记录被跳过。如果原始会话文件已丢失，扫描就无法识别对应的历史提交。
+
+要在不上传的情况下查看筛选后的总量，请使用自己的文件重新运行导入命令，去掉 `--offline` 并加上 `--submit --dry-run`。将剩余用量与排行榜历史记录对照。如果这部分用量不在历史记录中，请用 `tokscale login` 登录，去掉 `--dry-run` 后重新运行，即可上传并标记为 `backfill`。
 
 ### Autosubmit
 
