@@ -3106,6 +3106,7 @@ fn test_openclaw_checkpoint_snapshots_do_not_inflate_cli_aggregates_or_warm_cach
     assert_eq!(json["totalMessages"].as_i64(), Some(0));
     assert_eq!(json["totalInput"].as_i64(), Some(0));
     assert_eq!(json["totalOutput"].as_i64(), Some(0));
+    assert_eq!(json["totalReasoning"], 0);
     assert!(json["entries"].as_array().unwrap().is_empty());
 }
 
@@ -4939,19 +4940,19 @@ fn test_models_counts_codex_reasoning_once_across_groupings() {
         "client,session,model",
         "machine,model",
     ] {
-        let output = offline_cmd_with_home(tmp.path())
-            .args([
-                "--no-spinner",
-                "--offline",
-                "models",
-                "--light",
-                "-c",
-                "codex",
-                "--group-by",
-                group,
-            ])
-            .assert()
-            .success();
+        let models = |format: &str| {
+            offline_cmd_with_home(tmp.path())
+                .args(["--no-spinner", "--offline", "models", format])
+                .args(["-c", "codex", "--group-by", group])
+                .assert()
+                .success()
+        };
+        let json: serde_json::Value =
+            serde_json::from_slice(&models("--json").get_output().stdout).unwrap();
+        assert_eq!(json["totalReasoning"], 1000, "{group}");
+        assert_eq!(json["entries"][0]["reasoning"], 1000, "{group}");
+
+        let output = models("--light");
         let table = String::from_utf8_lossy(&output.get_output().stdout);
         assert!(
             table.contains("1 messages, 13,000 tokens"),
