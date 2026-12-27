@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use tokscale_core::ClientId;
 
@@ -14,7 +15,7 @@ pub struct DiagnosticPath {
 pub struct ClientDiagnostic {
     pub code: &'static str,
     pub severity: &'static str,
-    pub message: &'static str,
+    pub message: Cow<'static, str>,
     pub help: &'static str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<DiagnosticPath>,
@@ -39,6 +40,7 @@ pub fn diagnostics_for_clients_row(
     client: ClientId,
     home_dir: &Path,
     use_env_roots: bool,
+    message_count: i32,
 ) -> Vec<ClientDiagnostic> {
     match client {
         ClientId::Claude => {
@@ -48,7 +50,7 @@ pub fn diagnostics_for_clients_row(
                 diagnostics.push(ClientDiagnostic {
                     code: "claude_default_session_retention",
                     severity: "info",
-                    message: "Claude Code's cleanup period (30 days by default) can remove local session history that Tokscale reads.",
+                    message: "Claude Code's cleanup period (30 days by default) can remove local session history that Tokscale reads.".into(),
                     help: "See Session Data Retention in the Tokscale README to set a longer cleanupPeriodDays in Claude Code.",
                     paths: Vec::new(),
                 });
@@ -56,21 +58,69 @@ pub fn diagnostics_for_clients_row(
             diagnostics.push(ClientDiagnostic {
                 code: "claude_cloud_history_not_synced",
                 severity: "info",
-                message: "Claude Code cloud sessions are not fetched automatically.",
+                message: "Claude Code cloud sessions are not fetched automatically.".into(),
                 help: "Only locally available transcripts and retained Claude Desktop cache entries with recorded usage can be counted. Retained history may be incomplete; missing tokens are not inferred from conversation text.",
                 paths: Vec::new(),
             });
             diagnostics
         }
+        ClientId::Gemini if message_count > 0 => gemini_retention_diagnostic(home_dir, use_env_roots)
+            .into_iter()
+            .collect(),
         ClientId::Codex => vec![ClientDiagnostic {
             code: "codex_cloud_history_not_synced",
             severity: "info",
-            message: "Codex cloud task history is not fetched automatically.",
+            message: "Codex cloud task history is not fetched automatically.".into(),
             help: "Run tokscale codex activity for a separate account snapshot. Its token accounting may differ from local rollouts, so account-minus-local is not a cloud usage total.",
             paths: Vec::new(),
         }],
         _ => Vec::new(),
     }
+}
+
+fn gemini_retention_diagnostic(home_dir: &Path, use_env_roots: bool) -> Option<ClientDiagnostic> {
+    // Legacy session discovery can fall back to $GEMINI_CLI_HOME/tmp, but settings never do.
+    let override_home = std::env::var("GEMINI_CLI_HOME")
+        .ok()
+        .filter(|value| use_env_roots && !value.trim().is_empty());
+    let home = override_home.as_deref().map(Path::new).unwrap_or(home_dir);
+    let settings = match std::fs::read(home.join(".gemini/settings.json")) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return None,
+    };
+    let retention = gemini_retention_label(&settings)?;
+    Some(ClientDiagnostic {
+        code: "gemini_session_retention",
+        severity: "info",
+        message: format!("Gemini CLI automatic cleanup ({retention}) can delete local sessions, removing older usage from Tokscale reports.").into(),
+        help: "To keep local history, see Session Data Retention in the Tokscale README: https://github.com/junhoyeo/tokscale#session-data-retention",
+        paths: Vec::new(),
+    })
+}
+
+fn gemini_retention_label(settings: &serde_json::Value) -> Option<String> {
+    let policy = match settings.as_object()?.get("general") {
+        Some(general) => general.as_object()?.get("sessionRetention"),
+        None => None,
+    };
+    let Some(policy) = policy else {
+        return Some("v0.74.1 defaults to 30 days".into());
+    };
+    let policy = policy.as_object()?;
+    if policy.get("enabled").is_some_and(|enabled| enabled != true)
+        || policy
+            .get("maxCount")
+            .is_some_and(|count| count.as_u64().is_none_or(|n| n == 0))
+    {
+        return None;
+    }
+    let Some(age) = policy.get("maxAge") else {
+        return Some("configured retention policy".into());
+    };
+    let age = age.as_str()?;
+    let amount = age.strip_suffix(['h', 'd', 'w', 'm'])?;
+    (amount.parse::<u64>().ok()? > 0).then(|| format!("configured maxAge: {age}"))
 }
 
 pub fn diagnostics_for_empty_explicit_report(
@@ -109,7 +159,7 @@ fn claude_diagnostics(
         diagnostics.push(ClientDiagnostic {
             code: "claude_desktop_partial_history",
             severity: "warning",
-            message: CLAUDE_DESKTOP_MESSAGE,
+            message: CLAUDE_DESKTOP_MESSAGE.into(),
             help: CLAUDE_DESKTOP_HELP,
             paths: diagnostic_paths(&claude_root, desktop_paths),
         });
@@ -120,7 +170,7 @@ fn claude_diagnostics(
         diagnostics.push(ClientDiagnostic {
             code: "claude_stats_cache_not_imported",
             severity: "info",
-            message: "Claude Code stats-cache.json was detected, but Tokscale does not import aggregate cache totals as session usage.",
+            message: "Claude Code stats-cache.json was detected, but Tokscale does not import aggregate cache totals as session usage.".into(),
             help: "stats-cache.json contains aggregate /usage data without stable per-message/session attribution, so importing it would risk double counting or fabricated model/session totals.",
             paths: vec![DiagnosticPath {
                 label: "statsCache",
@@ -204,7 +254,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join(".claude");
         let has_hint = || {
-            diagnostics_for_clients_row(ClientId::Claude, dir.path(), false)
+            diagnostics_for_clients_row(ClientId::Claude, dir.path(), false, 0)
                 .iter()
                 .any(|row| row.code == "claude_default_session_retention")
         };
@@ -224,6 +274,23 @@ mod tests {
             std::fs::write(&settings, contents).unwrap();
             assert_eq!(has_hint(), expected, "{contents}");
             assert_eq!(std::fs::read_to_string(&settings).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn gemini_retention_skips_disabled_or_broken_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".gemini");
+        std::fs::create_dir(&root).unwrap();
+        let settings = root.join("settings.json");
+        let diagnostics = || diagnostics_for_clients_row(ClientId::Gemini, dir.path(), false, 1);
+        assert!(diagnostics()[0]
+            .message
+            .contains("v0.74.1 defaults to 30 days"));
+        assert!(!settings.exists());
+        for contents in [r#"{"general":{"sessionRetention":{"enabled":false}}}"#, "{"] {
+            std::fs::write(&settings, contents).unwrap();
+            assert!(diagnostics().is_empty(), "{contents}");
         }
     }
 

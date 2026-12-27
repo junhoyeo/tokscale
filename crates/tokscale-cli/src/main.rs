@@ -5314,8 +5314,13 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     }),
             );
 
-            let diagnostics =
-                client_diagnostics::diagnostics_for_clients_row(client, &home_dir, use_env_roots);
+            let message_count = parsed.counts.get(client);
+            let diagnostics = client_diagnostics::diagnostics_for_clients_row(
+                client,
+                &home_dir,
+                use_env_roots,
+                message_count,
+            );
 
             ClientRow {
                 client: client.as_str().to_string(),
@@ -5324,7 +5329,7 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                 sessions_path_exists,
                 additional_paths,
                 legacy_paths,
-                message_count: parsed.counts.get(client),
+                message_count,
                 headless_supported,
                 headless_paths,
                 headless_message_count,

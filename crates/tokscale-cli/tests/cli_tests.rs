@@ -6494,6 +6494,43 @@ fn test_clients_json_explains_cloud_coverage_without_running_providers() {
 }
 
 #[test]
+fn test_clients_gemini_retention_uses_user_settings_with_legacy_sessions() {
+    let tmp = create_empty_fixture_dir();
+    let profile = tmp.path().join("profile");
+    let chats = profile.join("tmp/project/chats");
+    fs::create_dir_all(&chats).unwrap();
+    fs::write(
+        chats.join("session-demo.jsonl"),
+        r#"{"sessionId":"demo","projectHash":"project","startTime":"2026-12-02T12:00:00Z","lastUpdated":"2026-12-02T12:01:00Z"}
+{"id":"message","type":"gemini","model":"gemini-2.5-pro","timestamp":"2026-12-02T12:01:00Z","tokens":{"input":120,"output":30,"total":150}}"#,
+    ).unwrap();
+    fs::create_dir(profile.join(".gemini")).unwrap();
+    let settings = profile.join(".gemini/settings.json");
+    let config = r#"{"general":{"sessionRetention":{"enabled":true,"maxAge":"7d"}}}"#;
+    fs::write(&settings, config).unwrap();
+
+    let mut cmd = cmd_with_home(tmp.path());
+    cmd.env("GEMINI_CLI_HOME", &profile)
+        .args(["--no-spinner", "--offline", "clients"]);
+    let terminal = cmd.assert().success();
+    let json = cmd.arg("--json").assert().success();
+    let report: serde_json::Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+    let row = report["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "gemini")
+        .unwrap();
+    assert_eq!(row["messageCount"], 1);
+    let diagnostic = &row["diagnostics"][0];
+    assert_eq!(diagnostic["severity"], "info");
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(message.contains("7d") && !message.contains("30"));
+    terminal.stdout(predicate::str::contains(message.to_owned()));
+    assert_eq!(fs::read_to_string(settings).unwrap(), config);
+}
+
+#[test]
 fn test_clients_command_explains_cloud_coverage_without_session_files() {
     let tmp = create_empty_fixture_dir();
 
