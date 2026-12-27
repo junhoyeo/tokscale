@@ -86,11 +86,7 @@ fn wide_columns(group_by: &GroupBy, inner: u16) -> Vec<(Column, u16)> {
 
     // Reserve Model and the grouping label before adding optional metrics.
     let model_min = 20;
-    let label_cost = if grouped {
-        WORKSPACE_COLUMN_BASE_WIDTH + 1
-    } else {
-        0
-    };
+    let label_cost = label.map_or(0, |_| WORKSPACE_COLUMN_BASE_WIDTH + 1);
     // Each additional column also needs a one-cell separator. Stop at the
     // first group that doesn't fit so widening never removes a visible column.
     let used = model_min + label_cost + columns.iter().map(|(_, width)| width + 1).sum::<u16>();
@@ -179,8 +175,6 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let is_narrow = app.is_narrow();
     let is_very_narrow = app.is_very_narrow();
-    let sort_field = app.sort_field;
-    let sort_direction = app.sort_direction;
     let scroll_offset = app.scroll_offset;
     let selected_index = app.selected_index;
     let group_by = app.group_by.borrow().clone();
@@ -221,21 +215,16 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let sort_indicator = |field: SortField| -> &'static str {
-        if sort_field == field {
-            match sort_direction {
+    let header = Row::new(columns.iter().map(|&(column, _)| {
+        let label = column.label(lang, app.settings.cache_metric);
+        let indicator = if column.sort_field() == Some(app.sort_field) {
+            match app.sort_direction {
                 SortDirection::Ascending => app.glyphs.sort_up,
                 SortDirection::Descending => app.glyphs.sort_down,
             }
         } else {
             ""
-        }
-    };
-
-    let sort_column = |i: usize| columns[i].0.sort_field();
-    let header = Row::new(columns.iter().map(|&(column, _)| {
-        let label = column.label(lang, app.settings.cache_metric);
-        let indicator = column.sort_field().map_or("", sort_indicator);
+        };
         Cell::from(format!("{label}{indicator}"))
     }))
     .style(
@@ -343,7 +332,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     frame.render_widget(table, inner);
     app.click_areas
-        .extend(click_areas::sort_headers(inner, &widths, sort_column));
+        .extend(click_areas::sort_headers(inner, &widths, |i| {
+            columns[i].0.sort_field()
+        }));
     app.click_areas.extend(click_areas::rows(inner, start..end));
 
     if models_len > visible_height {
@@ -365,7 +356,7 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::ui::header_budget::{assert_header_layout_fits, assert_headers_render_in_full};
+    use crate::tui::ui::header_budget::{assert_header_fits, assert_headers_render_in_full};
 
     // Full grouped layout, including separators and a 44-cell label.
     const WORKSPACE_SURPLUS_MIN_WIDTH: u16 = 193;
@@ -662,22 +653,19 @@ mod tests {
         ] {
             for inner in [WORKSPACE_SURPLUS_MIN_WIDTH - 1, WORKSPACE_SURPLUS_MIN_WIDTH] {
                 let columns = wide_columns(&group, inner);
-                let widths: Vec<_> = columns
-                    .iter()
-                    .map(|&(_, w)| Constraint::Length(w))
-                    .collect();
-                let sortable: Vec<_> = columns
-                    .iter()
-                    .map(|(c, _)| c.sort_field().is_some())
-                    .collect();
+                let table = format!("models(inner={inner},group={group:?})");
                 for lang in TuiLanguage::ALL {
-                    assert_header_layout_fits(
-                        &format!("models(inner={inner},group={group:?})"),
-                        lang,
-                        &labels(lang, cache_metric, &group, inner),
-                        &widths,
-                        &sortable,
-                    );
+                    for (column, width) in &columns {
+                        let label = column.label(lang, cache_metric);
+                        assert_header_fits(
+                            &table,
+                            label,
+                            lang,
+                            label,
+                            *width,
+                            column.sort_field().is_some(),
+                        );
+                    }
                 }
             }
         }
