@@ -609,28 +609,48 @@ pub(crate) const OPENCLAW_CLIENT_ID: &str = "openclaw";
 pub(crate) const MAX_CODEX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_CODEX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Codex thread id from a rollout filename, `rollout-<timestamp>-<uuid>.jsonl`.
+/// Codex thread id from an ordinary rollout filename, `rollout-<timestamp>-<uuid>.jsonl`.
 ///
-/// Used where a rollout's ownership comes from its location rather than its
-/// `session_meta.originator`, so the parser did not already put the thread id
-/// on its messages. Returns `None` for any other spelling rather than guessing.
+/// Used for usage attribution when ownership comes from the rollout location.
 pub(crate) fn thread_id_from_rollout_path(path: &Path) -> Option<String> {
+    let candidate = rollout_filename_ids(path)?;
+    is_rollout_uuid(candidate).then(|| candidate.to_string())
+}
+
+/// Codex thread id for index coverage, including reverted threads whose
+/// filenames append `_<rollout-uuid>` after the stable thread UUID.
+pub(crate) fn index_thread_id_from_rollout_path(path: &Path) -> Option<String> {
+    let ids = rollout_filename_ids(path)?;
+    let thread_id = if let Some((thread_id, rollout_id)) = ids.split_once('_') {
+        if !is_rollout_uuid(rollout_id) {
+            return None;
+        }
+        thread_id
+    } else {
+        ids
+    };
+    is_rollout_uuid(thread_id).then(|| thread_id.to_string())
+}
+
+fn rollout_filename_ids(path: &Path) -> Option<&str> {
     let mut stem = path.file_stem()?.to_str()?;
     if is_zst_path(path) {
         stem = Path::new(stem).file_stem()?.to_str()?;
     }
     let stem = stem.strip_prefix("rollout-")?;
-    // `2026-08-30T10-00-00-` is 20 chars; everything after is the thread id.
-    let candidate = stem.get(20..)?;
-    let is_uuid = candidate.len() == 36
+    // `2026-08-30T10-00-00-` is 20 bytes; the IDs follow.
+    stem.get(20..)
+}
+
+fn is_rollout_uuid(candidate: &str) -> bool {
+    candidate.len() == 36
         && candidate
             .bytes()
             .enumerate()
             .all(|(index, byte)| match index {
                 8 | 13 | 18 | 23 => byte == b'-',
                 _ => byte.is_ascii_hexdigit(),
-            });
-    is_uuid.then(|| candidate.to_string())
+            })
 }
 
 /// True when a `session_meta.originator` identifies OpenClaw as the client
@@ -5571,6 +5591,24 @@ mod tests {
             thread_id_from_rollout_path(compressed),
             Some("550e8400-e29b-41d4-a716-446655440000".to_string())
         );
+    }
+
+    #[test]
+    fn index_thread_id_accepts_reverted_rollouts_only_with_two_uuids() {
+        let thread = "550e8400-e29b-41d4-a716-446655440000";
+        let rollout = "550e8400-e29b-41d4-a716-446655440001";
+        for ext in ["jsonl", "jsonl.zst"] {
+            let name = format!("rollout-2026-08-30T10-00-00-{thread}_{rollout}.{ext}");
+            assert_eq!(
+                index_thread_id_from_rollout_path(Path::new(&name)).as_deref(),
+                Some(thread)
+            );
+            assert_eq!(thread_id_from_rollout_path(Path::new(&name)), None);
+        }
+        for ids in [format!("{thread}_not-a-uuid"), format!("bad_{rollout}")] {
+            let name = format!("rollout-2026-08-30T10-00-00-{ids}.jsonl");
+            assert_eq!(index_thread_id_from_rollout_path(Path::new(&name)), None);
+        }
     }
 
     #[test]

@@ -5375,7 +5375,7 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                 client: client.as_str().to_string(),
                 label,
                 codex_thread_index: (client == ClientId::Codex).then(|| {
-                    client_diagnostics::codex_thread_index(Path::new(&sessions_path), &rollout_ids)
+                    client_diagnostics::codex_thread_index(&home_dir, use_env_roots, &rollout_ids)
                 }),
                 sessions_path,
                 sessions_path_exists,

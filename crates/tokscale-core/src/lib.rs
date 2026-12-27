@@ -9168,7 +9168,7 @@ pub fn parse_local_clients_with_codex_rollouts(
                     .get(ClientId::Codex)
                     .iter()
                     .chain(openclaw_codex_rollouts.iter().copied())
-                    .filter_map(|path| sessions::codex::thread_id_from_rollout_path(path)),
+                    .filter_map(|path| sessions::codex::index_thread_id_from_rollout_path(path)),
             );
         }
         let mut rollout_messages: Vec<UnifiedMessage> = openclaw_owned_rollouts;

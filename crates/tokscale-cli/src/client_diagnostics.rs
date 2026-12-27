@@ -44,11 +44,51 @@ impl std::fmt::Display for ThreadIndexCoverage {
 }
 
 pub fn codex_thread_index(
-    sessions_path: &Path,
+    home_dir: &Path,
+    use_env_roots: bool,
     rollout_ids: &HashSet<String>,
 ) -> ThreadIndexCoverage {
-    let db = sessions_path.with_file_name("state_5.sqlite");
+    let codex_home = PathBuf::from(
+        ClientId::Codex
+            .data()
+            .root
+            .resolve_with_env_strategy(&home_dir.to_string_lossy(), use_env_roots),
+    );
+    // An explicit --home must not follow overrides outside that home.
+    let sqlite_home = if use_env_roots {
+        codex_sqlite_home(home_dir, &codex_home).unwrap_or(codex_home)
+    } else {
+        codex_home
+    };
+    let db = sqlite_home.join("state_5.sqlite");
     read_thread_index(&db, rollout_ids).unwrap_or(ThreadIndexCoverage::Unavailable)
+}
+
+fn codex_sqlite_home(home_dir: &Path, codex_home: &Path) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        sqlite_home: Option<PathBuf>,
+    }
+
+    let configured = std::fs::read_to_string(codex_home.join("config.toml"))
+        .ok()
+        .and_then(|contents| toml::from_str::<Config>(&contents).ok())
+        .and_then(|config| config.sqlite_home);
+    // Relative config paths start at CODEX_HOME; relative env paths start at cwd.
+    let (dir, base) = if let Some(dir) = configured {
+        (dir, codex_home)
+    } else {
+        let value = std::env::var("CODEX_SQLITE_HOME").ok()?;
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        (PathBuf::from(value), Path::new("."))
+    };
+    Some(match dir.strip_prefix("~") {
+        Ok(relative) => home_dir.join(relative),
+        Err(_) => base.join(dir),
+    })
 }
 
 fn read_thread_index(
@@ -260,9 +300,10 @@ mod tests {
     fn codex_index_distinguishes_unavailable_from_empty() {
         use super::ThreadIndexCoverage::{Available, Unavailable};
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("state_5.sqlite");
-        let coverage =
-            || super::codex_thread_index(&dir.path().join("sessions"), &Default::default());
+        let codex_home = dir.path().join(".codex");
+        std::fs::create_dir(&codex_home).unwrap();
+        let db = codex_home.join("state_5.sqlite");
+        let coverage = || super::codex_thread_index(dir.path(), false, &Default::default());
         assert_eq!(coverage(), Unavailable);
         assert!(!db.exists());
 
