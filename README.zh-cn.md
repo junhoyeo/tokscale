@@ -155,6 +155,7 @@
   - [日期筛选](#日期筛选)
   - [价格查询](#价格查询)
   - [社交平台命令](#社交平台命令)
+  - [导入历史用量](#导入历史用量)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE 命令](#cursor-ide-命令)
   - [Antigravity 命令](#antigravity-命令)
@@ -639,6 +640,34 @@ tokscale logout
 - `model price lookup is ambiguous across non-equivalent candidates` — 匹配到多个候选行，但它们给出的价格并不一致。
 
 要纳入被排除的用量，请在 `~/.config/tokscale/custom-pricing.json` 中添加精确匹配条目——显式的 `0` 即声明真正免费的模型——然后重新运行 `tokscale submit --dry-run`，直到不再出现警告。可用 `tokscale pricing <model-id>` 确认最终命中的是哪条条目。该文件以模型 ID 单独作为键——即警告中 `provider/model` 的 `model` 部分。
+
+### 导入历史用量
+
+换机后找不到原始会话文件时，仍可在本地预览 clawdboard 账号导出文件或 `ccusage daily --json` 报告。下面两份示例记录的是同一天的同一笔 Codex 用量。任选一份，按标注的文件名保存后运行对应命令。
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+每条命令都会将标准化的 JSON 写到标准输出。请在 `contributions[0]` 中核对日期 `date`（`2026-01-03`）、客户端 `clients[0].client`（`codex`）、用量 `totals.tokens`（120 个 token）和费用 `totals.cost`（1 美元）。加上 `--dry-run` 只显示摘要。
+
+回填前，请将自己的导出文件与排行榜历史记录对照。提交时，Tokscale 会跳过本机扫描已覆盖的同日同客户端记录。原始文件已丢失的历史提交，扫描无法识别。确认用量缺失后，用 `tokscale login` 登录，将命令中的文件名换成自己的文件，去掉 `--offline` 并加上 `--submit`。只有显式指定 `--submit` 才会上传，数据会标记为 `backfill`。
 
 ### Autosubmit
 

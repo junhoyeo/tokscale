@@ -157,6 +157,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Date Filtering](#date-filtering)
   - [Pricing Lookup](#pricing-lookup)
   - [Social](#social)
+  - [Import historical usage](#import-historical-usage)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE Commands](#cursor-ide-commands)
   - [Antigravity Commands](#antigravity-commands)
@@ -648,6 +649,34 @@ The exclusion reasons:
 - `model price lookup is ambiguous across non-equivalent candidates` — several candidate rows matched and they quote different prices.
 
 To include previously excluded usage, add an exact-match entry to `custom-pricing.json` (see [Custom Pricing Overrides](#custom-pricing-overrides)) — an explicit `0` declares a genuinely free model — then re-run `tokscale submit --dry-run` until no warnings remain. `tokscale pricing <model-id>` shows which entry matched. The file is keyed by the model ID alone — the `model` half of the `provider/model` pair shown in the warning.
+
+### Import historical usage
+
+If you switched computers and lost your session files, you can still preview a clawdboard account export or a `ccusage daily --json` report locally. The examples below show the same Codex usage in two formats. Save either example under the filename shown and run its command.
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+Each command writes normalized JSON to standard output. In `contributions[0]`, check `date` (`2026-01-03`), `clients[0].client` (`codex`), `totals.tokens` (120) and `totals.cost` ($1.00). Add `--dry-run` for a summary only.
+
+Before uploading your own export, compare it with your leaderboard history. At submission time, Tokscale skips dates already covered by a local scan for the same client. The scan cannot detect past submissions whose session files are gone. If the usage is missing, log in with `tokscale login` and rerun the command on your file without `--offline`, adding `--submit`. Only `--submit` uploads the data, marked as `backfill`.
 
 ### Autosubmit
 

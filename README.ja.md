@@ -157,6 +157,7 @@ AI支援開発の時代において、**トークンは新しいエネルギー*
   - [価格検索](#価格検索)
   - [カスタム価格オーバーライド](#カスタム価格オーバーライド)
   - [ソーシャルプラットフォームコマンド](#ソーシャルプラットフォームコマンド)
+  - [過去の使用量をインポートする](#過去の使用量をインポートする)
   - [Autosubmit](#autosubmit)
   - [Cursor IDEコマンド](#cursor-ideコマンド)
   - [Antigravity コマンド](#antigravity-コマンド)
@@ -643,6 +644,34 @@ tokscale logout
 - `model price lookup is ambiguous across non-equivalent candidates` — 複数の候補行が一致しましたが、それぞれ異なる価格を示しています。
 
 除外された使用量を含めるには、`~/.config/tokscale/custom-pricing.json` に完全一致のエントリを追加し——明示的な `0` は本物の無料モデルの宣言です——その後 `tokscale submit --dry-run` を再実行して警告がなくなることを確認してください。`tokscale pricing <model-id>` でどのエントリが一致したかを確認できます。このファイルのキーはモデル ID のみです（警告に表示される `provider/model` のうち `model` の部分）。
+
+### 過去の使用量をインポートする
+
+PC の移行後に元のセッションファイルが見つからなくても、clawdboard のアカウントからエクスポートしたデータや `ccusage daily --json` のレポートをローカルで確認できます。以下の例は同じ日の同じ Codex 使用量を表しています。どちらか一方を記載のファイル名で保存し、対応するコマンドを実行してください。
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+各コマンドは正規化した JSON を標準出力に書き出します。`contributions[0]` で日付 `date`（`2026-01-03`）、クライアント `clients[0].client`（`codex`）、使用量 `totals.tokens`（120 トークン）、費用 `totals.cost`（1 米ドル）を確認してください。`--dry-run` を付けると概要だけが表示されます。
+
+送信前に、自分のエクスポートデータをランキングの履歴と照合してください。送信時に Tokscale は、ローカルスキャンで確認できた同じ日付・同じクライアントの記録を除外します。元のファイルが失われた過去の送信分は検出できません。履歴にないことを確認したら、`tokscale login` でログインし、自分のファイルを指定して `--offline` を外し、`--submit` を付けて再実行します。`--submit` を明示した場合にのみ、データが `backfill` としてアップロードされます。
 
 ### Autosubmit
 

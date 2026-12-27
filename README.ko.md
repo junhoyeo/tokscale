@@ -155,6 +155,7 @@ AI 지원 개발 시대에 **토큰은 새로운 에너지**입니다. 토큰은
   - [가격 조회](#가격-조회)
   - [사용자 정의 가격 오버라이드](#사용자-정의-가격-오버라이드)
   - [소셜 플랫폼 명령어](#소셜-플랫폼-명령어)
+  - [과거 사용량 가져오기](#과거-사용량-가져오기)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE 명령어](#cursor-ide-명령어)
   - [Antigravity 명령어](#antigravity-명령어)
@@ -639,6 +640,34 @@ tokscale logout
 - `model price lookup is ambiguous across non-equivalent candidates` — 여러 후보 행이 일치했지만 서로 다른 가격을 제시합니다.
 
 제외된 사용량을 포함하려면 `~/.config/tokscale/custom-pricing.json`에 정확히 일치하는 항목을 추가하세요(명시적인 `0`은 실제 무료 모델의 선언입니다). 그런 다음 `tokscale submit --dry-run`을 다시 실행하여 경고가 없어졌는지 확인하세요. `tokscale pricing <model-id>`로 어떤 항목이 일치했는지 확인할 수 있습니다. 이 파일의 키는 모델 ID 단독입니다 — 경고에 표시되는 `provider/model` 중 `model` 부분만 사용하세요.
+
+### 과거 사용량 가져오기
+
+컴퓨터를 바꾼 뒤 원본 세션 파일이 없어도 clawdboard 계정에서 내보낸 데이터나 `ccusage daily --json` 보고서를 로컬에서 미리 볼 수 있습니다. 아래 두 예시는 같은 날의 동일한 Codex 사용량을 나타냅니다. 둘 중 하나를 표시된 파일 이름으로 저장하고 해당 명령을 실행하세요.
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+각 명령은 정규화된 JSON을 표준 출력으로 내보냅니다. `contributions[0]`에서 날짜 `date`(`2026-01-03`), 클라이언트 `clients[0].client`(`codex`), 사용량 `totals.tokens`(120토큰), 비용 `totals.cost`(미화 1달러)를 확인하세요. `--dry-run`을 추가하면 요약만 표시됩니다.
+
+업로드하기 전에 본인이 내보낸 데이터와 리더보드 기록을 대조하세요. 제출할 때 Tokscale은 로컬 스캔에서 확인한 날짜와 클라이언트가 모두 일치하는 기록을 제외합니다. 원본 파일이 사라진 과거 제출 내역은 스캔으로 확인할 수 없습니다. 누락된 사용량을 확인한 뒤 `tokscale login`으로 로그인하고 본인의 파일을 지정해 `--offline`을 빼고 `--submit`을 추가하여 다시 실행하세요. `--submit`을 명시한 경우에만 데이터가 `backfill`로 표시되어 업로드됩니다.
 
 ### Autosubmit
 
