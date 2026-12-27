@@ -146,7 +146,7 @@ AI 지원 개발 시대에 **토큰은 새로운 에너지**입니다. 토큰은
   - [빠른 시작](#빠른-시작)
   - [사전 요구사항](#사전-요구사항)
   - [개발 환경 설정](#개발-환경-설정)
-  - [네이티브 모듈 빌드](#네이티브-모듈-빌드)
+  - [릴리스용 CLI 빌드](#릴리스용-cli-빌드)
 - [사용법](#사용법)
   - [기본 명령어](#기본-명령어)
   - [TUI 기능](#tui-기능)
@@ -236,36 +236,24 @@ npx tokscale@latest --light
 ### 사전 요구사항
 
 - [Node.js](https://nodejs.org/) 또는 [Bun](https://bun.sh/)
-- (선택) 소스에서 네이티브 모듈을 빌드하려면 Rust 툴체인
+- 소스에서 CLI를 빌드하려면 Rust 툴체인이 필요합니다
 
 ### 개발 환경 설정
 
-로컬 개발 또는 소스에서 빌드하는 경우:
+Rust를 설치한 후 저장소를 복제하고 CLI를 빌드합니다.
 
 ```bash
-# 저장소 클론
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# Bun 설치 (아직 설치하지 않은 경우)
-curl -fsSL https://bun.sh/install | bash
-
-# 의존성 설치
-bun install
-
-# 개발 모드에서 CLI 실행
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **참고**: `bun run cli`는 로컬 개발용입니다. `bunx tokscale`로 설치하면 명령이 직접 실행됩니다. 아래 사용법 섹션은 설치된 바이너리 명령을 보여줍니다.
+### 릴리스용 CLI 빌드
 
-### 네이티브 모듈 빌드
-
-네이티브 Rust 모듈은 CLI 동작에 **필수**입니다. 병렬 파일 스캐닝과 SIMD JSON 파싱을 통해 처리 속도를 약 10배 향상시킵니다:
+저장소 루트에서 다음 명령을 실행하면 최적화된 CLI 실행 파일이 `target/release/tokscale`에 생성됩니다.
 
 ```bash
-# 네이티브 코어 빌드 (저장소 루트에서 실행)
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **참고**: `bunx tokscale@latest`로 설치하면 네이티브 바이너리가 사전 빌드되어 포함됩니다. 소스에서 빌드는 로컬 개발 시에만 필요합니다.
@@ -1187,9 +1175,9 @@ tokscale sources --json
 ### 프론트엔드 실행
 
 ```bash
-cd packages/frontend
+# 저장소 루트에서 실행
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 [http://localhost:3000](http://localhost:3000)을 열어 소셜 플랫폼에 접근하세요.
@@ -1326,17 +1314,10 @@ cargo --version
 
 ### 실행 방법
 
-[개발 환경 설정](#개발-환경-설정)을 따른 후:
+디버그 빌드 후 저장소 루트에서 `./target/debug/tokscale`을 실행하면 TUI가 열립니다. 보고서를 출력하려면 다음 명령을 실행하세요.
 
 ```bash
-# 네이티브 모듈 빌드 (선택사항이지만 권장)
-bun run build:core
-
-# 개발 모드로 실행 (TUI 실행)
-cd packages/cli && bun src/index.ts
-
-# 또는 레거시 CLI 모드 사용
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1409,46 +1390,15 @@ export DATABASE_URL=postgresql://myuser:mypass@db:5432/mydb
 <details>
 <summary>고급 개발</summary>
 
-### 프로젝트 스크립트
+### 빌드 및 테스트
 
-| 스크립트 | 설명 |
-|--------|-------------|
-| `bun run cli` | 개발 모드에서 CLI 실행 (Bun으로 TUI) |
-| `bun run build:core` | 네이티브 Rust 모듈 빌드 (릴리스) |
-| `bun run build:cli` | CLI TypeScript를 dist/로 빌드 |
-| `bun run build` | core와 CLI 모두 빌드 |
-| `bun run dev:frontend` | 프론트엔드 개발 서버 실행 |
+다음 명령은 저장소 루트에서 실행하세요. Bun 스크립트를 실행하기 전에 `bun install`로 의존성을 설치하세요. 환경 설정과 추가 검사 방법은 [기여 가이드](CONTRIBUTING.md#development-setup)를 참고하세요.
 
-**패키지별 스크립트** (패키지 디렉토리 내에서):
-- `packages/cli`: `bun run dev`, `bun run tui`
-- `packages/core`: `bun run build:debug`, `bun run test`, `bun run bench`
-
-**참고**: 이 프로젝트는 개발 시 **Bun**을 패키지 매니저로 사용합니다.
-
-### 테스트
-
-```bash
-# 네이티브 모듈 테스트 (Rust)
-cd packages/core
-bun run test:rust      # Cargo 테스트
-bun run test           # Node.js 통합 테스트
-bun run test:all       # 둘 다
-```
-
-### 네이티브 모듈 개발
-
-```bash
-cd packages/core
-
-# 디버그 모드로 빌드 (빠른 컴파일)
-bun run build:debug
-
-# 릴리스 모드로 빌드 (최적화됨)
-bun run build
-
-# Rust 벤치마크 실행
-bun run bench
-```
+- Rust 워크스페이스 테스트 실행: `cargo test --workspace --all-features`
+  macOS에서는 `--all-features`로 `apple-fm`을 빌드하려면 Xcode 26 이상이 필요합니다.
+- TypeScript 실행기를 `packages/cli/dist/`로 컴파일: `bun run build:cli`
+- 프론트엔드 개발 서버 실행: `bun run dev:frontend`
+- 프론트엔드 테스트 실행: `bun run --cwd packages/frontend test`
 
 ### 그래프 명령어 옵션
 
@@ -1508,14 +1458,12 @@ tokscale graph --output packages/frontend/public/my-data.json
 - 제로 카피 문자열 처리
 - 맵-리듀스를 통한 효율적인 병렬 집계
 
-#### 벤치마크 실행
+#### 처리 시간 측정
+
+디버그 빌드 후 저장소 루트에서 다음 명령을 실행하세요. `--benchmark`는 한 번의 처리 시간만 표시하며 전체 벤치마크 모음을 실행하지 않습니다.
 
 ```bash
-# 합성 데이터 생성
-cd packages/benchmarks && bun run generate
-
-# Rust 벤치마크 실행
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -2185,11 +2133,11 @@ Tokscale은 [LiteLLM의 가격 데이터베이스](https://github.com/BerriAI/li
 
 기여를 환영합니다! 다음 단계를 따르세요:
 
-1. 저장소 포크
+1. 저장소를 포크하고 자신의 포크를 복제한 후 저장소 루트로 이동
 2. 기능 브랜치 생성 (`git checkout -b feature/amazing-feature`)
 3. 변경 사항 작성
-4. 테스트 실행 (`cd packages/core && bun run test:all`)
-5. 변경 사항 커밋 (`git commit -m 'Add amazing feature'`)
+4. 테스트 실행 (`cargo test --workspace --all-features`)
+5. 변경 사항을 스테이징하고 커밋 (`git commit -m 'feat(cli): add a model filter'`)
 6. 브랜치에 푸시 (`git push origin feature/amazing-feature`)
 7. Pull Request 열기
 

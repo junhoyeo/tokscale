@@ -149,7 +149,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Quick Start](#quick-start)
   - [Prerequisites](#prerequisites)
   - [Development Setup](#development-setup)
-  - [Building the Native Module](#building-the-native-module)
+  - [Building the Release CLI](#building-the-release-cli)
 - [Usage](#usage)
   - [Basic Commands](#basic-commands)
   - [TUI Features](#tui-features)
@@ -239,36 +239,24 @@ On Bun-only environments (including NixOS without Node.js on `PATH`), use `bunx 
 ### Prerequisites
 
 - [Node.js](https://nodejs.org/) or [Bun](https://bun.sh/)
-- (Optional) Rust toolchain for building native module from source
+- Rust toolchain for building the CLI from source
 
 ### Development Setup
 
-For local development or building from source:
+With Rust installed, clone the repository and build the CLI:
 
 ```bash
-# Clone the repository
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# Install Bun (if not already installed)
-curl -fsSL https://bun.sh/install | bash
-
-# Install dependencies
-bun install
-
-# Run the CLI in development mode
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **Note**: `bun run cli` is for local development. When installed via `bunx tokscale`, the command runs directly. The Usage section below shows the installed binary commands.
+### Building the Release CLI
 
-### Building the Native Module
-
-The native Rust module is **required** for CLI operation. It provides ~10x faster processing through parallel file scanning and SIMD JSON parsing:
+From the repository root, build the optimized CLI binary at `target/release/tokscale`:
 
 ```bash
-# Build the native core (run from repository root)
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **Note**: Native binaries are pre-built and included when you install via `bunx tokscale@latest`. Building from source is only needed for local development.
@@ -1285,9 +1273,9 @@ The frontend provides a GitHub-style contribution graph visualization:
 ### Running the Frontend
 
 ```bash
-cd packages/frontend
+# From the repository root
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 Open [http://localhost:3000](http://localhost:3000) to access the social platform.
@@ -1436,17 +1424,10 @@ cargo --version
 
 ### How to Run
 
-After following the [Development Setup](#development-setup), you can:
+After the debug build, run `./target/debug/tokscale` from the repository root to open the TUI, or print a report:
 
 ```bash
-# Build native module (optional but recommended)
-bun run build:core
-
-# Run in development mode (launches TUI)
-cd packages/cli && bun src/index.ts
-
-# Or use legacy CLI mode
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1519,46 +1500,15 @@ Because one reusable image must emit the runtime `APP_URL` in page metadata and 
 <details>
 <summary>Advanced Development</summary>
 
-### Project Scripts
+### Build and Test
 
-| Script | Description |
-|--------|-------------|
-| `bun run cli` | Run CLI in development mode (TUI with Bun) |
-| `bun run build:core` | Build native Rust module (release) |
-| `bun run build:cli` | Build CLI TypeScript to dist/ |
-| `bun run build` | Build both core and CLI |
-| `bun run dev:frontend` | Run frontend development server |
+Run these commands from the repository root. Install dependencies with `bun install` before using the Bun scripts. See the [contributing guide](CONTRIBUTING.md#development-setup) for setup and other checks.
 
-**Package-specific scripts** (from within package directories):
-- `packages/cli`: `bun run dev`, `bun run tui`
-- `packages/core`: `bun run build:debug`, `bun run test`, `bun run bench`
-
-**Note**: This project uses **Bun** as the package manager for development.
-
-### Testing
-
-```bash
-# Test native module (Rust)
-cd packages/core
-bun run test:rust      # Cargo tests
-bun run test           # Node.js integration tests
-bun run test:all       # Both
-```
-
-### Native Module Development
-
-```bash
-cd packages/core
-
-# Build in debug mode (faster compilation)
-bun run build:debug
-
-# Build in release mode (optimized)
-bun run build
-
-# Run Rust benchmarks
-bun run bench
-```
+- Run Rust workspace tests: `cargo test --workspace --all-features`
+  On macOS, `--all-features` builds `apple-fm` and requires Xcode 26 or later.
+- Compile the TypeScript launcher to `packages/cli/dist/`: `bun run build:cli`
+- Start the frontend development server: `bun run dev:frontend`
+- Run frontend tests: `bun run --cwd packages/frontend test`
 
 ### Graph Command Options
 
@@ -1618,14 +1568,12 @@ The native module also provides ~45% memory reduction through:
 - Zero-copy string handling
 - Efficient parallel aggregation with map-reduce
 
-#### Running Benchmarks
+#### Measure Processing Time
+
+After the debug build, run this from the repository root. `--benchmark` reports processing time for a single run and does not run the full benchmark suite.
 
 ```bash
-# Generate synthetic data
-cd packages/benchmarks && bun run generate
-
-# Run Rust benchmarks
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -2327,11 +2275,11 @@ Tokscale can reconcile an older local export of wiped session transcripts back i
 
 Contributions are welcome! Please follow these steps:
 
-1. Fork the repository
+1. Fork the repository, clone your fork, and enter the repository root
 2. Create a feature branch (`git checkout -b feature/amazing-feature`)
 3. Make your changes
-4. Run tests (`cd packages/core && bun run test:all`)
-5. Commit your changes (`git commit -m 'Add amazing feature'`)
+4. Run tests (`cargo test --workspace --all-features`)
+5. Stage your changes and commit (`git commit -m 'feat(cli): add a model filter'`)
 6. Push to the branch (`git push origin feature/amazing-feature`)
 7. Open a Pull Request
 
