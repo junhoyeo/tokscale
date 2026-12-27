@@ -113,7 +113,7 @@
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin CLI" /> | [Devin CLI](https://devin.ai/) | `~/.local/share/devin/cli/sessions.db` (SQLite) |
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin Desktop" /> | [Devin Desktop](https://devin.ai/) | ACP 이벤트: macOS `~/Library/Application Support/Devin/User/acp-events/`; Linux `~/.config/Devin/User/acp-events/`; Windows `%APPDATA%\Devin\User\acp-events\` |
 | <img width="48px" src="https://github.com/augmentcode.png" alt="Augment Code" /> | [Augment Code](https://www.augmentcode.com/) (Auggie CLI) | `~/.augment/sessions/*.json` |
-| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | `hf:` 모델/`synthetic` provider 감지로 다른 소스에서 재귀속 (+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`) |
+| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | 게이트웨이를 거친 메시지는 원래 클라이언트를 유지합니다. [Octofriend](https://github.com/synthetic-lab/octofriend)는 별도의 SQLite 데이터베이스를 사용합니다. |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd`（압축 없이 기록된 경우 `session.jsonl`, 버전이 붙은 `session.v<N>.jsonl[.zstd]` 형식도 읽음, `DSH_HOME`으로 재정의 가능） |
 | <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/v2/<sessionId>/log.jsonl` 또는 `~/.fx/sessions/<sessionId>/usage-v2.json` (세션 단위 집계) |
 | <img width="48px" src="https://github.com/meta-models.png" alt="Muse Code" /> | [Muse Code](https://dev.meta.ai/docs/muse-code) | `~/.local/share/muse/sessions/**/session.jsonl` (Windows 포함 전 플랫폼 공통 XDG 경로, `subagent/<uuid>/` 하위 서브에이전트 기록 포함) |
@@ -1602,7 +1602,7 @@ AI 코딩 도구들은 크로스 플랫폼 위치에 세션 데이터를 저장�
 | Devin CLI | `~/.local/share/devin/cli/sessions.db` | `%USERPROFILE%\.local\share\devin\cli\sessions.db` | 신뢰할 수 있는 로컬 SQLite 사용량 데이터베이스 읽기 |
 | Devin Desktop | Linux: `~/.config/Devin/User/acp-events/`; macOS: `~/Library/Application Support/Devin/User/acp-events/` | `%APPDATA%\Devin\User\acp-events\` | ACP 사용량 이벤트를 파싱하고, CLI 데이터베이스가 있으면 일치하는 세션 제목을 확인 |
 | Augment Code | `~/.augment/sessions/` | `%USERPROFILE%\.augment\sessions\` | Auggie CLI 세션 JSON 스냅샷(`*.json`) 파싱; 조인 키는 최상위 `sessionId` |
-| Synthetic | 다른 소스에서 재귀속 | 다른 소스에서 재귀속 | `hf:` 모델 접두사 + `synthetic` provider 감지 |
+| Synthetic | 원래 클라이언트의 세션 파일 + `~/.local/share/octofriend/sqlite.db` | 원래 클라이언트의 세션 파일 + `%USERPROFILE%\.local\share\octofriend\sqlite.db` | 게이트웨이 기록은 원래 클라이언트를 유지하고 Octofriend 기록은 `client=synthetic`을 사용합니다. |
 | Hindsight | `$HINDSIGHT_HOME/usage/` (폴백: `~/.hindsight/usage/`) | `%HINDSIGHT_HOME%\usage\` (폴백: `%USERPROFILE%\.hindsight\usage\`) | `tokscale hindsight sync`를 통한 API 동기화; Hindsight 자체는 로컬 세션 로그를 남기지 않으므로 LLM 추적 API에서 추가 전용 JSONL 캐시로 동기화 |
 | Muse Code | `~/.local/share/muse/sessions/` | `%USERPROFILE%\.local\share\muse\sessions\` | 전 플랫폼 공통 XDG 경로; `session.jsonl`의 `model_completed` 사용량 이벤트와 `subagent/` 기록 파싱 |
 | Aside | `~/.aside/u/<account>/sessions/<session>/messages.jsonl` | `%USERPROFILE%\.aside\u\<account>\sessions\<session>\messages.jsonl` | 계정별 네이티브 브라우저 사용량; `messages.jsonl`만 읽고 artifacts, memory, passwords 제외. |
@@ -2083,9 +2083,11 @@ Codebuff(이전 Manicode)는 채팅별 JSON 파일을 저장합니다. Tokscale�
 
 ### Synthetic (synthetic.new)
 
-Synthetic은 기존 에이전트 세션을 후처리하여 재귀속합니다. `hf:` 접두사 모델 ID 또는 `synthetic` / `glhf` / `octofriend` provider를 감지하면 해당 메시지를 `synthetic` 소스로 처리합니다.
+Tokscale은 모델 ID(예: `hf:` 접두사) 또는 제공자(`synthetic`, `synthetic.new`, `glhf`, `octofriend`)를 기준으로 Synthetic 게이트웨이를 거친 메시지를 식별합니다. `client`는 메시지를 기록한 도구를 나타내며, `provider`는 로그에 기록된 서비스(예: 게이트웨이)를 나타냅니다. 스캔 대상에 Synthetic이 포함되면 Tokscale은 요금 계산을 위해 게이트웨이를 거친 메시지의 모델 ID를 정규화하고 기록된 `provider` 값을 유지합니다. 이 값이 비어 있거나 `unknown`인 경우에만 `synthetic`으로 채웁니다.
 
-또한 `~/.local/share/octofriend/sqlite.db`를 감지해 토큰 정보가 있는 레코드를 파싱합니다.
+`--client synthetic`은 게이트웨이를 거친 메시지와 `client=synthetic`인 기록을 모두 선택합니다. 후자는 Octofriend의 `~/.local/share/octofriend/sqlite.db`에서 직접 읽으며 토큰 수가 기록된 경우에만 집계합니다.
+
+예를 들어 Pi의 어시스턴트 메시지 한 건이 `model=hf:deepseek-ai/DeepSeek-V3-0324`, `provider=synthetic`이고 입력 100토큰과 출력 5토큰을 사용했다면 보고서에는 `client=pi`, `provider=synthetic`으로 표시됩니다. `--client pi`는 도구를 기준으로, `--client synthetic`은 게이트웨이를 기준으로 같은 메시지를 선택하므로 각각 105토큰이 집계됩니다. `--client pi,synthetic`으로 함께 필터링해도 한 번만 계산되어 총 105토큰입니다.
 
 ### MiMo Code
 
