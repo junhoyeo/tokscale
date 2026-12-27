@@ -90,10 +90,7 @@ impl<R: BufRead> TranscriptLines<R> {
                 self.finished = true;
                 break;
             }
-            let count = available
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(available.len(), |i| i + 1);
+            let count = memchr::memchr(b'\n', available).map_or(available.len(), |i| i + 1);
             let newline = available[count - 1] == b'\n';
             if count as u64 > self.limits.decoded_bytes.saturating_sub(self.decoded) {
                 return Err(format!(

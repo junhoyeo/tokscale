@@ -771,12 +771,40 @@ describe("planAntigravityTransition generation boundary", () => {
     const folded = count(30, 0);
     const missingToken = count(29, 0);
 
+    it("preserves a covered date shift when the overlapping day appears to change split", () => {
+      const plan = planAntigravityTransition({
+        ...baseArgs(),
+        submittedClients: new Set(FAMILY),
+        persistedVersions: fullTrioVersions(),
+        existingDays: [
+          { ...stored(split)[0], date: "2026-08-09" },
+          ...stored(folded),
+        ],
+        contributions: [
+          ...snapshot(split),
+          { ...snapshot(folded)[0], date: "2026-08-11" },
+        ],
+      });
+      expect(plan.mode).toBe("replace");
+    });
+
+    it("freezes when the folded output belongs to a different model", () => {
+      const plan = planAntigravityTransition({
+        ...baseArgs(),
+        submittedClients: new Set(FAMILY),
+        persistedVersions: fullTrioVersions(),
+        existingDays: stored(split, "another-model"),
+        contributions: snapshot(folded),
+      });
+      expect(plan.mode).toBe("freeze");
+    });
+
     it.each([
       ["unchanged split", split, split, false, "replace"],
       ["unchanged split with new extension usage", split, split, true, "replace"],
-      ["conserved total with reasoning folded into output", split, folded, false, "freeze"],
-      ["conserved total with folded reasoning and new extension usage", split, folded, true, "freeze"],
-      ["conserved total with the split restored", folded, split, false, "freeze"],
+      ["conserved total with reasoning folded into output", split, folded, false, "replace"],
+      ["conserved total with folded reasoning and new extension usage", split, folded, true, "replace"],
+      ["conserved total with the split restored", folded, split, false, "replace"],
       ["actual loss of one CLI token", split, missingToken, false, "freeze"],
       ["actual loss of one CLI token despite 105 new extension tokens", split, missingToken, true, "freeze"],
     ] as const)("%s", (_, before, after, addExtension, mode) => {

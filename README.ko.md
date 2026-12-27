@@ -68,13 +68,13 @@
 | <img width="48px" src=".github/assets/client-sakana.png" alt="Sakana Fugu" /> | [Sakana Fugu](https://sakana.ai/fugu/) | Codex를 통해 추적 — `~/.codex/sessions/` 및 `~/.codex/archived_sessions/`의 rollout (`model_provider: sakana`) |
 | <img width="48px" src=".github/assets/client-copilot.jpg" alt="Copilot" /> | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-the-github-copilot-coding-agent-in-cli) | `~/.copilot/session-store.db` (CLI 사용량 이벤트; OTEL 불필요), `~/.copilot/otel/*.jsonl` (+ `COPILOT_OTEL_FILE_EXPORTER_PATH`), `~/.copilot/data.db` |
 | <img width="48px" src=".github/assets/client-hermes.png" alt="Hermes Agent" /> | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | `$HERMES_HOME/state.db` 및 `$HERMES_HOME/profiles/*/state.db` (폴백: `~/.hermes/...`) |
-| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `$GEMINI_CLI_HOME/tmp/*/chats/*.json` (폴백: `~/.gemini/tmp/*/chats/*.json`) |
+| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/*/chats/*.{json,jsonl}` 또는 `$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*.{json,jsonl}` |
 | <img width="48px" src=".github/assets/client-cursor.jpg" alt="Cursor" /> | [Cursor IDE](https://cursor.com/) | Cursor API 사용량을 `~/.config/tokscale/cursor-cache/usage*.json`에 캐싱 (레거시 `usage*.csv` 캐시도 계속 읽음; 데스크톱 자동 로그인 또는 쿠키 붙여넣기; `~/.cursor` 아님) |
 | <img width="48px" src=".github/assets/client-amp.png" alt="Amp" /> | [Amp (AmpCode)](https://ampcode.com/) | `~/.config/tokscale/amp-cache/threads/` (`tokscale amp sync`) |
 | <img width="48px" src=".github/assets/client-codebuff.png" alt="Codebuff" /> | [Codebuff](https://codebuff.com/) | `~/.config/manicode/` (+ `manicode-dev`, `manicode-staging`; `CODEBUFF_DATA_DIR`로 오버라이드 가능) |
 | <img width="48px" src=".github/assets/client-freebuff.png" alt="Freebuff" /> | [Freebuff](https://github.com/CodebuffAI/freebuff) | Codebuff와 동일한 `~/.config/manicode/` 공유 (동일 런타임); 토큰 사용량은 트랜스크립트에서 추정 (로컬 사용량 없음; `FREEBUFF_DATA_DIR`로 오버라이드 가능) |
 | <img width="48px" src=".github/assets/client-droid.png" alt="Droid" /> | [Droid (Factory Droid)](https://factory.ai/) | `~/.factory/sessions/` |
-| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` |
+| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` 및 Pi Roam 세션 저장소 (macOS: `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`; Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite`; Windows: `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite`) |
 | <img width="48px" src="https://omp.sh/favicon-180x180.png" alt="Oh My Pi" /> | [omp (Oh My Pi)](https://github.com/can1357/oh-my-pi) | `~/.omp/agent/sessions/**/*.jsonl` |
 | <img width="48px" src=".github/assets/client-senpi.png" alt="Senpi" /> | [Senpi (OmO Native)](https://github.com/code-yeongyu/senpi) | `~/.senpi/agent/sessions/` (`SENPI_CODING_AGENT_DIR`로 오버라이드 가능) 및 `~/.omo/agent/sessions/` (OmO Native, omo-ai 5.1.0+), 그리고 각 프로젝트의 `.omo/senpi-task/children/`에 있는 태스크 하위 세션; 다른 OmO 위치는 `scanner.extraScanPaths.senpi`로 추가 |
 | <img width="48px" src="https://github.com/getkimchi.png" alt="Kimchi" /> | [Kimchi Coding](https://kimchi.dev/) | `~/.config/kimchi/harness/sessions/` (`KIMCHI_CODING_AGENT_DIR`로 오버라이드 가능) |
@@ -113,7 +113,7 @@
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin CLI" /> | [Devin CLI](https://devin.ai/) | `~/.local/share/devin/cli/sessions.db` (SQLite) |
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin Desktop" /> | [Devin Desktop](https://devin.ai/) | ACP 이벤트: macOS `~/Library/Application Support/Devin/User/acp-events/`; Linux `~/.config/Devin/User/acp-events/`; Windows `%APPDATA%\Devin\User\acp-events\` |
 | <img width="48px" src="https://github.com/augmentcode.png" alt="Augment Code" /> | [Augment Code](https://www.augmentcode.com/) (Auggie CLI) | `~/.augment/sessions/*.json` |
-| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | `hf:` 모델/`synthetic` provider 감지로 다른 소스에서 재귀속 (+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`) |
+| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | 게이트웨이를 거친 메시지는 원래 클라이언트를 유지합니다. [Octofriend](https://github.com/synthetic-lab/octofriend)는 별도의 SQLite 데이터베이스를 사용합니다. |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd`（압축 없이 기록된 경우 `session.jsonl`, 버전이 붙은 `session.v<N>.jsonl[.zstd]` 형식도 읽음, `DSH_HOME`으로 재정의 가능） |
 | <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/v2/<sessionId>/log.jsonl` 또는 `~/.fx/sessions/<sessionId>/usage-v2.json` (세션 단위 집계) |
 | <img width="48px" src="https://github.com/meta-models.png" alt="Muse Code" /> | [Muse Code](https://dev.meta.ai/docs/muse-code) | `~/.local/share/muse/sessions/**/session.jsonl` (Windows 포함 전 플랫폼 공통 XDG 경로, `subagent/<uuid>/` 하위 서브에이전트 기록 포함) |
@@ -146,7 +146,7 @@ AI 지원 개발 시대에 **토큰은 새로운 에너지**입니다. 토큰은
   - [빠른 시작](#빠른-시작)
   - [사전 요구사항](#사전-요구사항)
   - [개발 환경 설정](#개발-환경-설정)
-  - [네이티브 모듈 빌드](#네이티브-모듈-빌드)
+  - [릴리스용 CLI 빌드](#릴리스용-cli-빌드)
 - [사용법](#사용법)
   - [기본 명령어](#기본-명령어)
   - [TUI 기능](#tui-기능)
@@ -155,6 +155,8 @@ AI 지원 개발 시대에 **토큰은 새로운 에너지**입니다. 토큰은
   - [가격 조회](#가격-조회)
   - [사용자 정의 가격 오버라이드](#사용자-정의-가격-오버라이드)
   - [소셜 플랫폼 명령어](#소셜-플랫폼-명령어)
+    - [가격 정보가 부족할 때 사용량 제출](#가격-정보가-부족할-때-사용량-제출)
+  - [과거 사용량 가져오기](#과거-사용량-가져오기)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE 명령어](#cursor-ide-명령어)
   - [Antigravity 명령어](#antigravity-명령어)
@@ -236,36 +238,24 @@ npx tokscale@latest --light
 ### 사전 요구사항
 
 - [Node.js](https://nodejs.org/) 또는 [Bun](https://bun.sh/)
-- (선택) 소스에서 네이티브 모듈을 빌드하려면 Rust 툴체인
+- 소스에서 CLI를 빌드하려면 Rust 툴체인이 필요합니다
 
 ### 개발 환경 설정
 
-로컬 개발 또는 소스에서 빌드하는 경우:
+Rust를 설치한 후 저장소를 복제하고 CLI를 빌드합니다.
 
 ```bash
-# 저장소 클론
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# Bun 설치 (아직 설치하지 않은 경우)
-curl -fsSL https://bun.sh/install | bash
-
-# 의존성 설치
-bun install
-
-# 개발 모드에서 CLI 실행
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **참고**: `bun run cli`는 로컬 개발용입니다. `bunx tokscale`로 설치하면 명령이 직접 실행됩니다. 아래 사용법 섹션은 설치된 바이너리 명령을 보여줍니다.
+### 릴리스용 CLI 빌드
 
-### 네이티브 모듈 빌드
-
-네이티브 Rust 모듈은 CLI 동작에 **필수**입니다. 병렬 파일 스캐닝과 SIMD JSON 파싱을 통해 처리 속도를 약 10배 향상시킵니다:
+저장소 루트에서 다음 명령을 실행하면 최적화된 CLI 실행 파일이 `target/release/tokscale`에 생성됩니다.
 
 ```bash
-# 네이티브 코어 빌드 (저장소 루트에서 실행)
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **참고**: `bunx tokscale@latest`로 설치하면 네이티브 바이너리가 사전 빌드되어 포함됩니다. 소스에서 빌드는 로컬 개발 시에만 필요합니다.
@@ -625,20 +615,50 @@ tokscale logout
 
 <img alt="CLI Submit" src="./.github/assets/cli-submit.png" />
 
-#### 가격이 책정되지 않은 사용량은 제출에서 제외됩니다
+#### 가격 정보가 부족할 때 사용량 제출
 
-제출하기 전에 모든 메시지는 해당 메시지가 실제로 사용한 토큰 버킷(입력, 출력, 캐시 읽기, 캐시 쓰기)을 모두 커버하는 신뢰할 수 있는 가격으로 확인되어야 합니다. 가격을 확인할 수 없는 메시지는 건너뛰며 `Warning: excluded N unpriced provider/model message(s)` 경고로 보고됩니다. 알 수 없는 모델이 추측된 요금으로 제출되는 일은 없으며, 나머지 가격이 책정된 사용량은 정상적으로 제출됩니다.
+| 가격 정보 상태 | `tokscale submit` 동작 |
+| --- | --- |
+| 신뢰할 수 있는 가격표가 있지만 공급자가 비용을 보고하지 않았고 모델 가격이나 필요한 단가가 누락된 경우 | 모든 토큰을 집계하고 해당 메시지의 비용을 건당 `$0.00`로 임시 처리합니다. 해당 날짜에만 `costIsComplete: false`를 표시해 서버에 이미 기록된 일일 지출액이 더 높으면 그 금액을 유지합니다. |
+| 가격표를 전혀 사용할 수 없고 비용을 임시로 0으로 처리해야 하는 사용량이 있는 경우 | 전체 제출을 중단하고 `pricing data is unavailable for submission`을 표시합니다. |
+| 모든 기록에 공급자가 보고한 확정 비용이 있는 경우 | 가격표가 없어도 다른 제출 조건을 충족하는 기록은 공급자가 보고한 비용으로 제출합니다. |
+| 비용을 추정해야 하고 필요한 모든 단가를 명시적으로 `0`으로 설정한 경우 | 추정 비용은 `$0.00`입니다. 이 추정 때문에 해당 날짜의 비용이 불완전한 것으로 표시되지는 않습니다. 단가를 `0`으로 설정해도 공급자가 보고한 확정 비용은 바뀌지 않습니다. |
 
-제외 사유:
+예를 들어 게이트웨이를 통해 보낸 메시지가 캐시된 입력을 사용했는데 캐시 읽기 단가가 없어도 토큰은 합계에 포함됩니다. CLI는 `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` 경고와 함께 이유를 표시합니다. 가격이 확인된 다른 메시지의 비용은 그대로 유지됩니다.
 
-- `no authoritative model-to-price mapping` — 모델 ID가 LiteLLM, OpenRouter, models.dev, 사용자 지정 가격 어디에도 존재하지 않습니다.
-- `generic routing label has no authoritative model-to-price mapping` — 해당 ID는 라우팅 레이블(`auto`, `gemini-default` 등)로, 요청마다 실제 모델이 달라지므로 그대로는 거부됩니다. 실제 요금을 알고 있다면 `custom-pricing.json`에 명시적 항목을 추가하는 것이 공식적으로 지원되는 방법입니다.
-- `pricing does not cover every populated token bucket` — 가격 행을 찾았지만, 실제로 사용된 토큰(대개 캐시 읽기 또는 캐시 쓰기)에 대한 요금이 누락되었습니다.
-- `model price match does not establish the requested provider` — 모델 ID의 모델 부분만으로, 또는 공급자 접두사 추정으로 가격 행을 찾았을 뿐이어서 해당 요금이 실제 공급자의 요금이라고 확정할 수 없습니다.
-- `model price match does not exactly name the requested model` — 유사 일치로 가격 행을 찾았지만, 그 키가 실제로 사용한 모델을 정확히 가리킨다는 근거가 없습니다.
-- `model price lookup is ambiguous across non-equivalent candidates` — 여러 후보 행이 일치했지만 서로 다른 가격을 제시합니다.
+`tokscale pricing explain --json --no-spinner`로 로그에 기록된 원본 모델 ID와 결제 채널을 확인하세요. [custom-pricing.json](#사용자-정의-가격-오버라이드)의 전역 `models` 항목은 모델 ID와 정확히 일치하는 키를 사용합니다. 특정 게이트웨이에만 적용하려면 `provider_overrides`에 항목을 추가하고 `provider_id`에 전체 결제 채널 이름을, `model_id`에 원본 모델 ID를, `pricing`에 단가를 입력하세요.
 
-제외된 사용량을 포함하려면 `~/.config/tokscale/custom-pricing.json`에 정확히 일치하는 항목을 추가하세요(명시적인 `0`은 실제 무료 모델의 선언입니다). 그런 다음 `tokscale submit --dry-run`을 다시 실행하여 경고가 없어졌는지 확인하세요. `tokscale pricing <model-id>`로 어떤 항목이 일치했는지 확인할 수 있습니다. 이 파일의 키는 모델 ID 단독입니다 — 경고에 표시되는 `provider/model` 중 `model` 부분만 사용하세요.
+`tokscale pricing my-model --billing-provider gateway --source custom --no-spinner`로 일치하는 설정을 확인하세요. `tokscale submit --dry-run --no-spinner`로 경고가 사라졌는지 확인한 후 다시 제출해 일일 비용을 갱신하세요.
+
+### 과거 사용량 가져오기
+
+컴퓨터를 바꾼 뒤 원본 세션 파일이 없어도 clawdboard 계정에서 내보낸 데이터나 `ccusage daily --json` 보고서를 로컬에서 미리 볼 수 있습니다. 아래 두 예시는 같은 날의 동일한 Codex 사용량을 나타냅니다. 둘 중 하나를 표시된 파일 이름으로 저장하고 해당 명령을 실행하세요.
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+각 명령은 정규화된 JSON을 표준 출력으로 내보냅니다. `contributions[0]`에서 날짜 `date`(`2026-01-03`), 클라이언트 `clients[0].client`(`codex`), 사용량 `totals.tokens`(120토큰), 비용 `totals.cost`(미화 1달러)를 확인하세요. `--dry-run`을 추가하면 요약만 표시됩니다.
+
+Tokscale은 제출을 준비할 때 로컬 스캔에서 같은 날짜와 클라이언트의 토큰 사용량이 0보다 크면 가져온 데이터에서 해당 기록을 제외합니다. Factory Cloud의 구독 사용량(`factory-subscription`)과 자체 API 키(BYOK) 사용량은 따로 비교합니다. 한쪽의 로컬 기록 때문에 다른 쪽의 가져온 기록이 제외되지는 않습니다. 원본 세션 파일이 사라진 과거 제출 내역은 스캔으로 확인할 수 없습니다.
+
+업로드하지 않고 제외 후 합계를 확인하려면 본인의 파일을 지정하고 `--offline`을 빼고 `--submit --dry-run`을 붙여 다시 실행하세요. 남은 사용량을 리더보드 기록과 대조하세요. 해당 사용량이 기록에 없다면 `tokscale login`으로 로그인한 뒤 `--dry-run`을 빼고 다시 실행하면 `backfill`로 업로드됩니다.
 
 ### Autosubmit
 
@@ -1187,9 +1207,9 @@ tokscale sources --json
 ### 프론트엔드 실행
 
 ```bash
-cd packages/frontend
+# 저장소 루트에서 실행
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 [http://localhost:3000](http://localhost:3000)을 열어 소셜 플랫폼에 접근하세요.
@@ -1326,17 +1346,10 @@ cargo --version
 
 ### 실행 방법
 
-[개발 환경 설정](#개발-환경-설정)을 따른 후:
+디버그 빌드 후 저장소 루트에서 `./target/debug/tokscale`을 실행하면 TUI가 열립니다. 보고서를 출력하려면 다음 명령을 실행하세요.
 
 ```bash
-# 네이티브 모듈 빌드 (선택사항이지만 권장)
-bun run build:core
-
-# 개발 모드로 실행 (TUI 실행)
-cd packages/cli && bun src/index.ts
-
-# 또는 레거시 CLI 모드 사용
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1409,46 +1422,15 @@ export DATABASE_URL=postgresql://myuser:mypass@db:5432/mydb
 <details>
 <summary>고급 개발</summary>
 
-### 프로젝트 스크립트
+### 빌드 및 테스트
 
-| 스크립트 | 설명 |
-|--------|-------------|
-| `bun run cli` | 개발 모드에서 CLI 실행 (Bun으로 TUI) |
-| `bun run build:core` | 네이티브 Rust 모듈 빌드 (릴리스) |
-| `bun run build:cli` | CLI TypeScript를 dist/로 빌드 |
-| `bun run build` | core와 CLI 모두 빌드 |
-| `bun run dev:frontend` | 프론트엔드 개발 서버 실행 |
+다음 명령은 저장소 루트에서 실행하세요. Bun 스크립트를 실행하기 전에 `bun install`로 의존성을 설치하세요. 환경 설정과 추가 검사 방법은 [기여 가이드](CONTRIBUTING.md#development-setup)를 참고하세요.
 
-**패키지별 스크립트** (패키지 디렉토리 내에서):
-- `packages/cli`: `bun run dev`, `bun run tui`
-- `packages/core`: `bun run build:debug`, `bun run test`, `bun run bench`
-
-**참고**: 이 프로젝트는 개발 시 **Bun**을 패키지 매니저로 사용합니다.
-
-### 테스트
-
-```bash
-# 네이티브 모듈 테스트 (Rust)
-cd packages/core
-bun run test:rust      # Cargo 테스트
-bun run test           # Node.js 통합 테스트
-bun run test:all       # 둘 다
-```
-
-### 네이티브 모듈 개발
-
-```bash
-cd packages/core
-
-# 디버그 모드로 빌드 (빠른 컴파일)
-bun run build:debug
-
-# 릴리스 모드로 빌드 (최적화됨)
-bun run build
-
-# Rust 벤치마크 실행
-bun run bench
-```
+- Rust 워크스페이스 테스트 실행: `cargo test --workspace --all-features`
+  macOS에서는 `--all-features`로 `apple-fm`을 빌드하려면 Xcode 26 이상이 필요합니다.
+- TypeScript 실행기를 `packages/cli/dist/`로 컴파일: `bun run build:cli`
+- 프론트엔드 개발 서버 실행: `bun run dev:frontend`
+- 프론트엔드 테스트 실행: `bun run --cwd packages/frontend test`
 
 ### 그래프 명령어 옵션
 
@@ -1508,14 +1490,12 @@ tokscale graph --output packages/frontend/public/my-data.json
 - 제로 카피 문자열 처리
 - 맵-리듀스를 통한 효율적인 병렬 집계
 
-#### 벤치마크 실행
+#### 처리 시간 측정
+
+디버그 빌드 후 저장소 루트에서 다음 명령을 실행하세요. `--benchmark`는 한 번의 처리 시간만 표시하며 전체 벤치마크 모음을 실행하지 않습니다.
 
 ```bash
-# 합성 데이터 생성
-cd packages/benchmarks && bun run generate
-
-# Rust 벤치마크 실행
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -1568,6 +1548,7 @@ AI 코딩 도구들은 크로스 플랫폼 위치에 세션 데이터를 저장�
 | Cursor | API 동기화 | API 동기화 | API로 가져와 `usage*.json`으로 캐시(레거시 `usage*.csv` 캐시도 계속 읽음); 데스크톱 자동 로그인은 `state.vscdb` 인증만 읽음; 로컬 `~/.cursor` 세션 데이터는 파싱하지 않음 |
 | Droid | `~/.factory/` | `%USERPROFILE%\.factory\` | 모든 플랫폼에서 동일한 경로 |
 | Pi | `~/.pi/` | `%USERPROFILE%\.pi\` | 모든 플랫폼에서 동일한 경로 |
+| Pi Roam | `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`; Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite` | `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite` | `pi` 클라이언트로 집계 |
 | Oh My Pi | `~/.omp/` | `%USERPROFILE%\.omp\` | 모든 플랫폼에서 동일한 경로 ([Oh My Pi](https://github.com/can1357/oh-my-pi)) |
 | Kimchi Coding | `~/.config/kimchi/harness/sessions/` | `%USERPROFILE%\.config\kimchi\harness\sessions\` | `KIMCHI_CODING_AGENT_DIR` 환경변수로 오버라이드 가능; Pi 호환 JSONL 세션 |
 | Kimi CLI | `~/.kimi/` | `%USERPROFILE%\.kimi\` | 모든 플랫폼에서 동일한 경로 |
@@ -1601,7 +1582,7 @@ AI 코딩 도구들은 크로스 플랫폼 위치에 세션 데이터를 저장�
 | Devin CLI | `~/.local/share/devin/cli/sessions.db` | `%USERPROFILE%\.local\share\devin\cli\sessions.db` | 신뢰할 수 있는 로컬 SQLite 사용량 데이터베이스 읽기 |
 | Devin Desktop | Linux: `~/.config/Devin/User/acp-events/`; macOS: `~/Library/Application Support/Devin/User/acp-events/` | `%APPDATA%\Devin\User\acp-events\` | ACP 사용량 이벤트를 파싱하고, CLI 데이터베이스가 있으면 일치하는 세션 제목을 확인 |
 | Augment Code | `~/.augment/sessions/` | `%USERPROFILE%\.augment\sessions\` | Auggie CLI 세션 JSON 스냅샷(`*.json`) 파싱; 조인 키는 최상위 `sessionId` |
-| Synthetic | 다른 소스에서 재귀속 | 다른 소스에서 재귀속 | `hf:` 모델 접두사 + `synthetic` provider 감지 |
+| Synthetic | 원래 클라이언트의 세션 파일 + `~/.local/share/octofriend/sqlite.db` | 원래 클라이언트의 세션 파일 + `%USERPROFILE%\.local\share\octofriend\sqlite.db` | 게이트웨이 기록은 원래 클라이언트를 유지하고 Octofriend 기록은 `client=synthetic`을 사용합니다. |
 | Hindsight | `$HINDSIGHT_HOME/usage/` (폴백: `~/.hindsight/usage/`) | `%HINDSIGHT_HOME%\usage\` (폴백: `%USERPROFILE%\.hindsight\usage\`) | `tokscale hindsight sync`를 통한 API 동기화; Hindsight 자체는 로컬 세션 로그를 남기지 않으므로 LLM 추적 API에서 추가 전용 JSONL 캐시로 동기화 |
 | Muse Code | `~/.local/share/muse/sessions/` | `%USERPROFILE%\.local\share\muse\sessions\` | 전 플랫폼 공통 XDG 경로; `session.jsonl`의 `model_completed` 사용량 이벤트와 `subagent/` 기록 파싱 |
 | Aside | `~/.aside/u/<account>/sessions/<session>/messages.jsonl` | `%USERPROFILE%\.aside\u\<account>\sessions\<session>\messages.jsonl` | 계정별 네이티브 브라우저 사용량; `messages.jsonl`만 읽고 artifacts, memory, passwords 제외. |
@@ -1636,7 +1617,7 @@ Tokscale은 다음 위치에 설정을 저장합니다:
 | 플랫폼 | 기본값 | 설정 파일 | 비활성화 설정 | 출처 |
 |----------|---------|-------------|-------------------|--------|
 | Claude Code | **⚠️ 30일** | `~/.claude/settings.json` | `"cleanupPeriodDays": 9999999999` | [문서](https://docs.anthropic.com/en/docs/claude-code/settings) |
-| Gemini CLI | 비활성화됨 | `$GEMINI_CLI_HOME/settings.json` (폴백: `~/.gemini/settings.json`) | `"general.sessionRetention.enabled": false` | [문서](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md) |
+| Gemini CLI v0.74.1 | 자동 정리 활성화 (30일 보관) | `~/.gemini/settings.json` 또는 `$GEMINI_CLI_HOME/.gemini/settings.json` | `{"general":{"sessionRetention":{"enabled":false}}}` | [문서](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/docs/cli/session-management.md#L152-L186) |
 | Codex CLI | 비활성화됨 | N/A | 정리 기능 없음 | [#6015](https://github.com/openai/codex/issues/6015) |
 | OpenCode | 비활성화됨 | N/A | 정리 기능 없음 | [#4980](https://github.com/sst/opencode/issues/4980) |
 
@@ -1655,9 +1636,10 @@ Tokscale은 다음 위치에 설정을 저장합니다:
 
 ### Gemini CLI
 
-**기본값**: 정리 비활성화됨 (세션이 영구 보존)
+별도로 설정하지 않으면 Gemini CLI v0.74.1은 [기본적으로 30일이 지난 세션을 자동으로 삭제합니다](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settingsSchema.ts#L393-L419). `general.sessionRetention` 설정을 삭제하면 [기본 자동 정리 설정이 다시 적용될 수 있습니다](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settings.ts#L266-L298).
 
-정리를 활성화했다가 비활성화하려면 `$GEMINI_CLI_HOME/settings.json` (폴백: `~/.gemini/settings.json`)에서 제거하거나 `enabled: false`로 설정:
+Tokscale에서 사용할 로컬 기록을 보존하려면 위 표의 설정 파일에서 다른 설정은 그대로 두고 `general.sessionRetention.enabled`를 명시적으로 `false`로 설정하세요.
+
 ```json
 {
   "general": {
@@ -1668,17 +1650,7 @@ Tokscale은 다음 위치에 설정을 저장합니다:
 }
 ```
 
-또는 매우 긴 보존 기간 설정:
-```json
-{
-  "general": {
-    "sessionRetention": {
-      "enabled": true,
-      "maxAge": "9999999d"
-    }
-  }
-}
-```
+세션 기록을 많이 보관할수록 로컬 디스크 사용량이 늘어납니다.
 
 ### Codex CLI
 
@@ -1832,9 +1804,12 @@ Tokscale은 `chat` span을 토큰 집계의 출처로 취급하고, 도구 span�
 
 ### Gemini CLI
 
-위치: `$GEMINI_CLI_HOME/tmp/{projectHash}/chats/*.json` (폴백: `~/.gemini/tmp/{projectHash}/chats/*.json`)
+위치: `~/.gemini/tmp/{projectHash}/chats/*.{json,jsonl}`
 
-메시지 배열을 포함한 세션 파일:
+`GEMINI_CLI_HOME`을 설정하면 Tokscale은 `$GEMINI_CLI_HOME/.gemini/tmp`를 스캔합니다. 이 디렉터리가 없을 때만 `$GEMINI_CLI_HOME/tmp`를 사용합니다.
+
+JSONL 파일은 첫 줄에 세션 메타데이터를, 이후 각 줄에 메시지를 기록합니다. JSON 파일은 다음과 같이 `messages` 배열을 사용합니다.
+
 ```json
 {
   "sessionId": "xxx",
@@ -1932,6 +1907,8 @@ Tokscale은 `provider`, `model`, `usage` 필드가 있는 네이티브 독립 `u
 usage가 없는 레코드는 토큰 수에 더하지 않습니다. 독립 usage에 보고된 비용이 있으면 Tokscale은 이를 보존하고, 없으면 기존 가격 데이터를 사용합니다.
 
 이 동작은 Pi, Oh My Pi, Senpi, Kimchi Coding, Prime Agent의 Pi 형식 파서에 적용됩니다. Prime Agent의 독립 usage는 어시스턴트 완료 매칭에 포함되지 않습니다. 복사된 레코드는 중복 제거 식별자를 유지합니다. Kimchi는 기존 세션 범위 식별자를 유지합니다. 업그레이드 후 파서 캐시가 무효화되므로 Tokscale은 세션을 다시 읽습니다.
+
+Pi의 멀티 에이전트 앱인 Pi Roam은 JSONL을 기록하지 않습니다. 각 세션은 데이터 디렉터리(macOS: `~/Library/Application Support/Pi/`; Linux: `$XDG_DATA_HOME/pi/`, 기본값 `~/.local/share/pi/`; Windows: `%LOCALAPPDATA%\Pi\`) 아래 `pis/<pi>/workers/<session>/store.sqlite`에 SQLite 저장소를 가지며, Tokscale은 이를 같은 `pi` 클라이언트로 집계합니다. 각 서브에이전트는 자신을 시작한 세션에 연결된 별도 세션이며, 분기된 대화는 자체 응답만 더합니다. 압축, 프롬프트 캐시 갱신, 다른 도구 안에서 호출된 도구는 집계하지 않습니다. Pi Roam이 이를 요청 시각 없이 대화별 합계에만 더하기 때문입니다. `pis/<pi>/server/store.sqlite`에는 세션 이름과 폴더뿐 아니라 자격 증명도 있으므로 Tokscale은 이 파일을 열지 않으며, 따라서 이 세션에는 제목과 작업 공간이 표시되지 않습니다. `--dir`로 데이터 디렉터리 밖에서 시작한 Pi는 찾지 않습니다.
 
 ### Senpi (OmO Native)
 
@@ -2089,9 +2066,11 @@ Codebuff(이전 Manicode)는 채팅별 JSON 파일을 저장합니다. Tokscale�
 
 ### Synthetic (synthetic.new)
 
-Synthetic은 기존 에이전트 세션을 후처리하여 재귀속합니다. `hf:` 접두사 모델 ID 또는 `synthetic` / `glhf` / `octofriend` provider를 감지하면 해당 메시지를 `synthetic` 소스로 처리합니다.
+Tokscale은 모델 ID(예: `hf:` 접두사) 또는 제공자(`synthetic`, `synthetic.new`, `glhf`, `octofriend`)를 기준으로 Synthetic 게이트웨이를 거친 메시지를 식별합니다. `client`는 메시지를 기록한 도구를 나타내며, `provider`는 로그에 기록된 서비스(예: 게이트웨이)를 나타냅니다. 스캔 대상에 Synthetic이 포함되면 Tokscale은 요금 계산을 위해 게이트웨이를 거친 메시지의 모델 ID를 정규화하고 기록된 `provider` 값을 유지합니다. 이 값이 비어 있거나 `unknown`인 경우에만 `synthetic`으로 채웁니다.
 
-또한 `~/.local/share/octofriend/sqlite.db`를 감지해 토큰 정보가 있는 레코드를 파싱합니다.
+`--client synthetic`은 게이트웨이를 거친 메시지와 `client=synthetic`인 기록을 모두 선택합니다. 후자는 Octofriend의 `~/.local/share/octofriend/sqlite.db`에서 직접 읽으며 토큰 수가 기록된 경우에만 집계합니다.
+
+예를 들어 Pi의 어시스턴트 메시지 한 건이 `model=hf:deepseek-ai/DeepSeek-V3-0324`, `provider=synthetic`이고 입력 100토큰과 출력 5토큰을 사용했다면 보고서에는 `client=pi`, `provider=synthetic`으로 표시됩니다. `--client pi`는 도구를 기준으로, `--client synthetic`은 게이트웨이를 기준으로 같은 메시지를 선택하므로 각각 105토큰이 집계됩니다. `--client pi,synthetic`으로 함께 필터링해도 한 번만 계산되어 총 105토큰입니다.
 
 ### MiMo Code
 
@@ -2186,11 +2165,11 @@ Tokscale은 [LiteLLM의 가격 데이터베이스](https://github.com/BerriAI/li
 
 기여를 환영합니다! 다음 단계를 따르세요:
 
-1. 저장소 포크
+1. 저장소를 포크하고 자신의 포크를 복제한 후 저장소 루트로 이동
 2. 기능 브랜치 생성 (`git checkout -b feature/amazing-feature`)
 3. 변경 사항 작성
-4. 테스트 실행 (`cd packages/core && bun run test:all`)
-5. 변경 사항 커밋 (`git commit -m 'Add amazing feature'`)
+4. 테스트 실행 (`cargo test --workspace --all-features`)
+5. 변경 사항을 스테이징하고 커밋 (`git commit -m 'feat(cli): add a model filter'`)
 6. 브랜치에 푸시 (`git push origin feature/amazing-feature`)
 7. Pull Request 열기
 

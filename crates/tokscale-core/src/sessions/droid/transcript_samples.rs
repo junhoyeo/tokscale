@@ -33,7 +33,7 @@ pub(super) fn read_transcript_record(
                 delimited: false,
             });
         }
-        let newline = available.iter().position(|&byte| byte == b'\n');
+        let newline = memchr::memchr(b'\n', available);
         let take = newline.map_or(available.len(), |i| i + 1);
         len += take as u64;
         if len <= MAX_RECORD_BYTES {
@@ -160,7 +160,7 @@ pub(super) fn last_record_boundary(jsonl: &Path, size: u64) -> Option<u64> {
         bytes.resize((end - start) as usize, 0);
         file.seek(SeekFrom::Start(start)).ok()?;
         file.read_exact(&mut bytes).ok()?;
-        let newline = bytes.iter().rposition(|&byte| byte == b'\n');
+        let newline = memchr::memrchr(b'\n', &bytes);
         if newline.is_some() || start == 0 {
             let tail_start = newline.map_or(0, |index| index + 1);
             let boundary = start + tail_start as u64;

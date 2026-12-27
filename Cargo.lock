@@ -3461,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "tokscale-cli"
-version = "4.27.2"
+version = "4.28.0"
 dependencies = [
  "ab_glyph",
  "aes",
@@ -3485,6 +3485,7 @@ dependencies = [
  "imageproc",
  "indicatif",
  "libc",
+ "memchr",
  "predicates",
  "qrcode",
  "ratatui",
@@ -3516,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "tokscale-core"
-version = "4.27.2"
+version = "4.28.0"
 dependencies = [
  "bincode",
  "chrono",
@@ -3528,6 +3529,7 @@ dependencies = [
  "jsonschema",
  "leveldb-core",
  "libc",
+ "memchr",
  "once_cell",
  "rayon",
  "reqwest",
