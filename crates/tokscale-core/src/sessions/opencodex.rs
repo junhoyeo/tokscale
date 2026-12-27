@@ -127,10 +127,7 @@ pub(crate) fn read_bounded_line<R: BufRead>(
                     BoundedLine::Line
                 });
             }
-            let take = available
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(available.len(), |index| index + 1);
+            let take = memchr::memchr(b'\n', available).map_or(available.len(), |index| index + 1);
             if !oversized {
                 if line.len().saturating_add(take) > MAX_LEDGER_LINE_BYTES {
                     oversized = true;

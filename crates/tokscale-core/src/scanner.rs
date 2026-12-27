@@ -8725,20 +8725,32 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_all_clients_gemini_jsonl_session() {
+    #[serial]
+    fn test_scan_all_clients_gemini_cli_home_prefers_official_layout() {
+        let mut env = EnvGuard::capture(&["GEMINI_CLI_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
         let dir = TempDir::new().unwrap();
-        let home = dir.path();
-        let gemini_path = home.join(".gemini/tmp/123/chats");
-        fs::create_dir_all(&gemini_path).unwrap();
-        File::create(gemini_path.join("session-abc.jsonl")).unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        env.set("GEMINI_CLI_HOME", &profile);
+        let scan = || {
+            scan_all_clients_with_env_strategy(
+                home.to_str().unwrap(),
+                &["gemini".to_string()],
+                true,
+            )
+        };
 
-        let result = scan_all_clients_with_env_strategy(
-            home.to_str().unwrap(),
-            &["gemini".to_string()],
-            false,
+        let legacy = profile.join("tmp/123/chats/session-abc.jsonl");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        File::create(&legacy).unwrap();
+        assert_eq!(scan().get(ClientId::Gemini), &[legacy]);
+
+        setup_mock_gemini_dir(&profile);
+        assert_eq!(
+            scan().get(ClientId::Gemini),
+            &[profile.join(".gemini/tmp/123/chats/session-abc.json")]
         );
-        assert_eq!(result.get(ClientId::Gemini).len(), 1);
-        assert!(result.get(ClientId::Gemini)[0].ends_with("session-abc.jsonl"));
     }
 
     #[test]

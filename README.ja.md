@@ -68,7 +68,7 @@
 | <img width="48px" src=".github/assets/client-sakana.png" alt="Sakana Fugu" /> | [Sakana Fugu](https://sakana.ai/fugu/) | Codex 経由で追跡 — `~/.codex/sessions/` および `~/.codex/archived_sessions/` の rollout (`model_provider: sakana`) |
 | <img width="48px" src=".github/assets/client-copilot.jpg" alt="Copilot" /> | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-the-github-copilot-coding-agent-in-cli) | `~/.copilot/session-store.db`（CLI 使用イベント; OTEL 不要）、`~/.copilot/otel/*.jsonl` (+ `COPILOT_OTEL_FILE_EXPORTER_PATH`)、`~/.copilot/data.db` |
 | <img width="48px" src=".github/assets/client-hermes.png" alt="Hermes Agent" /> | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | `$HERMES_HOME/state.db` および `$HERMES_HOME/profiles/*/state.db`（フォールバック: `~/.hermes/...`） |
-| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `$GEMINI_CLI_HOME/tmp/*/chats/*.json`（フォールバック: `~/.gemini/tmp/*/chats/*.json`） |
+| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/*/chats/*.{json,jsonl}` または `$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*.{json,jsonl}` |
 | <img width="48px" src=".github/assets/client-cursor.jpg" alt="Cursor" /> | [Cursor IDE](https://cursor.com/) | Cursor API の使用量を `~/.config/tokscale/cursor-cache/usage*.json` にキャッシュ（旧形式の `usage*.csv` キャッシュも引き続き読み込み；デスクトップ自動ログインまたは Cookie 貼り付け；`~/.cursor` ではない） |
 | <img width="48px" src=".github/assets/client-amp.png" alt="Amp" /> | [Amp (AmpCode)](https://ampcode.com/) | `~/.config/tokscale/amp-cache/threads/` (`tokscale amp sync`) |
 | <img width="48px" src=".github/assets/client-codebuff.png" alt="Codebuff" /> | [Codebuff](https://codebuff.com/) | `~/.config/manicode/` (+ `manicode-dev`、`manicode-staging`; `CODEBUFF_DATA_DIR` でオーバーライド可能) |
@@ -113,7 +113,7 @@
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin CLI" /> | [Devin CLI](https://devin.ai/) | `~/.local/share/devin/cli/sessions.db`（SQLite） |
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin Desktop" /> | [Devin Desktop](https://devin.ai/) | ACP イベント：macOS `~/Library/Application Support/Devin/User/acp-events/`、Linux `~/.config/Devin/User/acp-events/`、Windows `%APPDATA%\Devin\User\acp-events\` |
 | <img width="48px" src="https://github.com/augmentcode.png" alt="Augment Code" /> | [Augment Code](https://www.augmentcode.com/)（Auggie CLI） | `~/.augment/sessions/*.json` |
-| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | `hf:`モデルや`synthetic`プロバイダを検出して他ソースから再帰属（+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`） |
+| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | ゲートウェイ経由のメッセージには元のクライアント名が残ります。[Octofriend](https://github.com/synthetic-lab/octofriend) は独立した SQLite データベースを使用します。 |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd`（非圧縮で書き出された場合は `session.jsonl`、バージョン付きの `session.v<N>.jsonl[.zstd]` 表記も読み取り、`DSH_HOME` で上書き可） |
 | <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/v2/<sessionId>/log.jsonl` または `~/.fx/sessions/<sessionId>/usage-v2.json` (セッション単位の集計) |
 | <img width="48px" src="https://github.com/meta-models.png" alt="Muse Code" /> | [Muse Code](https://dev.meta.ai/docs/muse-code) | `~/.local/share/muse/sessions/**/session.jsonl`（Windows も共通の XDG 形式パス。`subagent/<uuid>/` 配下のサブエージェント記録を含む） |
@@ -148,7 +148,7 @@ AI支援開発の時代において、**トークンは新しいエネルギー*
   - [クイックスタート](#クイックスタート)
   - [前提条件](#前提条件)
   - [開発環境セットアップ](#開発環境セットアップ)
-  - [ネイティブモジュールのビルド](#ネイティブモジュールのビルド)
+  - [リリース版 CLI のビルド](#リリース版-cli-のビルド)
 - [使用方法](#使用方法)
   - [基本コマンド](#基本コマンド)
   - [TUI機能](#tui機能)
@@ -157,6 +157,7 @@ AI支援開発の時代において、**トークンは新しいエネルギー*
   - [価格検索](#価格検索)
   - [カスタム価格オーバーライド](#カスタム価格オーバーライド)
   - [ソーシャルプラットフォームコマンド](#ソーシャルプラットフォームコマンド)
+    - [価格が不明な場合の使用量の送信](#価格が不明な場合の使用量の送信)
   - [過去の使用量をインポートする](#過去の使用量をインポートする)
   - [Autosubmit](#autosubmit)
   - [Cursor IDEコマンド](#cursor-ideコマンド)
@@ -240,36 +241,24 @@ npx tokscale@latest --light
 ### 前提条件
 
 - [Node.js](https://nodejs.org/) または [Bun](https://bun.sh/)
-- （オプション）ソースからネイティブモジュールをビルドするためのRustツールチェーン
+- ソースから CLI をビルドするには Rust ツールチェーンが必要です
 
 ### 開発環境セットアップ
 
-ローカル開発またはソースからビルドする場合：
+Rust をインストールしてから、リポジトリをクローンして CLI をビルドします。
 
 ```bash
-# リポジトリをクローン
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# Bunをインストール（まだインストールしていない場合）
-curl -fsSL https://bun.sh/install | bash
-
-# 依存関係をインストール
-bun install
-
-# 開発モードでCLIを実行
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **注**: `bun run cli`はローカル開発用です。`bunx tokscale`でインストールすると、コマンドが直接実行されます。以下の使用法セクションはインストールされたバイナリコマンドを示しています。
+### リリース版 CLI のビルド
 
-### ネイティブモジュールのビルド
-
-ネイティブRustモジュールはCLI操作に**必須**です。並列ファイルスキャンとSIMD JSON解析により約10倍高速な処理を提供します：
+リポジトリのルートで次のコマンドを実行すると、最適化された CLI が `target/release/tokscale` に生成されます。
 
 ```bash
-# ネイティブコアをビルド（リポジトリルートから実行）
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **注**: `bunx tokscale@latest`でインストールすると、ネイティブバイナリはビルド済みで含まれています。ソースからのビルドはローカル開発にのみ必要です。
@@ -630,20 +619,20 @@ tokscale logout
 
 <img alt="CLI Submit" src="./.github/assets/cli-submit.png" />
 
-#### 価格未設定の使用量は送信から除外されます
+#### 価格が不明な場合の使用量の送信
 
-送信前に、すべてのメッセージが、そのメッセージが実際に使用したトークンバケット（入力・出力・キャッシュ読み・キャッシュ書き）をすべてカバーする権威ある価格に解決されている必要があります。価格を解決できないメッセージはスキップされ、`Warning: excluded N unpriced provider/model message(s)` として報告されます。未知のモデルが推測された料金で送信されることはなく、残りの価格済み使用量は通常どおり送信されます。
+| 価格情報の状況 | `tokscale submit` の動作 |
+| --- | --- |
+| 信頼できる価格表はあるが、プロバイダーからの料金の報告がなく、モデルの価格または必要な単価がない | すべてのトークンを集計し、該当するメッセージの料金を一時的に 1 件あたり `$0.00` とします。該当日にのみ `costIsComplete: false` が付き、サーバーに記録済みのその日の支出額のほうが高ければ、その額が維持されます。 |
+| 価格表がまったく利用できず、一時的に料金をゼロとする必要がある | 送信全体を中止し、`pricing data is unavailable for submission` と表示します。 |
+| すべての記録にプロバイダーが報告した確定料金がある | 価格表がなくても、ほかの送信条件を満たす記録はその料金で送信します。 |
+| 料金を見積もる際に、必要なすべての単価に明示的に `0` を設定した | 料金を `$0.00` と見積もります。これによって当日の料金が不完全と判定されることはありません。ゼロ単価でプロバイダーの確定料金を上書きすることはありません。 |
 
-除外理由：
+たとえば、ゲートウェイ経由のメッセージでキャッシュされた入力を使い、キャッシュ読み取り単価がない場合も、トークンは合計に含まれます。CLI は `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` とその理由を表示します。料金が確定した他のメッセージの金額は変わりません。
 
-- `no authoritative model-to-price mapping` — モデル ID が LiteLLM・OpenRouter・models.dev・カスタム価格のいずれにも存在しません。
-- `generic routing label has no authoritative model-to-price mapping` — その ID はルーターラベル（`auto`、`gemini-default` など）で、リクエストごとに実際のモデルが変わるため、そのままでは拒否されます。実際のレートが分かっている場合は、`custom-pricing.json` に明示的なエントリを追加することが公式にサポートされた方法です。
-- `pricing does not cover every populated token bucket` — 価格行は見つかったものの、実際に使用されたトークンのレート（多くの場合キャッシュ読みまたはキャッシュ書き）が欠けています。
-- `model price match does not establish the requested provider` — モデル ID のモデル部分のみ、またはプロバイダー接頭辞の推測で価格行が見つかっただけで、その料金が実際のプロバイダーの料金である確証がありません。
-- `model price match does not exactly name the requested model` — 曖昧一致で価格行が見つかりましたが、そのキーが実際に使用したモデルを正確に指している保証がありません。
-- `model price lookup is ambiguous across non-equivalent candidates` — 複数の候補行が一致しましたが、それぞれ異なる価格を示しています。
+`tokscale pricing explain --json --no-spinner` でログの元のモデル ID と課金チャネルを確認します。[custom-pricing.json](#カスタム価格オーバーライド) のグローバルな `models` では、モデル ID と完全に一致するキーを使います。特定のゲートウェイだけに適用するには、`provider_overrides` に項目を追加し、`provider_id` に課金チャネルの完全な名前、`model_id` に元のモデル ID、`pricing` に単価を指定します。
 
-除外された使用量を含めるには、`~/.config/tokscale/custom-pricing.json` に完全一致のエントリを追加し——明示的な `0` は本物の無料モデルの宣言です——その後 `tokscale submit --dry-run` を再実行して警告がなくなることを確認してください。`tokscale pricing <model-id>` でどのエントリが一致したかを確認できます。このファイルのキーはモデル ID のみです（警告に表示される `provider/model` のうち `model` の部分）。
+`tokscale pricing my-model --billing-provider gateway --source custom --no-spinner` で一致する設定を確認します。`tokscale submit --dry-run --no-spinner` で警告が消えたことを確認してから再送信し、当日の料金を更新します。
 
 ### 過去の使用量をインポートする
 
@@ -1219,9 +1208,9 @@ tokscale sources --json
 ### フロントエンドの実行
 
 ```bash
-cd packages/frontend
+# リポジトリのルートで実行
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 [http://localhost:3000](http://localhost:3000)を開いてソーシャルプラットフォームにアクセスしてください。
@@ -1356,17 +1345,10 @@ cargo --version
 
 ### 実行方法
 
-[開発環境セットアップ](#開発環境セットアップ)に従った後：
+デバッグビルド後、リポジトリのルートで `./target/debug/tokscale` を実行すると TUI が起動します。レポートを表示するには次のコマンドを実行します。
 
 ```bash
-# ネイティブモジュールをビルド（オプションだが推奨）
-bun run build:core
-
-# 開発モードで実行（TUIを起動）
-cd packages/cli && bun src/index.ts
-
-# またはレガシーCLIモードを使用
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1439,46 +1421,15 @@ export DATABASE_URL=postgresql://myuser:mypass@db:5432/mydb
 <details>
 <summary>高度な開発</summary>
 
-### プロジェクトスクリプト
+### ビルドとテスト
 
-| スクリプト | 説明 |
-|--------|-------------|
-| `bun run cli` | 開発モードでCLIを実行（BunでTUI） |
-| `bun run build:core` | ネイティブRustモジュールをビルド（リリース） |
-| `bun run build:cli` | CLIのTypeScriptをdist/にビルド |
-| `bun run build` | coreとCLI両方をビルド |
-| `bun run dev:frontend` | フロントエンド開発サーバーを実行 |
+以下のコマンドはリポジトリのルートで実行します。Bun スクリプトを使う前に、`bun install` で依存関係をインストールしてください。環境構築やその他のチェックについては[コントリビューションガイド](CONTRIBUTING.md#development-setup)を参照してください。
 
-**パッケージ固有スクリプト**（パッケージディレクトリ内から）：
-- `packages/cli`: `bun run dev`、`bun run tui`
-- `packages/core`: `bun run build:debug`、`bun run test`、`bun run bench`
-
-**注**: このプロジェクトは開発時に**Bun**をパッケージマネージャーとして使用しています。
-
-### テスト
-
-```bash
-# ネイティブモジュールをテスト（Rust）
-cd packages/core
-bun run test:rust      # Cargoテスト
-bun run test           # Node.js統合テスト
-bun run test:all       # 両方
-```
-
-### ネイティブモジュール開発
-
-```bash
-cd packages/core
-
-# デバッグモードでビルド（コンパイルが速い）
-bun run build:debug
-
-# リリースモードでビルド（最適化済み）
-bun run build
-
-# Rustベンチマークを実行
-bun run bench
-```
+- Rust ワークスペースのテストを実行：`cargo test --workspace --all-features`
+  macOS では `--all-features` で `apple-fm` をビルドするため、Xcode 26 以降が必要です。
+- TypeScript ランチャーを `packages/cli/dist/` にコンパイル：`bun run build:cli`
+- フロントエンドの開発サーバーを起動：`bun run dev:frontend`
+- フロントエンドのテストを実行：`bun run --cwd packages/frontend test`
 
 ### グラフコマンドオプション
 
@@ -1538,14 +1489,12 @@ tokscale graph --output packages/frontend/public/my-data.json
 - ゼロコピー文字列処理
 - マップリデュースによる効率的な並列集計
 
-#### ベンチマークの実行
+#### 処理時間の計測
+
+デバッグビルド後、リポジトリのルートで次のコマンドを実行します。`--benchmark` は 1 回の処理時間を表示するだけで、ベンチマークスイート全体は実行しません。
 
 ```bash
-# 合成データを生成
-cd packages/benchmarks && bun run generate
-
-# Rustベンチマークを実行
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -1634,7 +1583,7 @@ AIコーディングツールはクロスプラットフォームの場所にセ
 | Devin CLI | `~/.local/share/devin/cli/sessions.db` | `%USERPROFILE%\.local\share\devin\cli\sessions.db` | 信頼できるローカル SQLite 使用量データベースを読み取る |
 | Devin Desktop | Linux: `~/.config/Devin/User/acp-events/`; macOS: `~/Library/Application Support/Devin/User/acp-events/` | `%APPDATA%\Devin\User\acp-events\` | ACP 使用量イベントを解析し、CLI データベースが存在する場合は一致するセッションタイトルを解決する |
 | Augment Code | `~/.augment/sessions/` | `%USERPROFILE%\.augment\sessions\` | Auggie CLI のセッション JSON スナップショット（`*.json`）を解析。結合キーはトップレベルの `sessionId` |
-| Synthetic | 他ソースから再帰属 | 他ソースから再帰属 | `hf:`モデル + `synthetic`プロバイダを検出 |
+| Synthetic | 元のクライアントのセッションファイル + `~/.local/share/octofriend/sqlite.db` | 元のクライアントのセッションファイル + `%USERPROFILE%\.local\share\octofriend\sqlite.db` | ゲートウェイ経由では元のクライアントを保持し、Octofriend の記録には `client=synthetic` を使用します。 |
 | Hindsight | `$HINDSIGHT_HOME/usage/`（フォールバック: `~/.hindsight/usage/`） | `%HINDSIGHT_HOME%\usage\`（フォールバック: `%USERPROFILE%\.hindsight\usage\`） | `tokscale hindsight sync` による API 同期；Hindsight 自体はローカルセッションログを保持しないため、LLM トレース API から追記専用 JSONL キャッシュに同期 |
 | Muse Code | `~/.local/share/muse/sessions/` | `%USERPROFILE%\.local\share\muse\sessions\` | 全プラットフォーム共通の XDG 形式パス。`session.jsonl` の `model_completed` 使用量イベントと `subagent/` 記録を解析 |
 | Aside | `~/.aside/u/<account>/sessions/<session>/messages.jsonl` | `%USERPROFILE%\.aside\u\<account>\sessions\<session>\messages.jsonl` | アカウント別のブラウザ使用量。`messages.jsonl` のみを読み、artifacts、memory、passwords は除外。 |
@@ -1818,9 +1767,12 @@ Tokscaleは `chat` spanをトークン集計の信頼源として扱い、ツー
 
 ### Gemini CLI
 
-場所: `$GEMINI_CLI_HOME/tmp/{projectHash}/chats/*.json`（フォールバック: `~/.gemini/tmp/{projectHash}/chats/*.json`）
+場所: `~/.gemini/tmp/{projectHash}/chats/*.{json,jsonl}`
 
-メッセージ配列を含むセッションファイル:
+`GEMINI_CLI_HOME` を設定すると、Tokscale は `$GEMINI_CLI_HOME/.gemini/tmp` をスキャンします。このディレクトリがない場合に限り、`$GEMINI_CLI_HOME/tmp` を使用します。
+
+JSONL ファイルは先頭行にセッションのメタデータ、以降の各行にメッセージを記録します。JSON ファイルでは次のように `messages` 配列を使用します。
+
 ```json
 {
   "sessionId": "xxx",
@@ -2077,9 +2029,11 @@ Codebuff（旧 Manicode）はチャットごとに JSON ファイルを書き出
 
 ### Synthetic (synthetic.new)
 
-Synthetic は他ソースのメッセージを後処理で再帰属します。`hf:`プレフィックスのモデル ID または `synthetic` / `glhf` / `octofriend` プロバイダを検出した場合、ソースを `synthetic` として扱います。
+Tokscale はモデル ID（`hf:` で始まるものなど）またはプロバイダー（`synthetic`、`synthetic.new`、`glhf`、`octofriend`）から Synthetic ゲートウェイ経由のメッセージを検出します。`client` はメッセージを記録したツールを示し、`provider` はログに記載されたサービス（ゲートウェイなど）を示します。スキャン対象に Synthetic が含まれる場合、Tokscale は料金計算のためにゲートウェイ経由のモデル ID を正規化し、記録された `provider` を保持します。空欄または `unknown` の場合に限り `synthetic` を補います。
 
-また `~/.local/share/octofriend/sqlite.db` を検出し、トークン情報を持つレコードを取り込みます。
+`--client synthetic` はゲートウェイ経由のメッセージと `client=synthetic` の記録の両方に一致します。後者は Octofriend の `~/.local/share/octofriend/sqlite.db` から直接読み取り、トークン数が記録されている場合のみ集計します。
+
+たとえば、Pi のアシスタントメッセージが `model=hf:deepseek-ai/DeepSeek-V3-0324`、`provider=synthetic` で、入力が 100 トークン、出力が 5 トークンの場合、レポートには `client=pi`、`provider=synthetic` と表示されます。`--client pi` はツールに、`--client synthetic` はゲートウェイに一致し、どちらも 105 トークンを集計します。`--client pi,synthetic` でも同じメッセージは 1 回だけ数えられ、合計は 105 トークンです。
 
 ### MiMo Code
 
@@ -2174,11 +2128,11 @@ Tokscaleは[LiteLLMの価格データベース](https://github.com/BerriAI/litel
 
 コントリビューションを歓迎します！以下の手順に従ってください：
 
-1. リポジトリをフォーク
+1. リポジトリをフォークし、自分のフォークをクローンしてリポジトリのルートに移動
 2. 機能ブランチを作成（`git checkout -b feature/amazing-feature`）
 3. 変更を加える
-4. テストを実行（`cd packages/core && bun run test:all`）
-5. 変更をコミット（`git commit -m 'Add amazing feature'`）
+4. テストを実行（`cargo test --workspace --all-features`）
+5. 変更をステージしてコミット（`git commit -m 'feat(cli): add a model filter'`）
 6. ブランチにプッシュ（`git push origin feature/amazing-feature`）
 7. プルリクエストを開く
 
