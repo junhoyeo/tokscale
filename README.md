@@ -629,8 +629,8 @@ tokscale logout
 | --- | --- |
 | A trusted catalog is available, but a message has no provider-reported cost and is missing a model price or required rate | Keeps all tokens and counts each affected message at `$0.00`. Only affected days get `costIsComplete: false`, so the server preserves any higher spend already recorded for those days. |
 | No catalog is available and some usage would need that fallback | Blocks the entire submission with `pricing data is unavailable for submission`. |
-| Every record has an authoritative provider-reported cost | Submits those costs even without a catalog. |
-| You explicitly set every required rate to `0` | Counts the usage as free. It does not make the day's cost incomplete. |
+| Every record has an authoritative provider-reported cost | Submits those costs for otherwise eligible records, even without a catalog. |
+| A message needs a cost estimate and you explicitly set every required rate to `0` | Estimates its cost at `$0.00` without making the day's cost incomplete. Zero rates do not override authoritative provider-reported costs. |
 
 For example, if a gateway message uses cached input and the cache-read rate is missing, its tokens still count. The CLI warns `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` and gives the reason. Other priced messages keep their costs.
 
