@@ -21,7 +21,9 @@ mod warp;
 use crate::tui::client_ui;
 use crate::ui_glyphs::Glyphs;
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    parser::ValueSource, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -837,11 +839,26 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
 }
 
 impl Cli {
-    fn validate_filter_placement(&self) -> Result<()> {
+    fn parse_with_filter_placement(mut matches: clap::ArgMatches) -> Result<Self> {
+        let explicit_group_by = matches.value_source("group_by") == Some(ValueSource::CommandLine);
+        let cli = Self::from_arg_matches_mut(&mut matches)?;
+        cli.validate_filter_placement(explicit_group_by)?;
+        Ok(cli)
+    }
+
+    fn validate_filter_placement(&self, explicit_group_by: bool) -> Result<()> {
         // Only the bare command reads the root filters. Subcommands parse their own.
-        if self.command.is_none() {
+        let Some(command) = &self.command else {
             return Ok(());
-        }
+        };
+        let report_has_json_option = matches!(
+            command,
+            Commands::Models { .. }
+                | Commands::Monthly { .. }
+                | Commands::Hourly { .. }
+                | Commands::Sessions { .. }
+                | Commands::TimeMetrics { .. }
+        );
 
         let misplaced: Vec<_> = [
             (!self.clients.clients.is_empty(), "-c/--client"),
@@ -852,13 +869,18 @@ impl Cli {
             (self.date.since.is_some(), "--since"),
             (self.date.until.is_some(), "--until"),
             (self.date.year.is_some(), "--year"),
+            (self.json && report_has_json_option, "--json"),
+            (
+                explicit_group_by && matches!(command, Commands::Models { .. }),
+                "--group-by",
+            ),
         ]
         .into_iter()
         .filter_map(|(set, flag)| set.then_some(flag))
         .collect();
         anyhow::ensure!(
             misplaced.is_empty(),
-            "Move {} after the subcommand or remove unsupported filters. Filters before a subcommand would be ignored.",
+            "Move {} after the subcommand or remove unsupported options. These options would otherwise be ignored.",
             misplaced.join(", ")
         );
         Ok(())
@@ -868,8 +890,7 @@ impl Cli {
 fn main() -> Result<()> {
     use std::io::IsTerminal;
 
-    let cli = Cli::parse();
-    cli.validate_filter_placement()?;
+    let cli = Cli::parse_with_filter_placement(Cli::command().get_matches())?;
     if cli.debug {
         tokscale_core::enable_codex_usage_debug();
     }
@@ -10242,14 +10263,17 @@ mod tests {
         assert!(Cli::try_parse_from(["tokscale", "--client", ""]).is_err());
     }
 
+    fn parse_with_placement<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Cli> {
+        Cli::parse_with_filter_placement(Cli::command().try_get_matches_from(args)?)
+    }
+
     #[test]
     fn global_flags_work_on_either_side_of_the_subcommand() {
         for args in [
             ["--no-spinner", "--offline", "--home", "fixture", "models"],
             ["models", "--no-spinner", "--offline", "--home", "fixture"],
         ] {
-            let cli = Cli::try_parse_from(["tokscale"].into_iter().chain(args)).unwrap();
-            cli.validate_filter_placement().unwrap();
+            let cli = parse_with_placement(["tokscale"].into_iter().chain(args)).unwrap();
             assert!(cli.no_spinner && cli.offline);
             assert_eq!(cli.home.as_deref(), Some("fixture"));
         }
@@ -10258,6 +10282,9 @@ mod tests {
     #[test]
     fn headless_source_filters_are_not_root_filters() {
         let args = [
+            "--json",
+            "--group-by",
+            "model",
             "--client",
             "codex",
             "--since",
@@ -10266,13 +10293,12 @@ mod tests {
             "--home",
             "/source",
         ];
-        let cli = Cli::try_parse_from(
+        let cli = parse_with_placement(
             ["tokscale", "--no-spinner", "headless", "codex", "--"]
                 .into_iter()
                 .chain(args),
         )
         .unwrap();
-        cli.validate_filter_placement().unwrap();
         assert!(!cli.offline);
         assert!(cli.home.is_none());
         let Some(Commands::Headless {
@@ -10286,7 +10312,7 @@ mod tests {
 
     #[test]
     fn submit_filter_placement() {
-        let before = Cli::try_parse_from([
+        let error = parse_with_placement([
             "tokscale",
             "--no-spinner",
             "--client",
@@ -10296,13 +10322,14 @@ mod tests {
             "submit",
             "--dry-run",
         ])
-        .unwrap();
-        let error = before.validate_filter_placement().unwrap_err().to_string();
+        .err()
+        .unwrap()
+        .to_string();
         assert!(error.contains("--client"));
         assert!(error.contains("--since"));
         assert!(error.contains("after the subcommand"));
 
-        let after = Cli::try_parse_from([
+        let after = parse_with_placement([
             "tokscale",
             "--no-spinner",
             "submit",
@@ -10313,7 +10340,6 @@ mod tests {
             "--dry-run",
         ])
         .unwrap();
-        after.validate_filter_placement().unwrap();
         let Some(Commands::Submit {
             clients,
             date,

@@ -10174,6 +10174,13 @@ fn rejects_filters_before_subcommands() {
         (&["--yesterday", "hourly", "--json"], "--yesterday"),
         (&["--week", "time-metrics", "--json"], "--week"),
         (&["--month", "tui"], "--month"),
+        (&["--json", "models", "-c", "codex"], "--json"),
+        (&["--json", "monthly"], "--json"),
+        (&["--json", "hourly"], "--json"),
+        (&["--json", "sessions"], "--json"),
+        (&["--json", "time-metrics"], "--json"),
+        (&["--group-by", "model", "models", "--json"], "--group-by"),
+        (&["--group-by=client,model", "models"], "--group-by"),
     ] {
         cmd_with_home(tmp.path())
             .args(["--no-spinner", "--offline"])
@@ -10202,7 +10209,7 @@ fn report_filter_placement() {
         concat!(
             r#"{"type":"turn_context","payload":{"model":"gpt-4o-mini"}}"#,
             "\n",
-            r#"{"timestamp":"2026-01-02T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":95,"output_tokens":5}}}}"#,
+            r#"{"timestamp":"2026-01-02T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"output_tokens":3000,"reasoning_output_tokens":1000}}}}"#,
         ),
     ).unwrap();
     fs::write(
@@ -10223,17 +10230,27 @@ fn report_filter_placement() {
             .success();
         serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
     };
-    for (args, expected) in [
-        (&["models", "--json"][..], 500),
-        (&["models", "--json", "-c", "codex"], 100),
-        (&["models", "--json", "--since", "2026-01-03"], 400),
-        (&["--json", "-c", "codex"], 100),
-        (&["models", "--json", "-c", "codex", "-c", "pi"], 500),
-        (&["models", "--json", "-c", "codex,pi"], 500),
+    for (args, expected, rows) in [
+        (&["models", "--json"][..], 13_400, 2),
+        (&["models", "--json", "-c", "codex"], 13_000, 1),
+        (&["models", "--json", "--since", "2026-01-03"], 400, 1),
+        (&["--json", "-c", "codex"], 13_000, 1),
+        (&["models", "--json", "-c", "codex", "-c", "pi"], 13_400, 2),
+        (&["models", "--json", "-c", "codex,pi"], 13_400, 2),
+        (&["models", "--json", "--group-by", "model"], 13_400, 1),
+        (&["--json", "--group-by", "model"], 13_400, 1),
     ] {
         let report = run(args);
+        let entries = report["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), rows, "{args:?}");
+        let reasoning: u64 = entries
+            .iter()
+            .map(|entry| entry["reasoning"].as_u64().unwrap())
+            .sum();
         assert_eq!(
-            report["totalInput"].as_u64().unwrap() + report["totalOutput"].as_u64().unwrap(),
+            report["totalInput"].as_u64().unwrap()
+                + report["totalOutput"].as_u64().unwrap()
+                + reasoning,
             expected,
             "{args:?}"
         );
@@ -10242,7 +10259,7 @@ fn report_filter_placement() {
     assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(sessions["sessions"][0]["client"], "codex");
     assert_eq!(
-        run(&["graph", "--year", "2025"])["summary"]["totalTokens"],
+        run(&["--json", "graph", "--year", "2025"])["summary"]["totalTokens"],
         0
     );
 }
