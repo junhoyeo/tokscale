@@ -23,6 +23,7 @@ apple-fm = []
 
 [dependencies]
 tokscale-core = { workspace = true }
+memchr = { workspace = true }
 
 clap = { workspace = true }
 ratatui = { workspace = true }

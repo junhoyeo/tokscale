@@ -68,13 +68,13 @@
 | <img width="48px" src=".github/assets/client-sakana.png" alt="Sakana Fugu" /> | [Sakana Fugu](https://sakana.ai/fugu/) | via Codex — rollouts in `~/.codex/sessions/` and `~/.codex/archived_sessions/` (`model_provider: sakana`) |
 | <img width="48px" src=".github/assets/client-copilot.jpg" alt="Copilot" /> | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-the-github-copilot-coding-agent-in-cli) | `~/.copilot/session-store.db` (CLI usage events; no OTEL required), `~/.copilot/otel/*.jsonl` (+ `COPILOT_OTEL_FILE_EXPORTER_PATH`), `~/.copilot/data.db` |
 | <img width="48px" src=".github/assets/client-hermes.png" alt="Hermes Agent" /> | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | `$HERMES_HOME/state.db` and `$HERMES_HOME/profiles/*/state.db` (fallback: `~/.hermes/...`) |
-| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `$GEMINI_CLI_HOME/tmp/*/chats/*.json` (fallback: `~/.gemini/tmp/*/chats/*.json`) |
+| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/*/chats/*.{json,jsonl}` or `$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*.{json,jsonl}` |
 | <img width="48px" src=".github/assets/client-cursor.jpg" alt="Cursor" /> | [Cursor IDE](https://cursor.com/) | Cursor API usage cached at `~/.config/tokscale/cursor-cache/usage*.json` (legacy `usage*.csv` caches are still read; desktop auto-login or cookie paste; not `~/.cursor`) |
 | <img width="48px" src=".github/assets/client-amp.png" alt="Amp" /> | [Amp (AmpCode)](https://ampcode.com/) | `~/.config/tokscale/amp-cache/threads/` (`tokscale amp sync`) |
 | <img width="48px" src=".github/assets/client-codebuff.png" alt="Codebuff" /> | [Codebuff](https://codebuff.com/) | `~/.config/manicode/` (+ `manicode-dev`, `manicode-staging`; override via `CODEBUFF_DATA_DIR`) |
 | <img width="48px" src=".github/assets/client-freebuff.png" alt="Freebuff" /> | [Freebuff](https://github.com/CodebuffAI/freebuff) | shares `~/.config/manicode/` with Codebuff (same runtime); token usage is estimated from the transcript (no local usage; override via `FREEBUFF_DATA_DIR`) |
 | <img width="48px" src=".github/assets/client-droid.png" alt="Droid" /> | [Droid (Factory Droid)](https://factory.ai/) | `~/.factory/sessions/` |
-| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` |
+| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` and Pi Roam session stores (macOS: `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`; Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite`; Windows: `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite`) |
 | <img width="48px" src="https://omp.sh/favicon-180x180.png" alt="Oh My Pi" /> | [omp (Oh My Pi)](https://github.com/can1357/oh-my-pi) | `~/.omp/agent/sessions/**/*.jsonl` |
 | <img width="48px" src=".github/assets/client-senpi.png" alt="Senpi" /> | [Senpi (OmO Native)](https://github.com/code-yeongyu/senpi) | `~/.senpi/agent/sessions/` (override via `SENPI_CODING_AGENT_DIR`) and `~/.omo/agent/sessions/` (OmO Native, omo-ai 5.1.0+), plus each project's task children in `.omo/senpi-task/children/`; add other OmO locations with `scanner.extraScanPaths.senpi` |
 | <img width="48px" src="https://github.com/getkimchi.png" alt="Kimchi" /> | [Kimchi Coding](https://kimchi.dev/) | `~/.config/kimchi/harness/sessions/` (override via `KIMCHI_CODING_AGENT_DIR`) |
@@ -113,7 +113,7 @@
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin CLI" /> | [Devin CLI](https://devin.ai/) | `~/.local/share/devin/cli/sessions/*/log.jsonl` (+ `meta.json`) and legacy `sessions.db` (SQLite); Windows: `%APPDATA%\devin\cli\` |
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin Desktop" /> | [Devin Desktop](https://devin.ai/) | ACP stores (`User/acp-messages/*.db` SQLite and legacy `User/acp-events/*.ndjson`): macOS `~/Library/Application Support/{Devin,devin}/User/`; Linux `~/.config/{Devin,devin}/User/`; Windows `%APPDATA%\{Devin,devin}\User\` |
 | <img width="48px" src="https://github.com/augmentcode.png" alt="Augment Code" /> | [Augment Code](https://www.augmentcode.com/) (Auggie CLI) | `~/.augment/sessions/*.json` |
-| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | Re-attributed from other sources via `hf:` model prefix or `synthetic` provider (+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`) |
+| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | Gateway traffic keeps the original client. [Octofriend](https://github.com/synthetic-lab/octofriend) has a separate SQLite database. |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd` (or `session.jsonl` when written uncompressed, plus versioned `session.v<N>.jsonl[.zstd]` spellings; override via `DSH_HOME`) |
 | <img width="48px" src="https://github.com/MiniMax-AI.png" alt="MiniMax Code" /> | [MiniMax Code](https://github.com/MiniMax-AI) | `~/.config/tokscale/headless/mcode/*.jsonl` (headless capture of `mcode exec --output-format stream-json`; override via `TOKSCALE_HEADLESS_DIR`), [optional shared runtime history](#minimax-code-runtime-history) |
 | <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/v2/<sessionId>/log.jsonl` or legacy `~/.fx/sessions/<sessionId>/usage-v2.json` (per-session aggregates) |
@@ -149,7 +149,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Quick Start](#quick-start)
   - [Prerequisites](#prerequisites)
   - [Development Setup](#development-setup)
-  - [Building the Native Module](#building-the-native-module)
+  - [Building the Release CLI](#building-the-release-cli)
 - [Usage](#usage)
   - [Basic Commands](#basic-commands)
   - [TUI Features](#tui-features)
@@ -240,36 +240,24 @@ On Bun-only environments (including NixOS without Node.js on `PATH`), use `bunx 
 ### Prerequisites
 
 - [Node.js](https://nodejs.org/) or [Bun](https://bun.sh/)
-- (Optional) Rust toolchain for building native module from source
+- Rust toolchain for building the CLI from source
 
 ### Development Setup
 
-For local development or building from source:
+With Rust installed, clone the repository and build the CLI:
 
 ```bash
-# Clone the repository
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# Install Bun (if not already installed)
-curl -fsSL https://bun.sh/install | bash
-
-# Install dependencies
-bun install
-
-# Run the CLI in development mode
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **Note**: `bun run cli` is for local development. When installed via `bunx tokscale`, the command runs directly. The Usage section below shows the installed binary commands.
+### Building the Release CLI
 
-### Building the Native Module
-
-The native Rust module is **required** for CLI operation. It provides ~10x faster processing through parallel file scanning and SIMD JSON parsing:
+From the repository root, build the optimized CLI binary at `target/release/tokscale`:
 
 ```bash
-# Build the native core (run from repository root)
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **Note**: Native binaries are pre-built and included when you install via `bunx tokscale@latest`. Building from source is only needed for local development.
@@ -1286,9 +1274,9 @@ The frontend provides a GitHub-style contribution graph visualization:
 ### Running the Frontend
 
 ```bash
-cd packages/frontend
+# From the repository root
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 Open [http://localhost:3000](http://localhost:3000) to access the social platform.
@@ -1369,11 +1357,11 @@ You can also use a shields.io-style badge for a more compact display:
 
 ### Hiding Clients or Models
 
-In **Settings > Public visibility**, select the clients or models you want to hide and click **Save visibility**. Tokscale omits their names from public profiles, model pages, explore rankings and filtered leaderboard searches. The profile's model table combines their usage in a single "Hidden by owner" row. Your submitted data, totals and rank stay the same.
+In [Settings > Visibility](https://tokscale.ai/settings?section=visibility), switch off the clients or models you want to hide and click **Save visibility**. Tokscale omits their names from public profiles, model pages, explore rankings and filtered leaderboard searches. The profile's model table combines their usage in a single "Hidden by owner" row. Your submitted data, totals and rank stay the same.
 
 ### MCP Server Visibility
 
-The CLI submits configured MCP server names, which appear on your public profile and in the public API by default. In [Settings](https://tokscale.ai/settings) under **Public visibility > MCP server names**, select **Hidden** next to specific names or **Hide all MCP server names** to cover future submissions as well. Click **Save visibility**. You can hide all names before your first submission.
+The CLI submits configured MCP server names, which appear on your public profile and in the public API by default. In [Settings > Visibility](https://tokscale.ai/settings?section=visibility), switch off specific names or turn off **Show MCP server names publicly** to hide all current and future names. Click **Save visibility**. You can hide all names before your first submission.
 
 Individual choices ignore capitalization and persist if a server disappears and returns. Hiding all names preserves those choices. These controls affect public display only. Tokscale still collects and stores the names for analysis, and the settings do not redact local exports.
 
@@ -1437,17 +1425,10 @@ cargo --version
 
 ### How to Run
 
-After following the [Development Setup](#development-setup), you can:
+After the debug build, run `./target/debug/tokscale` from the repository root to open the TUI, or print a report:
 
 ```bash
-# Build native module (optional but recommended)
-bun run build:core
-
-# Run in development mode (launches TUI)
-cd packages/cli && bun src/index.ts
-
-# Or use legacy CLI mode
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1520,46 +1501,15 @@ Because one reusable image must emit the runtime `APP_URL` in page metadata and 
 <details>
 <summary>Advanced Development</summary>
 
-### Project Scripts
+### Build and Test
 
-| Script | Description |
-|--------|-------------|
-| `bun run cli` | Run CLI in development mode (TUI with Bun) |
-| `bun run build:core` | Build native Rust module (release) |
-| `bun run build:cli` | Build CLI TypeScript to dist/ |
-| `bun run build` | Build both core and CLI |
-| `bun run dev:frontend` | Run frontend development server |
+Run these commands from the repository root. Install dependencies with `bun install` before using the Bun scripts. See the [contributing guide](CONTRIBUTING.md#development-setup) for setup and other checks.
 
-**Package-specific scripts** (from within package directories):
-- `packages/cli`: `bun run dev`, `bun run tui`
-- `packages/core`: `bun run build:debug`, `bun run test`, `bun run bench`
-
-**Note**: This project uses **Bun** as the package manager for development.
-
-### Testing
-
-```bash
-# Test native module (Rust)
-cd packages/core
-bun run test:rust      # Cargo tests
-bun run test           # Node.js integration tests
-bun run test:all       # Both
-```
-
-### Native Module Development
-
-```bash
-cd packages/core
-
-# Build in debug mode (faster compilation)
-bun run build:debug
-
-# Build in release mode (optimized)
-bun run build
-
-# Run Rust benchmarks
-bun run bench
-```
+- Run Rust workspace tests: `cargo test --workspace --all-features`
+  On macOS, `--all-features` builds `apple-fm` and requires Xcode 26 or later.
+- Compile the TypeScript launcher to `packages/cli/dist/`: `bun run build:cli`
+- Start the frontend development server: `bun run dev:frontend`
+- Run frontend tests: `bun run --cwd packages/frontend test`
 
 ### Graph Command Options
 
@@ -1619,14 +1569,12 @@ The native module also provides ~45% memory reduction through:
 - Zero-copy string handling
 - Efficient parallel aggregation with map-reduce
 
-#### Running Benchmarks
+#### Measure Processing Time
+
+After the debug build, run this from the repository root. `--benchmark` reports processing time for a single run and does not run the full benchmark suite.
 
 ```bash
-# Generate synthetic data
-cd packages/benchmarks && bun run generate
-
-# Run Rust benchmarks
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -1679,6 +1627,7 @@ AI coding tools store their session data in cross-platform locations. Most tools
 | Cursor | API sync | API sync | Data fetched from Cursor API and cached as `usage*.json` (legacy `usage*.csv` caches are still read); desktop auto-login reads auth only from `state.vscdb`; local `~/.cursor` session data is not parsed |
 | Droid | `~/.factory/` | `%USERPROFILE%\.factory\` | Same path on all platforms |
 | Pi | `~/.pi/` | `%USERPROFILE%\.pi\` | Same path on all platforms |
+| Pi Roam | `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`; Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite` | `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite` | Counts toward the `pi` client |
 | Oh My Pi | `~/.omp/` | `%USERPROFILE%\.omp\` | Same path on all platforms ([Oh My Pi](https://github.com/can1357/oh-my-pi)) |
 | Kimchi Coding | `~/.config/kimchi/harness/sessions/` | `%USERPROFILE%\.config\kimchi\harness\sessions\` | Configurable via `KIMCHI_CODING_AGENT_DIR` env var; Pi-compatible JSONL sessions |
 | Kimi CLI | `~/.kimi/` | `%USERPROFILE%\.kimi\` | Same path on all platforms |
@@ -1713,7 +1662,7 @@ AI coding tools store their session data in cross-platform locations. Most tools
 | Devin CLI | `~/.local/share/devin/cli/sessions/*/log.jsonl` (+ `meta.json`) and legacy `~/.local/share/devin/cli/sessions.db` | `%APPDATA%\devin\cli\sessions\*\log.jsonl` (+ `meta.json`) and legacy `%APPDATA%\devin\cli\sessions.db` (or `%USERPROFILE%\.local\share\devin\cli\`) | Reads authoritative local per-session JSONL logs and legacy SQLite usage databases |
 | Devin Desktop | Linux: `~/.config/{Devin,devin}/User/{acp-messages,acp-events}/` (or `$XDG_CONFIG_HOME`); macOS: `~/Library/Application Support/{Devin,devin}/User/{acp-messages,acp-events}/` | `%APPDATA%\{Devin,devin}\User\{acp-messages,acp-events}\` | Parses per-session SQLite `acp-messages/*.db` and legacy `acp-events/*.ndjson` ACP usage stores; CLI `sessions.db` and `sessions/*/meta.json` resolve matching session titles when present |
 | Augment Code | `~/.augment/sessions/` | `%USERPROFILE%\.augment\sessions\` | Parses Auggie CLI session JSON snapshots (`*.json`); join key is top-level `sessionId` |
-| Synthetic | Re-attributed from other sources | Re-attributed from other sources | Detects `hf:` model prefix + `synthetic` provider |
+| Synthetic | Original client’s session files + `~/.local/share/octofriend/sqlite.db` | Original client’s session files + `%USERPROFILE%\.local\share\octofriend\sqlite.db` | Gateway traffic keeps its original client. Octofriend records use `client=synthetic`. |
 | Cherry Studio | V2: `$XDG_CONFIG_HOME/CherryStudio/Data/Agents/.claude/projects/` (default `~/.config/CherryStudio/Data/Agents/.claude/projects/`; macOS: `~/Library/Application Support/CherryStudio/Data/Agents/.claude/projects/`); V1: `$XDG_CONFIG_HOME/CherryStudio/.claude/projects/` (default `~/.config/CherryStudio/.claude/projects/`; macOS: `~/Library/Application Support/CherryStudio/.claude/projects/`); chat ledger: `$XDG_CONFIG_HOME/CherryStudio/Data/cherrystudio.sqlite` (default `~/.config/CherryStudio/Data/cherrystudio.sqlite`; macOS: `~/Library/Application Support/CherryStudio/Data/cherrystudio.sqlite`) | V2: `%APPDATA%\CherryStudio\Data\Agents\.claude\projects\`; V1: `%APPDATA%\CherryStudio\.claude\projects\`; chat ledger: `%APPDATA%\CherryStudio\Data\cherrystudio.sqlite` | Agent / Claude Code mode transcripts; V2 wins for same-name sessions and V1 keeps untransferred history. The chat ledger supplies the chat and assistant invocations recorded in `ai_usage_record`; its Agent-mode rows stay with the transcripts so the two ledgers never double count |
 | Unsloth Studio | `$UNSLOTH_STUDIO_HOME/studio.db` (fallback: `~/.unsloth/studio/studio.db`) | `%UNSLOTH_STUDIO_HOME%\studio.db` (fallback: `%USERPROFILE%\.unsloth\studio\studio.db`) | Reads exact inference counters from internal assistant metadata and the content-free authenticated API usage table; never selects prompts or responses; excludes training metrics |
 | Hindsight | `$HINDSIGHT_HOME/usage/` (fallback: `~/.hindsight/usage/`) | `%HINDSIGHT_HOME%\usage\` (fallback: `%USERPROFILE%\.hindsight\usage\`) | API sync via `tokscale hindsight sync`; Hindsight writes no local session logs of its own, so data is synced from the LLM trace API into an append-only JSONL cache |
@@ -1751,7 +1700,7 @@ By default, some AI coding assistants automatically delete old session files. To
 | Platform | Default | Config File | Setting to Disable | Source |
 |----------|---------|-------------|-------------------|--------|
 | Claude Code | **⚠️ 30 days** | `~/.claude/settings.json` | `"cleanupPeriodDays": 9999999999` | [Docs](https://docs.anthropic.com/en/docs/claude-code/settings) |
-| Gemini CLI | Disabled | `$GEMINI_CLI_HOME/settings.json` (fallback: `~/.gemini/settings.json`) | `"general.sessionRetention.enabled": false` | [Docs](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md) |
+| Gemini CLI v0.74.1 | Cleanup enabled (30 days) | `~/.gemini/settings.json` or `$GEMINI_CLI_HOME/.gemini/settings.json` | `{"general":{"sessionRetention":{"enabled":false}}}` | [Docs](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/docs/cli/session-management.md#L152-L186) |
 | Codex CLI | Disabled | N/A | No cleanup feature | [#6015](https://github.com/openai/codex/issues/6015) |
 | OpenCode | Disabled | N/A | No cleanup feature | [#4980](https://github.com/sst/opencode/issues/4980) |
 
@@ -1770,9 +1719,10 @@ Add to `~/.claude/settings.json`:
 
 ### Gemini CLI
 
-**Default**: Cleanup disabled (sessions persist forever)
+Without an explicit setting, Gemini CLI v0.74.1 [automatically deletes sessions older than 30 days](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settingsSchema.ts#L393-L419). Removing a `general.sessionRetention` override can [restore these defaults](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settings.ts#L266-L298).
 
-If you've enabled cleanup and want to disable it, remove or set `enabled: false` in `$GEMINI_CLI_HOME/settings.json` (fallback: `~/.gemini/settings.json`):
+To keep local history for Tokscale, edit the settings file listed above. Set `general.sessionRetention.enabled` explicitly to `false`, preserving all other settings.
+
 ```json
 {
   "general": {
@@ -1783,17 +1733,7 @@ If you've enabled cleanup and want to disable it, remove or set `enabled: false`
 }
 ```
 
-Or set an extremely long retention period:
-```json
-{
-  "general": {
-    "sessionRetention": {
-      "enabled": true,
-      "maxAge": "9999999d"
-    }
-  }
-}
-```
+Keeping more session history uses more local disk space.
 
 ### Codex CLI
 
@@ -1959,9 +1899,12 @@ Tokscale treats `chat` spans as the source of truth for token accounting and ign
 
 ### Gemini CLI
 
-Location: `$GEMINI_CLI_HOME/tmp/{projectHash}/chats/*.json` (fallback: `~/.gemini/tmp/{projectHash}/chats/*.json`)
+Location: `~/.gemini/tmp/{projectHash}/chats/*.{json,jsonl}`
 
-Session files containing message arrays:
+With `GEMINI_CLI_HOME` set, Tokscale scans `$GEMINI_CLI_HOME/.gemini/tmp` and falls back to `$GEMINI_CLI_HOME/tmp` only if the first directory is missing.
+
+JSONL recordings store session metadata on the first line and messages on subsequent lines. JSON files use a `messages` array, as shown below.
+
 ```json
 {
   "sessionId": "xxx",
@@ -2073,6 +2016,8 @@ Pi also bills work that is not an assistant reply: `/compact` writes a `compacti
 Tokscale accepts any `kind` in native standalone [UsageEntry](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md#usageentry) records. Standalone usage also counts for Prime Agent without entering assistant completion matching.
 
 Copied usage records retain their deduplication identity without colliding with assistant messages. Kimchi keeps session-scoped identities. After an upgrade, Tokscale invalidates the parser cache and reads the sessions again.
+
+Pi Roam, Pi's multi-agent app, writes no JSONL. Each of its sessions has a SQLite store at `pis/<pi>/workers/<session>/store.sqlite` in its data directory (macOS: `~/Library/Application Support/Pi/`; Linux: `$XDG_DATA_HOME/pi/`, default `~/.local/share/pi/`; Windows: `%LOCALAPPDATA%\Pi\`), and Tokscale counts those stores toward the same `pi` client. Each subagent is its own session linked to the one that started it, and a forked conversation adds only its own replies. Compactions, prompt cache refreshes, and tools called from inside another tool are not counted, because Pi Roam adds them only to per-conversation totals without request times. Tokscale never opens `pis/<pi>/server/store.sqlite`, which holds credentials beside the session names and folders, so these sessions show no title or workspace. A Pi started with `--dir` outside the data directory is not found.
 
 ### Senpi (OmO Native)
 
@@ -2231,9 +2176,11 @@ Messages dedup by `<session id>:<message id>` (with a deterministic fallback) so
 
 ### Synthetic (synthetic.new)
 
-Synthetic usage is detected via post-processing of existing agent session files. Messages are re-attributed to `synthetic` when they use `hf:` model IDs or synthetic providers (`synthetic`, `glhf`, `octofriend`).
+Tokscale detects Synthetic gateway traffic by model ID (for example, the `hf:` prefix) or provider (`synthetic`, `synthetic.new`, `glhf`, or `octofriend`). `client` identifies the tool that logged the message. `provider` identifies the service named in the log, which may be the gateway. When Synthetic is included in the scan, Tokscale normalizes gateway model IDs for pricing and fills in `synthetic` only if `provider` is empty or `unknown`.
 
-Tokscale also checks Octofriend SQLite at `~/.local/share/octofriend/sqlite.db` and parses token-bearing records when available.
+`--client synthetic` matches both gateway traffic and records with `client=synthetic`. Tokscale reads the latter directly from Octofriend’s `~/.local/share/octofriend/sqlite.db` when token counts are available.
+
+For example, a Pi assistant message with `model=hf:deepseek-ai/DeepSeek-V3-0324`, `provider=synthetic`, 100 input tokens and 5 output tokens appears as `client=pi` and `provider=synthetic`. `--client pi` matches the tool and `--client synthetic` matches the gateway. Each filter counts 105 tokens, and `--client pi,synthetic` counts the same message once (105 tokens).
 
 ### MiMo Code
 
@@ -2329,11 +2276,11 @@ Tokscale can reconcile an older local export of wiped session transcripts back i
 
 Contributions are welcome! Please follow these steps:
 
-1. Fork the repository
+1. Fork the repository, clone your fork, and enter the repository root
 2. Create a feature branch (`git checkout -b feature/amazing-feature`)
 3. Make your changes
-4. Run tests (`cd packages/core && bun run test:all`)
-5. Commit your changes (`git commit -m 'Add amazing feature'`)
+4. Run tests (`cargo test --workspace --all-features`)
+5. Stage your changes and commit (`git commit -m 'feat(cli): add a model filter'`)
 6. Push to the branch (`git push origin feature/amazing-feature`)
 7. Open a Pull Request
 

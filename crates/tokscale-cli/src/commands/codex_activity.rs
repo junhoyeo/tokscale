@@ -316,7 +316,7 @@ fn read_jsonl_frame<R: BufRead>(reader: &mut R) -> std::io::Result<Option<AppSer
             };
         }
 
-        let newline = chunk.iter().position(|byte| *byte == b'\n');
+        let newline = memchr::memchr(b'\n', chunk);
         let content_len = newline.unwrap_or(chunk.len());
         if bytes.len().saturating_add(content_len) > MAX_JSONL_LINE_BYTES {
             let consumed = newline.map_or(chunk.len(), |index| index + 1);
@@ -342,7 +342,7 @@ fn discard_until_newline<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
-        if let Some(index) = chunk.iter().position(|byte| *byte == b'\n') {
+        if let Some(index) = memchr::memchr(b'\n', chunk) {
             reader.consume(index + 1);
             return Ok(());
         }
@@ -860,15 +860,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_jsonl_frames() {
-        let oversized = vec![b'x'; MAX_JSONL_LINE_BYTES + 1];
-        let mut input = oversized;
-        input.push(b'\n');
-        let mut reader = BufReader::new(input.as_slice());
+    fn rejects_oversized_jsonl_frames_and_preserves_the_next_frame() {
+        // Cross the limit before the chunk containing the newline.
+        let mut input = vec![b'x'; MAX_JSONL_LINE_BYTES + 1025];
+        input.extend_from_slice(b"\n{}\n");
+        let mut reader = BufReader::with_capacity(1024, input.as_slice());
 
         assert!(matches!(
             read_jsonl_frame(&mut reader).unwrap(),
             Some(AppServerFrame::Oversized)
+        ));
+        assert!(matches!(
+            read_jsonl_frame(&mut reader).unwrap(),
+            Some(AppServerFrame::Json(line)) if line == "{}"
         ));
     }
 }
