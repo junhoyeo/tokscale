@@ -6079,9 +6079,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
-    all_messages.extend(sessions::kiro::suppress_snapshots_covered_by_executions(
-        kiro_file_messages,
-    ));
+    let mut kiro_merged =
+        sessions::kiro::suppress_snapshots_covered_by_executions(kiro_file_messages);
+    // A snapshot can identify an execution that had no model at first parse.
+    for message in &mut kiro_merged {
+        if message.estimate_status == sessions::EstimateStatus::Unpriced {
+            apply_pricing_if_available(message, pricing);
+        }
+    }
+    all_messages.extend(kiro_merged);
 
     if let Some(db_path) = &scan_result.kiro_db {
         let mut kiro_db_messages: Vec<UnifiedMessage> = sessions::kiro::parse_kiro_sqlite(db_path)
