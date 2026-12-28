@@ -1480,6 +1480,8 @@ pub enum ClientFilter {
     #[value(name = "factory-cloud")]
     FactoryCloud,
     Sable,
+    #[value(alias = "horon-agent")]
+    Horon,
     Synthetic,
 }
 
@@ -1557,6 +1559,7 @@ impl ClientFilter {
             Self::DevinCloud => "devin-cloud",
             Self::FactoryCloud => "factory-cloud",
             Self::Sable => "sable",
+            Self::Horon => "horon",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1637,6 +1640,7 @@ impl ClientFilter {
             Self::DevinCloud => Some(ClientId::DevinCloud),
             Self::FactoryCloud => Some(ClientId::FactoryCloud),
             Self::Sable => Some(ClientId::Sable),
+            Self::Horon => Some(ClientId::Horon),
             Self::Synthetic => None,
         }
     }
@@ -1713,6 +1717,7 @@ impl ClientFilter {
             ClientId::DevinCloud => Self::DevinCloud,
             ClientId::FactoryCloud => Self::FactoryCloud,
             ClientId::Sable => Self::Sable,
+            ClientId::Horon => Self::Horon,
         }
     }
 
@@ -1725,6 +1730,9 @@ impl ClientFilter {
         // the same ClientFilter (e.g. "auggie" -> Augment).
         if s == "auggie" {
             return Some(Self::Augment);
+        }
+        if s == "horon-agent" {
+            return Some(Self::Horon);
         }
         Self::value_variants()
             .iter()
@@ -13090,6 +13098,27 @@ mod tests {
         assert_eq!(
             ClientFilter::from_client_id(tokscale_core::ClientId::Empryo),
             ClientFilter::Empryo
+        );
+    }
+
+    #[test]
+    fn client_filter_round_trips_horon() {
+        assert_eq!(
+            ClientFilter::from_filter_str("horon"),
+            Some(ClientFilter::Horon)
+        );
+        assert_eq!(
+            ClientFilter::from_filter_str("horon-agent"),
+            Some(ClientFilter::Horon)
+        );
+        assert_eq!(ClientFilter::Horon.as_filter_str(), "horon");
+        assert_eq!(
+            ClientFilter::Horon.to_client_id(),
+            Some(tokscale_core::ClientId::Horon)
+        );
+        assert_eq!(
+            ClientFilter::from_client_id(tokscale_core::ClientId::Horon),
+            ClientFilter::Horon
         );
     }
 
