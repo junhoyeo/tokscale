@@ -847,10 +847,18 @@ impl PricingService {
     }
 
     pub fn estimate_message(&self, message: &crate::UnifiedMessage) -> PricingEstimate {
-        let mut estimate = self.estimate_context(&message.pricing_context(), &message.tokens);
+        let estimate = self.estimate_before_reconciliation(message);
         if !message.has_authoritative_cost() && message.tokens.total() > 0 && !estimate.coverage {
             warn_incomplete_pricing(&message.model_id);
         }
+        estimate
+    }
+
+    pub(crate) fn estimate_before_reconciliation(
+        &self,
+        message: &crate::UnifiedMessage,
+    ) -> PricingEstimate {
+        let mut estimate = self.estimate_context(&message.pricing_context(), &message.tokens);
         if message.client == "zed"
             && message
                 .provider_id
