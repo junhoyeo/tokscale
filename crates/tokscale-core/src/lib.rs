@@ -8650,6 +8650,15 @@ fn parse_local_unified_messages_deferred_resolved(
 /// A local client scan without a verified subscription scope; Factory
 /// analytics remain independent of the subscription lane.
 pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages, String> {
+    parse_local_clients_with_codex_rollouts(options, None)
+}
+
+/// Optionally collect local rollout IDs from the same scan, including files
+/// with no usage messages. These IDs never participate in usage accounting.
+pub fn parse_local_clients_with_codex_rollouts(
+    options: LocalParseOptions,
+    rollout_ids: Option<&mut HashSet<String>>,
+) -> Result<ParsedMessages, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -9120,6 +9129,17 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
                 }
                 sessions::openclaw::OpenClawJsonlKind::CodexHomeOther => {}
             }
+        }
+        // The scanner gives OpenClaw exclusive ownership of rollouts in its
+        // agents tree. They still confirm local coverage of a shared index.
+        if let Some(ids) = rollout_ids {
+            ids.extend(
+                scan_result
+                    .get(ClientId::Codex)
+                    .iter()
+                    .chain(openclaw_codex_rollouts.iter().copied())
+                    .filter_map(|path| sessions::codex::index_thread_id_from_rollout_path(path)),
+            );
         }
         let mut rollout_messages: Vec<UnifiedMessage> = openclaw_owned_rollouts;
         let location_rollouts: Vec<(

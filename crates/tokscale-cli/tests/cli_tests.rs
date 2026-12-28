@@ -1124,6 +1124,7 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("CODEX_SQLITE_HOME")
         .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("COPILOT_HOME")
@@ -1177,6 +1178,7 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("CODEX_SQLITE_HOME")
         .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("COPILOT_HOME")
@@ -6424,6 +6426,145 @@ fn test_clients_command_includes_claude_transcripts_text() {
         .assert()
         .success()
         .stdout(predicate::str::contains(expected));
+}
+
+#[test]
+fn test_clients_codex_thread_index_matches_rollout_copies_once() {
+    let tmp = create_empty_fixture_dir();
+    // This CODEX_HOME routes both copies to OpenClaw for usage accounting.
+    let root = tmp.path().join(".openclaw/agents/main/agent/codex-home");
+    let a = "550e8400-e29b-41d4-a716-446655440000";
+    let b = "550e8400-e29b-41d4-a716-446655440001";
+    for folder in ["sessions", "archived_sessions"] {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("rollout-2026-08-30T10-00-00-{a}.jsonl")),
+            "",
+        )
+        .unwrap();
+    }
+    let db = root.join("state_5.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, thread_source TEXT,
+                              title TEXT, tokens_used INTEGER)",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads VALUES (?1, 'cli', NULL, 'private-title', 999999),
+                                    (?2, 'subagent', 'subagent', 'private-title', 999999)",
+        [a, b],
+    )
+    .unwrap();
+    drop(conn);
+    let before = fs::read(&db).unwrap();
+    let mut permissions = fs::metadata(&db).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&db, permissions).unwrap();
+
+    for json in [true, false] {
+        let mut cmd = cmd_with_home(tmp.path());
+        cmd.env("CODEX_HOME", &root)
+            .args(["--no-spinner", "--offline", "clients"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for secret in [a, b, "private-title", "999999", "state_5.sqlite"] {
+            assert!(!stdout.contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        }
+        if json {
+            let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let codex = result["clients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["client"] == "codex")
+                .unwrap();
+            assert_eq!(codex["messageCount"], 0);
+            assert_eq!(
+                codex["codexThreadIndex"],
+                serde_json::json!({
+                    "status": "available", "indexed": 2, "matched": 1, "unconfirmed": 1
+                })
+            );
+        } else {
+            assert!(stdout.contains("2 indexed, 1 matched, 1 unconfirmed"));
+        }
+    }
+    assert_eq!(fs::read(db).unwrap(), before);
+}
+
+#[test]
+fn test_clients_codex_thread_index_uses_relocated_sqlite_home() {
+    let tmp = create_empty_fixture_dir();
+    let explicit_home = tmp.path().join("custom-home");
+    let root = explicit_home.join(".codex");
+    let sessions = root.join("sessions/2026/08/30");
+    let env_index = tmp.path().join("env-index");
+    let config_index = root.join("config-index");
+    let thread = "550e8400-e29b-41d4-a716-446655440000";
+    let rollout = "550e8400-e29b-41d4-a716-446655440001";
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join(format!(
+            "rollout-2026-08-30T10-00-00-{thread}_{rollout}.jsonl.zst"
+        )),
+        zstd::encode_all(&b""[..], 0).unwrap(),
+    )
+    .unwrap();
+
+    for (dir, ids) in [
+        (&root, &[][..]),
+        (&env_index, &[thread][..]),
+        (&config_index, &[thread, rollout][..]),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("state_5.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY)")
+            .unwrap();
+        for &id in ids {
+            conn.execute("INSERT INTO threads VALUES (?1)", [id])
+                .unwrap();
+        }
+    }
+
+    let assert_coverage = |args: &[&str], indexed, matched, unconfirmed| {
+        let output = cmd_with_home(tmp.path())
+            .env("CODEX_HOME", &root)
+            .env("CODEX_SQLITE_HOME", &env_index)
+            .args(args)
+            .args(["--no-spinner", "--offline", "clients", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let codex = result["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["client"] == "codex")
+            .unwrap();
+        assert_eq!(
+            codex["codexThreadIndex"],
+            serde_json::json!({
+                "status": "available", "indexed": indexed, "matched": matched,
+                "unconfirmed": unconfirmed
+            })
+        );
+    };
+    assert_coverage(&[], 1, 1, 0);
+    fs::write(root.join("config.toml"), r#"sqlite_home = "config-index""#).unwrap();
+    assert_coverage(&[], 2, 1, 1);
+    assert_coverage(&["--home", explicit_home.to_str().unwrap()], 0, 0, 0);
 }
 
 #[test]

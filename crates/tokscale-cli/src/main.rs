@@ -4954,8 +4954,9 @@ fn capitalize_client(client: &str) -> String {
 
 fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
     use tokscale_core::{
-        built_in_extra_scan_paths_for, extra_scan_paths_for, parse_local_clients,
-        sessions::codex::CODEX_HEADLESS_AGENT, ClientId, LocalParseOptions,
+        built_in_extra_scan_paths_for, extra_scan_paths_for,
+        parse_local_clients_with_codex_rollouts, sessions::codex::CODEX_HEADLESS_AGENT, ClientId,
+        LocalParseOptions,
     };
 
     let explicit_home_dir = home_dir;
@@ -4967,7 +4968,7 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
     let home_dir_str = home_dir.to_string_lossy().to_string();
 
-    let parsed = parse_local_clients(LocalParseOptions {
+    let options = LocalParseOptions {
         home_dir: Some(home_dir_str.clone()),
         use_env_roots,
         clients: Some(
@@ -4980,8 +4981,10 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         until: None,
         year: None,
         scanner_settings: scanner_settings.clone(),
-    })
-    .map_err(|e| anyhow::anyhow!(e))?;
+    };
+    let mut rollout_ids = std::collections::HashSet::new();
+    let parsed = parse_local_clients_with_codex_rollouts(options, Some(&mut rollout_ids))
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     let headless_roots =
         tokscale_core::scanner::headless_roots_with_env_strategy(&home_dir_str, use_env_roots);
@@ -5007,6 +5010,8 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         extra_paths: Vec<ExtraPath>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<client_diagnostics::ClientDiagnostic>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        codex_thread_index: Option<client_diagnostics::ThreadIndexCoverage>,
     }
 
     #[derive(serde::Serialize)]
@@ -5352,6 +5357,9 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
             ClientRow {
                 client: client.as_str().to_string(),
                 label,
+                codex_thread_index: (client == ClientId::Codex).then(|| {
+                    client_diagnostics::codex_thread_index(&home_dir, use_env_roots, &rollout_ids)
+                }),
                 sessions_path,
                 sessions_path_exists,
                 additional_paths,
@@ -5501,6 +5509,9 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                 );
             }
 
+            if let Some(coverage) = row.codex_thread_index {
+                println!("  {}", coverage.to_string().bright_black());
+            }
             for diagnostic in &row.diagnostics {
                 println!(
                     "  {}",
