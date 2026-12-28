@@ -1310,6 +1310,22 @@ define_clients!(
         headless: false,
         parse_local: true,
         submit_default: true
+    },
+    // Horon Agent persists one canonical event log per session at
+    // `<HORON_HOME>/sessions/<session_id>/events.jsonl` (default `~/.horon`).
+    Horon = 67 => {
+        id: "horon",
+        display: "Horon Agent",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-horon.png"),
+        root: PathRoot::EnvVar {
+            var: "HORON_HOME",
+            fallback_relative: ".horon",
+        },
+        relative: "sessions",
+        pattern: "events.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 
@@ -2654,6 +2670,31 @@ mod tests {
         assert!(client.data().submit_default);
         assert!(!client.data().headless);
         assert_eq!(client.display_name(), "Empryo");
+    }
+
+    #[test]
+    fn test_horon_client_registered_as_local_session_source() {
+        let client = ClientId::from_str("horon").expect("horon client should be registered");
+        let home = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            client
+                .data()
+                .resolve_path_with_env_strategy(home.path().to_str().unwrap(), false),
+            native_join(home.path(), ".horon/sessions")
+        );
+        assert_eq!(
+            client.data().root,
+            PathRoot::EnvVar {
+                var: "HORON_HOME",
+                fallback_relative: ".horon",
+            }
+        );
+        assert_eq!(client.data().relative_path, "sessions");
+        assert_eq!(client.data().pattern, "events.jsonl");
+        assert!(client.data().parse_local);
+        assert!(client.data().submit_default);
+        assert!(!client.data().headless);
+        assert_eq!(client.display_name(), "Horon Agent");
     }
 
     #[test]

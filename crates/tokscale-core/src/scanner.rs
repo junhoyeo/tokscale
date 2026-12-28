@@ -5136,6 +5136,46 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn test_scan_all_clients_discovers_horon_sessions_and_honors_horon_home() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let fallback_session = home.join(".horon/sessions/session_default");
+        let redirect_home = dir.path().join("custom-horon");
+        let redirect_session = redirect_home.join("sessions/session_redirect");
+        let blobs_dir = fallback_session.join("blobs");
+        fs::create_dir_all(&blobs_dir).unwrap();
+        fs::create_dir_all(&redirect_session).unwrap();
+
+        let fallback_events = fallback_session.join("events.jsonl");
+        let redirect_events = redirect_session.join("events.jsonl");
+        File::create(&fallback_events).unwrap();
+        File::create(&redirect_events).unwrap();
+        // Sibling session artifacts and catalog files must not be admitted.
+        File::create(fallback_session.join("summary.json")).unwrap();
+        File::create(fallback_session.join("sparse-index.jsonl")).unwrap();
+        File::create(home.join(".horon/sessions/.catalog.index.jsonl")).unwrap();
+        File::create(blobs_dir.join("abcd.json")).unwrap();
+
+        let mut env = EnvGuard::capture(&["HORON_HOME"]);
+        env.set("HORON_HOME", redirect_home.to_str().unwrap());
+
+        let redirected = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["horon".to_string()],
+            true,
+        );
+        assert_eq!(redirected.get(ClientId::Horon), &[redirect_events]);
+
+        let fallback = scan_all_clients_with_env_strategy(
+            home.to_str().unwrap(),
+            &["horon".to_string()],
+            false,
+        );
+        assert_eq!(fallback.get(ClientId::Horon), &[fallback_events]);
+    }
+
+    #[test]
     fn test_scan_directory_workbuddy_db_pattern() {
         let dir = TempDir::new().unwrap();
         let path = dir.path();

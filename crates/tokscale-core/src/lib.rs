@@ -5428,6 +5428,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::sable::parse_sable_file,
     );
 
+    // Horon Agent persists per-session event logs under
+    // `<HORON_HOME>/sessions/<session_id>/events.jsonl`. Forked sessions copy
+    // parent messages with their original `message.id`, so the cross-file dedup
+    // pass collapses inherited history first-wins while counting new child
+    // turns and compaction summary calls once.
+    parse_cached_lane_deduped(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::Horon,
+        sessions::horon::parse_horon_file,
+    );
+
     // Muse Code `model_completed` records carry usage but never a cost, so
     // every message leaves the parser at 0.0 and pricing is its only cost
     // source. That makes the generic source cache safe here — unlike Junie
@@ -9594,6 +9609,21 @@ pub fn parse_local_clients_with_codex_rollouts(
     let sable_count = summed_parsed_message_count(&sable_msgs);
     counts.set(ClientId::Sable, sable_count);
     messages.extend(sable_msgs);
+
+    let horon_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::Horon)
+        .par_iter()
+        .flat_map(|path| sessions::horon::parse_horon_file(path))
+        .collect();
+    let mut horon_seen: HashSet<String> = HashSet::new();
+    let horon_msgs: Vec<ParsedMessage> = horon_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut horon_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let horon_count = summed_parsed_message_count(&horon_msgs);
+    counts.set(ClientId::Horon, horon_count);
+    messages.extend(horon_msgs);
 
     let muse_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Muse)
@@ -17321,6 +17351,65 @@ mod tests {
         let identity = message_cache::CacheIdentity::for_client(ClientId::Empryo);
         assert_eq!(cache.get(identity, &original).unwrap().messages.len(), 3);
         assert_eq!(cache.get(identity, &copy).unwrap().messages.len(), 3);
+        assert_eq!(scan_cached(), cold);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn horon_deduplicates_forked_history_across_sessions_and_warms_cache() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = tempfile::TempDir::new().unwrap();
+        let sessions = home.path().join(".horon/sessions");
+        let parent_dir = sessions.join("session_parent");
+        let child_dir = sessions.join("session_child");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        std::fs::create_dir_all(&child_dir).unwrap();
+
+        let shared_msg = r#"{"schema_version":1,"session_id":"session_parent","event_id":"ep2","timestamp":"2026-12-14T10:00:05Z","kind":"message_appended","payload":{"message":{"id":"msg_shared_1","role":"assistant","timestamp":"2026-12-14T10:00:05Z","content":[],"token_usage":{"prompt_tokens":1000,"input_tokens":1000,"output_tokens":100,"cache_read_input_tokens":700}}}}"#;
+        let parent_log = format!(
+            "{}\n{}\n",
+            r#"{"schema_version":1,"session_id":"session_parent","event_id":"ep1","timestamp":"2026-12-14T10:00:00Z","kind":"session_created","payload":{"metadata":{"model":"gpt-5.4","provider_key":"openai"}}}"#,
+            shared_msg
+        );
+        // Forked child inherits `msg_shared_1` under a new event_id and adds its own reply `msg_child_2`.
+        let child_log = format!(
+            "{}\n{}\n{}\n",
+            r#"{"schema_version":1,"session_id":"session_child","event_id":"ec1","timestamp":"2026-12-14T10:01:00Z","kind":"session_created","payload":{"metadata":{"model":"gpt-5.4","provider_key":"openai","parent_id":"session_parent"}}}"#,
+            r#"{"schema_version":1,"session_id":"session_child","event_id":"ec2","timestamp":"2026-12-14T10:01:00Z","kind":"message_appended","payload":{"message":{"id":"msg_shared_1","role":"assistant","timestamp":"2026-12-14T10:00:05Z","content":[],"token_usage":{"prompt_tokens":1000,"input_tokens":1000,"output_tokens":100,"cache_read_input_tokens":700}}}}"#,
+            r#"{"schema_version":1,"session_id":"session_child","event_id":"ec3","timestamp":"2026-12-14T10:02:00Z","kind":"message_appended","payload":{"message":{"id":"msg_child_2","role":"assistant","timestamp":"2026-12-14T10:02:00Z","content":[],"token_usage":{"prompt_tokens":1500,"input_tokens":1500,"output_tokens":200,"cache_read_input_tokens":1000}}}}"#,
+        );
+        let parent_path = parent_dir.join("events.jsonl");
+        let child_path = child_dir.join("events.jsonl");
+        std::fs::write(&parent_path, parent_log).unwrap();
+        std::fs::write(&child_path, child_log).unwrap();
+
+        let direct = parse_local_clients(LocalParseOptions {
+            home_dir: Some(home.path().to_str().unwrap().into()),
+            use_env_roots: false,
+            clients: Some(vec!["horon".into()]),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: Default::default(),
+        })
+        .unwrap();
+        assert_eq!(direct.counts.get(ClientId::Horon), 2);
+        assert_eq!(direct.messages.len(), 2);
+
+        let scan_cached = || {
+            parse_all_messages_with_pricing(home.path().to_str().unwrap(), &["horon".into()], None)
+        };
+        let cold = scan_cached();
+        assert_eq!(cold.len(), 2);
+        assert_eq!(cold.iter().map(|m| m.tokens.input).sum::<i64>(), 800);
+        assert_eq!(cold.iter().map(|m| m.tokens.cache_read).sum::<i64>(), 1700);
+        assert_eq!(cold.iter().map(|m| m.tokens.output).sum::<i64>(), 300);
+
+        let cache = message_cache::SourceMessageCache::load();
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Horon);
+        assert_eq!(cache.get(identity, &parent_path).unwrap().messages.len(), 1);
+        assert_eq!(cache.get(identity, &child_path).unwrap().messages.len(), 2);
         assert_eq!(scan_cached(), cold);
     }
 
