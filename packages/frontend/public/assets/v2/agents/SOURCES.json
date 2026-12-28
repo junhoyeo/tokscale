@@ -442,6 +442,15 @@
       "readme_row": "Sable",
       "retrieved": "2026-12-24",
       "note": "Original placeholder mark; see .github/assets/client-sable.source.md."
+    },
+    "client-horon.webp": {
+      "clients": [
+        "horon"
+      ],
+      "source": ".github/assets/client-horon.png",
+      "readme_row": "Horon Agent",
+      "retrieved": "2026-12-29",
+      "note": "Official horon-ai brand mark; see .github/assets/client-horon.source.md."
     }
   }
 }

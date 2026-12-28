@@ -82,6 +82,7 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   raven: "/assets/v2/agents/raven.png",
   empryo: "/assets/v2/agents/client-empryo.webp",
   sable: "/assets/v2/agents/client-sable.webp",
+  horon: "/assets/v2/agents/client-horon.webp",
 };
 
 /** Vendored icon for a client id, or null when there is none. */

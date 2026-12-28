@@ -96,6 +96,7 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   raven: "Raven",
   empryo: "Empryo",
   sable: "Sable",
+  horon: "Horon Agent",
 };
 
 // Client logos from GitHub CDN (public repo)
@@ -176,6 +177,7 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
   raven: "/assets/v2/agents/raven.png",
   empryo: `${GITHUB_CDN_BASE}/client-empryo.png`,
   sable: `${GITHUB_CDN_BASE}/client-sable.png`,
+  horon: `${GITHUB_CDN_BASE}/client-horon.png`,
 };
 
 export const SOURCE_COLORS: Record<ClientType, string> = {
@@ -250,6 +252,8 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   empryo: "#1ACB1A",
   // Sable: a dark amber that stays legible on both paper themes.
   sable: "#B45309",
+  // Horon Agent: slate navy drawn from its owl mark, legible on both light and dark themes.
+  horon: "#3B6E9C",
 };
 
 // Derived values
