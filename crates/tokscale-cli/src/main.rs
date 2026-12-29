@@ -1479,7 +1479,6 @@ pub enum ClientFilter {
     DevinCloud,
     #[value(name = "factory-cloud")]
     FactoryCloud,
-    Sable,
     Synthetic,
 }
 
@@ -1556,7 +1555,6 @@ impl ClientFilter {
             Self::Empryo => "empryo",
             Self::DevinCloud => "devin-cloud",
             Self::FactoryCloud => "factory-cloud",
-            Self::Sable => "sable",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1636,7 +1634,6 @@ impl ClientFilter {
             Self::Empryo => Some(ClientId::Empryo),
             Self::DevinCloud => Some(ClientId::DevinCloud),
             Self::FactoryCloud => Some(ClientId::FactoryCloud),
-            Self::Sable => Some(ClientId::Sable),
             Self::Synthetic => None,
         }
     }
@@ -1712,7 +1709,6 @@ impl ClientFilter {
             ClientId::Empryo => Self::Empryo,
             ClientId::DevinCloud => Self::DevinCloud,
             ClientId::FactoryCloud => Self::FactoryCloud,
-            ClientId::Sable => Self::Sable,
         }
     }
 
