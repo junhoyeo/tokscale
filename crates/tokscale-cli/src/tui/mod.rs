@@ -568,25 +568,27 @@ fn run_loop_with_background(
             ));
         }
 
-        match events.next()? {
-            Event::Tick => {
-                app.on_tick();
-            }
-            Event::Key(key) => {
+        let (input, tick) = events.next()?;
+        if tick {
+            app.on_tick();
+        }
+        match input {
+            Some(Event::Key(key)) => {
                 if app.handle_key_event(key) {
                     break;
                 }
             }
-            Event::Mouse(mouse, at) => {
+            Some(Event::Mouse(mouse, at)) => {
                 app.handle_mouse_event_at(mouse, at);
             }
-            Event::Resize(w, h) => {
+            Some(Event::Resize(w, h)) => {
                 app.handle_resize(w, h);
                 app.needs_redraw = true;
             }
-            Event::FocusGained => {
+            Some(Event::FocusGained) => {
                 app.needs_redraw = true;
             }
+            None => {}
         }
 
         app.save_pending_sort();
