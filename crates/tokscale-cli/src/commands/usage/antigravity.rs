@@ -33,9 +33,9 @@
 //! `daily-cloudcode-pa.googleapis.com`. An earlier `retrieveUserQuota` call
 //! identifying as `GEMINI_CLI` was rejected for Antigravity subscriptions.
 //! The direct response uses the same `groups` shape without the RPC envelope.
-//! Tokscale never refreshes the saved token. Without a usable one, or when the
-//! direct answer lacks a model group, the official CLI provides the same data
-//! through its structured `/usage` output.
+//! Tokscale never refreshes the saved token. If the token is unusable or a
+//! model group lacks a reading, Tokscale tries the CLI's structured `/usage`
+//! output.
 //!
 //! Antigravity meters quota **per model group** — Gemini models share one
 //! weekly and one five-hour limit, Claude and GPT models share another — so
@@ -138,6 +138,26 @@ struct QuotaSummary {
     groups: Vec<QuotaGroup>,
 }
 
+impl QuotaSummary {
+    /// Count each group ID once, even if it has several windows or appears twice.
+    fn usable_group_count(&self) -> usize {
+        let mut ids = std::collections::HashSet::new();
+        for group in &self.groups {
+            if group
+                .buckets
+                .iter()
+                .any(|bucket| bucket.remaining().is_some())
+            {
+                let id = slug(&group.display_name);
+                if !id.is_empty() {
+                    ids.insert(id);
+                }
+            }
+        }
+        ids.len()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct QuotaGroup {
     #[serde(rename = "displayName", alias = "name", default)]
@@ -158,6 +178,13 @@ struct QuotaBucket {
     remaining_fraction: Option<f64>,
     #[serde(rename = "resetTime", alias = "reset_time", default)]
     reset_time: Option<String>,
+}
+
+impl QuotaBucket {
+    fn remaining(&self) -> Option<f64> {
+        self.remaining_fraction
+            .filter(|fraction| fraction.is_finite())
+    }
 }
 
 // ── Provider interface ──
@@ -241,8 +268,8 @@ fn agy_executable_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
 /// a saved sign-in whose account might differ from the running server's.
 ///
 /// Which groups Code Assist returns depends on the client version it is told,
-/// and a left-out group is not an error. So an answer with fewer than two
-/// groups is used only if `agy` cannot give a better one.
+/// and a group can be present without a reading. With fewer than two usable
+/// groups, prefer `agy` only if it covers more groups than Code Assist.
 async fn quota_with_discovery_fallback(
     outcome: DiscoveryOutcome,
     agy: Option<&Path>,
@@ -253,7 +280,7 @@ async fn quota_with_discovery_fallback(
         _ => Ok(None),
     };
     let direct = match direct {
-        Ok(Some(summary)) if summary.groups.len() > 1 => return Ok(summary),
+        Ok(Some(summary)) if summary.usable_group_count() >= 2 => return Ok(summary),
         incomplete => incomplete,
     };
     let local = match (outcome, agy) {
@@ -273,9 +300,14 @@ async fn quota_with_discovery_fallback(
             "Antigravity language server is not running"
         )),
     };
-    match local {
-        Err(local_error) => direct?.ok_or(local_error),
-        result => result,
+    match (local, direct) {
+        (Ok(cli), Ok(Some(partial)))
+            if cli.usable_group_count() <= partial.usable_group_count() =>
+        {
+            Ok(partial)
+        }
+        (Err(local_error), direct) => direct?.ok_or(local_error),
+        (result, _) => result,
     }
 }
 
@@ -434,11 +466,7 @@ fn metric(bucket: QuotaBucket) -> Option<UsageMetric> {
     // The wire format reports what is **left**; `UsageMetric` leads with what
     // has been used. Getting this backwards turns "7% left" into "7% used",
     // which is the most dangerous way to be wrong about a quota.
-    let remaining = bucket
-        .remaining_fraction
-        .filter(|fraction| fraction.is_finite())?
-        .clamp(0.0, 1.0)
-        * 100.0;
+    let remaining = bucket.remaining()?.clamp(0.0, 1.0) * 100.0;
 
     Some(UsageMetric {
         // `displayName` reads "Weekly Limit Remaining", which is too long for a
@@ -1788,22 +1816,66 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_code_assist_answer_missing_a_group_is_used_only_if_agy_fails() {
-        const PARTIAL: &str = r#"{"groups":[{"displayName":"Claude and GPT models"}]}"#;
-        let (working_dir, failing_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let working = stub_agy(
-            &working_dir,
-            r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models"},{"name":"Claude and GPT models"}]}}}'"#,
+    async fn agy_fills_in_missing_or_duplicate_code_assist_groups() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(
+            &directory,
+            r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+                {"name":"Gemini Models","buckets":[{"remaining_fraction":0.5}]},
+                {"name":"Claude and GPT models","buckets":[{"remaining_fraction":0.25}]}
+            ]}}}'"#,
         );
-        let failing = stub_agy(&failing_dir, "exit 3");
-        for (agy, groups) in [(&working, 2), (&failing, 1)] {
+        for direct in [
+            r#"{"groups":[
+                {"displayName":"Gemini Models"},
+                {"displayName":"Claude and GPT models","buckets":[{"window":"weekly"}]}
+            ]}"#,
+            r#"{"groups":[
+                {"displayName":"Gemini Models","buckets":[{"remainingFraction":1}]},
+                {"displayName":"Gemini Models","buckets":[{"remainingFraction":0}]}
+            ]}"#,
+            r#"{"groups":[
+                {"displayName":"Gemini Models","buckets":[{"remainingFraction":1},{"remainingFraction":0}]},
+                {"displayName":"Claude and GPT models","buckets":[{"window":"weekly"}]}
+            ]}"#,
+            r#"{"groups":[{"displayName":"Claude and GPT models","buckets":[{"remainingFraction":1}]}]}"#,
+        ] {
             let summary =
-                quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(agy), async {
+                quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+                    Ok(Some(serde_json::from_str(direct)?))
+                })
+                .await
+                .unwrap();
+            let readings: Vec<_> = summary
+                .groups
+                .into_iter()
+                .flat_map(|group| output_for_group(group).metrics)
+                .map(|metric| metric.remaining_percent)
+                .collect();
+            assert_eq!(readings, [50.0, 25.0], "{direct}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_code_assist_quota_survives_when_agy_cannot_improve_it() {
+        const PARTIAL: &str = r#"{"groups":[{"displayName":"Claude and GPT models","buckets":[{"remainingFraction":0}]}]}"#;
+        for script in [
+            "exit 3",
+            r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'"#,
+            r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"remaining_fraction":1}]}]}}}'"#,
+        ] {
+            let directory = TempDir::new().unwrap();
+            let agy = stub_agy(&directory, script);
+            let summary =
+                quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
                     Ok(Some(serde_json::from_str(PARTIAL)?))
                 })
                 .await
                 .unwrap();
-            assert_eq!(summary.groups.len(), groups);
+            assert_eq!(summary.groups.len(), 1, "{script}");
+            assert_eq!(summary.groups[0].display_name, "Claude and GPT models");
+            assert_eq!(summary.groups[0].buckets[0].remaining_fraction, Some(0.0));
         }
     }
 
