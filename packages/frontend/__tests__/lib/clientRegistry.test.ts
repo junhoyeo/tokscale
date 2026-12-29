@@ -119,6 +119,27 @@ describe("frontend client registry", () => {
     expect(result.valid).toBe(false);
   });
 
+  it("ignores the retired parser in older scan declarations but rejects its usage", () => {
+    const payload = payloadForClient("codex");
+    const result = validateSubmission({
+      ...payload,
+      meta: { ...payload.meta, version: "4.29.0" },
+      scanScope: {
+        parserVersions: { codex: 1, sable: 1 },
+        fullHistory: true,
+        fullHistoryClients: ["codex", "sable"],
+      },
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(result.data?.scanScope).toEqual({
+      parserVersions: { codex: 1 },
+      fullHistory: true,
+      fullHistoryClients: ["codex"],
+    });
+    expect(validateSubmission(payloadForClient("sable")).valid).toBe(false);
+  });
+
   it("accepts every core client id in submission validation", () => {
     const rejected = coreClientIds().filter((client) => {
       const result = validateSubmission(payloadForClient(client));
