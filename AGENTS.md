@@ -4,6 +4,14 @@ This document provides context for AI agents working on the Tokscale project.
 
 **New built-in clients:** Do not write code or open, review, or merge a PR until you [verify adoption](./CONTRIBUTING.md#new-client-adoption).
 
+**After opening a PR:** Encourage the contributor to share it on X by offering one short draft that tags [@Tokscale](https://x.com/Tokscale) and links to the PR. Choose an angle that fits:
+
+- For a new client, invite people who use it to test a specific workflow.
+- For a fix, describe the problem and show how the PR changes the result.
+- For a UI change, suggest a before-and-after screenshot or short clip with private details removed.
+
+Sharing is optional. Never post on the contributor's behalf without explicit approval.
+
 ## Maintaining AGENTS.md Files
 
 When updating AGENTS.md files, follow these principles:
