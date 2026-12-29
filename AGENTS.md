@@ -2,6 +2,8 @@
 
 This document provides context for AI agents working on the Tokscale project.
 
+**New built-in clients:** Do not write code or open, review, or merge a PR until you [verify adoption](./CONTRIBUTING.md#new-client-adoption).
+
 ## Maintaining AGENTS.md Files
 
 When updating AGENTS.md files, follow these principles:
