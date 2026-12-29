@@ -4914,6 +4914,59 @@ fn missing_codex_usage_task_report_warns_and_excludes_injected_context() {
 }
 
 #[test]
+fn incomplete_pricing_warning_tracks_final_magpie_attribution() {
+    let tmp = create_empty_fixture_dir();
+    let sessions = tmp.path().join(".codex/sessions");
+    let ledger = tmp.path().join(".config/magpie/usage.jsonl");
+    let config = sandbox_config_dir(tmp.path());
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    fs::write(
+        sessions.join("rollout.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"s","model_provider":"gateway"}}"#, "\n",
+            r#"{"type":"turn_context","payload":{"turn_id":"t","model":"group/auto"}}"#, "\n",
+            r#"{"type":"token_usage_record","payload":{"turn_id":"t","thread_id":"s","response_id":"resp-a","usage":{"input_tokens":500,"output_tokens":40}}}"#, "\n",
+            r#"{"type":"event_msg","timestamp":"2026-01-02T00:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"output_tokens":40}}}}"#, "\n"
+        ),
+    ).unwrap();
+    fs::write(config.join("custom-pricing.json"), r#"{"models":{"fixture-model":{"input_cost_per_million_tokens":10,"output_cost_per_million_tokens":20}}}"#).unwrap();
+    let run = || {
+        let output = offline_cmd_with_home(tmp.path())
+            .args([
+                "--offline",
+                "--no-spinner",
+                "models",
+                "--json",
+                "--client",
+                "codex",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let warn = String::from_utf8_lossy(&output.stderr).contains("some usage is partial");
+        (json, warn)
+    };
+    fs::write(&ledger, r#"{"agent":"codex","response_id":"resp-a","req":"group/auto","provider":"gateway","served":"fixture-model","in":500,"out":40,"status":200}"#).unwrap();
+    for _ in 0..2 {
+        let (report, warn) = run();
+        assert_eq!(report["entries"][0]["model"], "fixture-model");
+        assert!(report["totalCost"].as_f64().unwrap() > 0.);
+        assert!(!warn, "the resolved row is fully priced");
+    }
+    fs::remove_file(ledger).unwrap();
+    let (report, warn) = run();
+    assert_eq!(report["entries"][0]["model"], "group/auto");
+    assert!(warn, "the unresolved route needs a warning");
+}
+
+#[test]
 fn test_models_counts_codex_reasoning_once_across_groupings() {
     let tmp = create_empty_fixture_dir();
     let sessions = tmp.path().join(".codex/sessions");

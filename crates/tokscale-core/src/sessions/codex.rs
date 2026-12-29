@@ -2272,6 +2272,17 @@ fn duration_between_ms(start_ms: Option<i64>, end_ms: Option<i64>) -> Option<i64
     (duration > 0).then_some(duration)
 }
 
+// A cumulative replay key names the session from the transcript (or its
+// replay parent). A timestamp-only key cannot confirm a host's thread ID.
+pub(super) fn has_thread_scope(message: &UnifiedMessage, thread: &str) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .and_then(|key| key.strip_prefix("codex:token_count-total:"))
+        .and_then(|key| key.split_once(':'))
+        .is_some_and(|(scope, _)| scope == thread)
+}
+
 fn codex_token_count_dedup_key(
     message: &UnifiedMessage,
     model: &str,

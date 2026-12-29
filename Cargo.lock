@@ -3524,6 +3524,7 @@ dependencies = [
  "chrono-tz",
  "crc32c",
  "dirs",
+ "flate2",
  "fs2",
  "iana-time-zone",
  "jsonschema",

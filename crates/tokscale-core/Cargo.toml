@@ -28,6 +28,7 @@ dirs = { workspace = true }
 once_cell = { workspace = true }
 rusqlite = { workspace = true }
 zstd = { workspace = true }
+flate2 = "1"
 tracing = { workspace = true }
 sha2 = { workspace = true }
 libc = { workspace = true }
