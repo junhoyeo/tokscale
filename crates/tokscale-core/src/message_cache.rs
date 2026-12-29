@@ -2416,7 +2416,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v15->v16: subtract inclusive reasoning_tokens from output_tokens in
         // Copilot session-store.db and session-state events so reasoning tokens are
         // not double-counted.
-        ClientId::Copilot => 17,
+        // v17->v18: recover VS Code Chat token counts stored in result.usage.
+        ClientId::Copilot => 18,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -8685,7 +8686,7 @@ mod tests {
 
     #[test]
     fn test_copilot_parser_version_invalidates_pre_coverage_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 17);
+        assert_eq!(parser_version(ClientId::Copilot), 18);
     }
 
     #[test]
