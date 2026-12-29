@@ -14,100 +14,108 @@ use crate::tui::app::{App, ClickAction, HourlyRow, HourlyViewMode, SortDirection
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 use crate::tui::settings::CacheMetric;
 
-/// The Hourly table's header labels for a layout, in display order.
-///
-/// A function rather than an inline `vec!` so
-/// `every_language_renders_its_full_header_once_the_layout_fits` asserts against
-/// the labels the renderer actually writes. A test that restates the label set
-/// passes while the renderer uses a different one, which is how the Korean
-/// `메시지` clip in `sessions.rs` survived a header test that already existed.
-fn header_labels(
-    lang: TuiLanguage,
-    cache_metric: CacheMetric,
-    group_by: &GroupBy,
-    is_narrow: bool,
-    is_very_narrow: bool,
-    has_turn_data: bool,
-) -> Vec<&'static str> {
-    if is_very_narrow {
-        return vec![tr(lang, MessageKey::ColHour), tr(lang, MessageKey::ColCost)];
-    }
-
-    let mut labels = vec![
-        tr(lang, MessageKey::ColHour),
-        period_source_header(lang, group_by),
-    ];
-    if has_turn_data {
-        labels.push(tr(lang, MessageKey::ColTurn));
-    }
-    labels.push(tr(lang, MessageKey::ColMessages));
-    if is_narrow {
-        labels.extend([
-            tr(lang, MessageKey::ColTokens),
-            tr(lang, MessageKey::ColCost),
-        ]);
-        return labels;
-    }
-    labels.extend([
-        tr(lang, MessageKey::ColInput),
-        tr(lang, MessageKey::ColOutput),
-        tr(lang, MessageKey::ColCacheRead),
-        tr(lang, MessageKey::ColCacheWrite),
-        cache_metric.label(lang),
-        tr(lang, MessageKey::ColTotal),
-        tr(lang, MessageKey::ColCost),
-        tr(lang, MessageKey::ColCostPer1M),
-    ]);
-    labels
+// Declaration order is display order, independent of admission priority.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Column {
+    Hour,
+    Source,
+    Turns,
+    Messages,
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+    Cache,
+    Total,
+    Cost,
+    UnitCost,
 }
 
-/// The Hourly table's column widths, index-aligned with [`header_labels`].
-///
-/// A function rather than an inline `vec!` so
-/// `no_header_overflows_its_budget_in_any_language` checks the widths the
-/// renderer actually lays out with, not a copy of them. The narrow layouts are
-/// percentage-based and have no declared budget; the wide ones are `Length`, so
-/// a header longer than its `Length` is a clip the arithmetic can name.
-fn header_widths(is_narrow: bool, is_very_narrow: bool, has_turn_data: bool) -> Vec<Constraint> {
-    if is_very_narrow {
-        return vec![Constraint::Percentage(60), Constraint::Percentage(40)];
+impl Column {
+    fn width(self) -> u16 {
+        match self {
+            Self::Hour => 7,
+            Self::Source => 14,
+            Self::Turns | Self::Messages => 6,
+            Self::Cache => 8,
+            _ => 10,
+        }
     }
-    if is_narrow {
-        return if has_turn_data {
-            vec![
-                Constraint::Percentage(25),
-                Constraint::Percentage(20),
-                Constraint::Percentage(12),
-                Constraint::Percentage(13),
-                Constraint::Percentage(15),
-                Constraint::Percentage(15),
-            ]
-        } else {
-            vec![
-                Constraint::Percentage(30),
-                Constraint::Percentage(25),
-                Constraint::Percentage(15),
-                Constraint::Percentage(15),
-                Constraint::Percentage(15),
-            ]
-        };
+
+    fn sort_field(self) -> Option<SortField> {
+        match self {
+            Self::Hour => Some(SortField::Date),
+            Self::Total => Some(SortField::Tokens),
+            Self::Cost => Some(SortField::Cost),
+            _ => None,
+        }
     }
-    let mut widths = vec![Constraint::Length(7), Constraint::Length(14)];
-    if has_turn_data {
-        widths.push(Constraint::Length(6));
+
+    fn label(self, lang: TuiLanguage, metric: CacheMetric, group_by: &GroupBy) -> &'static str {
+        tr(
+            lang,
+            match self {
+                Self::Hour => MessageKey::ColHour,
+                Self::Source => return period_source_header(lang, group_by),
+                Self::Turns => MessageKey::ColTurn,
+                Self::Messages => MessageKey::ColMessages,
+                Self::Input => MessageKey::ColInput,
+                Self::Output => MessageKey::ColOutput,
+                Self::CacheRead => MessageKey::ColCacheRead,
+                Self::CacheWrite => MessageKey::ColCacheWrite,
+                Self::Cache => return metric.label(lang),
+                Self::Total => MessageKey::ColTotal,
+                Self::Cost => MessageKey::ColCost,
+                Self::UnitCost => MessageKey::ColCostPer1M,
+            },
+        )
     }
-    widths.extend([
-        Constraint::Length(6),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(8),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-    ]);
-    widths
+}
+
+// Ratatui leaves one cell between adjacent columns.
+fn required_width(columns: &[Column]) -> u16 {
+    columns.iter().map(|c| c.width()).sum::<u16>() + columns.len().saturating_sub(1) as u16
+}
+
+fn table_columns(available: u16, has_turns: bool) -> (Vec<Column>, Vec<Constraint>) {
+    use Column::*;
+    let mut columns = vec![Hour, Source, Total, Cost];
+    let Some(mut remaining) = available.checked_sub(required_width(&columns)) else {
+        return (
+            vec![Hour, Cost],
+            vec![Constraint::Percentage(60), Constraint::Percentage(40)],
+        );
+    };
+
+    // Charge one gap per added column. Admit pairs together and stop at the
+    // first group that doesn't fit so widening never removes a metric.
+    for group in [
+        &[Messages][..],
+        &[Turns],
+        &[UnitCost],
+        &[Cache],
+        &[Input, Output],
+        &[CacheRead, CacheWrite],
+    ] {
+        if group == [Turns] && !has_turns {
+            continue;
+        }
+        let needed = 1 + required_width(group);
+        if needed > remaining {
+            break;
+        }
+        columns.extend_from_slice(group);
+        remaining -= needed;
+    }
+    columns.sort_unstable();
+    let widths = columns
+        .iter()
+        .map(|c| {
+            let extra = if *c == Source { remaining.min(10) } else { 0 };
+            Constraint::Length(c.width() + extra)
+        })
+        .collect();
+    (columns, widths)
 }
 
 fn source_label<'a>(source: &'a str, group_by: &GroupBy) -> &'a str {
@@ -240,11 +248,7 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let is_narrow = app.is_narrow();
-    let is_very_narrow = app.is_very_narrow();
     let has_turn_data = app.data.hourly.iter().any(|h| h.turn_count > 0);
-    let sort_field = app.sort_field;
-    let sort_direction = app.sort_direction;
     let selected_index = app.selected_index.min(hourly.len() - 1);
     let scroll_offset = window_start(&hourly, app.scroll_offset, selected_index, visible_height);
     let theme_accent = app.theme.accent;
@@ -258,72 +262,33 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let now = Local::now().naive_local();
     let current_hour = now.date().and_hms_opt(now.hour(), 0, 0).unwrap_or(now);
 
-    let lang = app.settings.tui_language;
     let group_by = app.group_by.borrow().clone();
-    let header_cells = header_labels(
-        lang,
-        app.settings.cache_metric,
-        &group_by,
-        is_narrow,
-        is_very_narrow,
-        has_turn_data,
-    );
-    let mut widths = header_widths(is_narrow, is_very_narrow, has_turn_data);
-    if !is_narrow {
-        let spacing = widths.len().saturating_sub(1) as u16;
-        let base = widths
-            .iter()
-            .filter_map(|constraint| match constraint {
-                Constraint::Length(width) => Some(*width),
-                _ => None,
-            })
-            .sum::<u16>()
-            + spacing;
-        widths[1] = Constraint::Length(14 + inner.width.saturating_sub(base).min(10));
-    }
-    let columns = Layout::horizontal(widths.iter().copied())
+    let (columns, widths) = table_columns(inner.width, has_turn_data);
+    let areas = Layout::horizontal(widths.iter().copied())
         .spacing(1)
         .split(inner);
-    let source_column = usize::from(columns[usize::from(!is_very_narrow)].width);
-    let cache_width =
-        app.settings
-            .cache_metric
-            .table_column_width(lang, &header_cells, &widths, inner.width);
+    // In the two-column layout, expanded sources occupy the hour cell.
+    let source_index = columns.iter().position(|c| *c == Column::Source);
+    let source_width = usize::from(areas[source_index.unwrap_or(0)].width);
+    let marker_gap = if areas[0].width >= 7 { " " } else { "" };
+    let hour_style = if columns.contains(&Column::Input) {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
 
-    let sort_indicator = |field: SortField| -> &'static str {
-        if sort_field == field {
-            match sort_direction {
+    let header = Row::new(columns.iter().map(|column| {
+        let label = column.label(lang, app.settings.cache_metric, &group_by);
+        let indicator = if column.sort_field() == Some(app.sort_field) {
+            match app.sort_direction {
                 SortDirection::Ascending => app.glyphs.sort_up,
                 SortDirection::Descending => app.glyphs.sort_down,
             }
         } else {
             ""
-        }
-    };
-
-    let sort_column = |i: usize| match (i, is_narrow, is_very_narrow) {
-        (0, _, _) => Some(SortField::Date),
-        (9, false, false) if has_turn_data => Some(SortField::Tokens),
-        (8, false, false) if !has_turn_data => Some(SortField::Tokens),
-        (4, true, false) if has_turn_data => Some(SortField::Tokens),
-        (3, true, false) if !has_turn_data => Some(SortField::Tokens),
-        (10, false, false) if has_turn_data => Some(SortField::Cost),
-        (9, false, false) if !has_turn_data => Some(SortField::Cost),
-        (5, true, false) if has_turn_data => Some(SortField::Cost),
-        (4, true, false) if !has_turn_data => Some(SortField::Cost),
-        (1, _, true) => Some(SortField::Cost),
-        _ => None,
-    };
-    let header = Row::new(
-        header_cells
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                let indicator = sort_column(i).map_or("", sort_indicator);
-                Cell::from(format!("{}{}", h, indicator))
-            })
-            .collect::<Vec<_>>(),
-    )
+        };
+        Cell::from(format!("{label}{indicator}"))
+    }))
     .style(
         Style::default()
             .fg(theme_accent)
@@ -412,90 +377,70 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 )
             },
         );
-        let clients = if let Some((source, _)) = row.source {
-            truncate_to_width(source_label(source, &group_by), source_column)
-        } else if is_very_narrow {
-            String::new()
-        } else {
-            // The BTreeSet keeps the original canonical-ID sort order.
-            fit_sources(
-                hour.clients
-                    .iter()
-                    .map(|source| source_label(source, &group_by)),
-                source_column,
-            )
-        };
-        let time_str = if row.source.is_some() {
-            if is_very_narrow {
-                clients.clone()
+        let clients = || {
+            if let Some((source, _)) = row.source {
+                truncate_to_width(source_label(source, &group_by), source_width)
             } else {
-                "  >".to_string()
+                // The BTreeSet keeps the original canonical-ID sort order.
+                fit_sources(
+                    hour.clients
+                        .iter()
+                        .map(|source| source_label(source, &group_by)),
+                    source_width,
+                )
             }
-        } else {
+        };
+        let time_str = || {
+            if row.source.is_some() {
+                return if source_index.is_some() {
+                    "  >".to_string()
+                } else {
+                    clients()
+                };
+            }
             let time = hour.datetime.format("%H:00");
             if hour.source_breakdown.is_empty() {
-                time.to_string()
-            } else {
-                let marker = if app.expanded_hour == Some(hour.datetime) {
-                    app.glyphs.scrollbar_down
-                } else {
-                    ">"
-                };
-                if columns[0].width >= 7 {
-                    format!("{marker} {time}")
-                } else {
-                    format!("{marker}{time}")
-                }
+                return time.to_string();
             }
+            let marker = if app.expanded_hour == Some(hour.datetime) {
+                app.glyphs.scrollbar_down
+            } else {
+                ">"
+            };
+            format!("{marker}{marker_gap}{time}")
         };
         let time_style = if is_current {
             app.theme.hint_key_style().add_modifier(Modifier::BOLD)
-        } else if !is_narrow && !is_very_narrow {
-            Style::default().add_modifier(Modifier::BOLD)
         } else {
-            Style::default()
+            hour_style
         };
 
-        let cells: Vec<Cell> = if is_very_narrow {
-            vec![
-                Cell::from(time_str).style(time_style),
-                Cell::from(format_cost(cost)).style(Style::default().fg(Color::Green)),
-            ]
-        } else if is_narrow {
-            let mut cells = vec![Cell::from(time_str).style(time_style), Cell::from(clients)];
-            if has_turn_data {
-                cells.push(Cell::from(turn_cell(turns)));
+        let cells = columns.iter().map(|column| match column {
+            Column::Hour => Cell::from(time_str()).style(time_style),
+            Column::Source => Cell::from(clients()),
+            Column::Turns => Cell::from(turn_cell(turns)),
+            Column::Messages => Cell::from(messages.to_string()),
+            Column::Input => Cell::from(format_tokens(tokens.input)).style(metric_input_style),
+            Column::Output => Cell::from(format_tokens(tokens.output)).style(metric_output_style),
+            Column::CacheRead => {
+                Cell::from(format_tokens(tokens.cache_read)).style(metric_cache_read_style)
             }
-            cells.extend([
-                Cell::from(messages.to_string()),
-                total_tokens_cell(tokens.total(), &app.theme),
-                Cell::from(format_cost(cost)).style(Style::default().fg(Color::Green)),
-            ]);
-            cells
-        } else {
-            let mut cells = vec![Cell::from(time_str).style(time_style), Cell::from(clients)];
-            if has_turn_data {
-                cells.push(Cell::from(turn_cell(turns)));
+            Column::CacheWrite => {
+                Cell::from(format_tokens(tokens.cache_write)).style(metric_cache_write_style)
             }
-            cells.extend([
-                Cell::from(messages.to_string()),
-                Cell::from(format_tokens(tokens.input)).style(metric_input_style),
-                Cell::from(format_tokens(tokens.output)).style(metric_output_style),
-                Cell::from(format_tokens(tokens.cache_read)).style(metric_cache_read_style),
-                Cell::from(format_tokens(tokens.cache_write)).style(metric_cache_write_style),
-                Cell::from(app.settings.cache_metric.format_for_width(
-                    tokens,
-                    app.glyphs,
-                    cache_width,
-                ))
-                .style(app.theme.count_style()),
-                total_tokens_cell(tokens.total(), &app.theme),
-                Cell::from(format_cost(cost)).style(Style::default().fg(Color::Green)),
+            Column::Cache => Cell::from(app.settings.cache_metric.format_for_width(
+                tokens,
+                app.glyphs,
+                Column::Cache.width().into(),
+            ))
+            .style(app.theme.count_style()),
+            Column::Total => total_tokens_cell(tokens.total(), &app.theme),
+            Column::Cost => Cell::from(format_cost(cost)).style(Style::default().fg(Color::Green)),
+            Column::UnitCost => {
                 Cell::from(format_cost_per_million(cost, tokens.total(), app.glyphs))
-                    .style(Style::default().fg(Color::Rgb(150, 200, 150))),
-            ]);
-            cells
-        };
+                    .style(Style::default().fg(Color::Rgb(150, 200, 150)))
+            }
+        });
 
         let row_style = if is_selected {
             selection_style
@@ -533,7 +478,9 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
 
     frame.render_widget(table, inner);
     app.click_areas
-        .extend(click_areas::sort_headers(inner, &widths, sort_column));
+        .extend(click_areas::sort_headers(inner, &widths, |i| {
+            columns[i].sort_field()
+        }));
 
     if start > 0 || data_idx < hourly_len {
         let scrollbar = app.glyphs.scrollbar();
@@ -556,9 +503,7 @@ mod tests {
     use super::*;
     use crate::tui::app::{Tab, TuiConfig};
     use crate::tui::data::{HourlyUsage, TokenBreakdown};
-    use crate::tui::ui::header_budget::{
-        assert_header_layout_fits, assert_headers_render_in_full, fixed_layout_width,
-    };
+    use crate::tui::ui::header_budget::{assert_header_fits, assert_headers_render_in_full};
     use chrono::NaiveDate;
     use ratatui::{backend::TestBackend, Terminal};
     use std::collections::{BTreeMap, BTreeSet};
@@ -635,6 +580,33 @@ mod tests {
     }
 
     #[test]
+    fn hourly_totals_and_costs_render_in_full_across_resizes() {
+        let mut app = make_app(79);
+        let hour = &mut app.data.hourly[0];
+        hour.tokens.input = 12_345_678;
+        hour.tokens.output = 543_210;
+        hour.cost = 128.88888;
+
+        for turns in [0, 2] {
+            for hour in &mut app.data.hourly {
+                hour.turn_count = turns;
+            }
+            for width in [79, 80, 160] {
+                app.terminal_width = width;
+                let lines = render_lines(&mut app, width, 12);
+                let header = &lines[1];
+                let row = lines.iter().find(|line| line.contains("14:00")).unwrap();
+                assert!(row.contains("12.9M") && row.contains("$128.89"), "{row}");
+                assert!(
+                    header.contains("Cost/1M") && row.contains("$10.00"),
+                    "{header}\n{row}"
+                );
+                assert_eq!(header.contains("Turn"), turns > 0, "{header}");
+            }
+        }
+    }
+
+    #[test]
     fn source_labels_reserve_the_hidden_count_and_keep_original_order() {
         let fit = |names: &[&str], width| fit_sources(names.iter().copied(), width);
         assert_eq!(fit(&["AGY-cli", "codex", "pi"], 18), "AGY-cli, codex, pi");
@@ -656,12 +628,11 @@ mod tests {
         assert!(render_lines(&mut app, 200, 12)
             .join("\n")
             .contains("AGY-cli, codex, pi"));
-        app.terminal_width = 80;
-        let compact = render_lines(&mut app, 80, 12).join("\n");
-        assert!(compact.contains("+3"), "{compact}");
-        app.terminal_width = 79;
-        let narrow = render_lines(&mut app, 79, 12).join("\n");
-        assert!(narrow.contains("AGY-cli...+2"), "{narrow}");
+        for (width, expected) in [(79, "AGY-cli, codex, pi"), (80, "AGY-cli...+2")] {
+            app.terminal_width = width;
+            let compact = render_lines(&mut app, width, 12).join("\n");
+            assert!(compact.contains(expected), "{compact}");
+        }
     }
 
     #[test]
@@ -772,10 +743,10 @@ mod tests {
         hour.turn_count = 0;
         hour.tokens.cache_read = 50;
 
-        for (width, expected) in [(200, "100.00%"), (85, "100.0%"), (80, "100.0%")] {
+        for width in [200, 85, 80] {
             app.terminal_width = width;
             let body = render_lines(&mut app, width, 10).join("\n");
-            assert!(body.contains(expected), "{width} columns\n{body}");
+            assert!(body.contains("100.00%"), "{width} columns\n{body}");
         }
     }
 
@@ -943,66 +914,30 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Which wide-layout columns carry a sort arrow, index-aligned with
-    /// `header_labels`. Read straight off the `sort_indicator` match in
-    /// `render_table`: `(0, _, _) => Date` always, then Tokens and Cost at
-    /// `(9, 10)` when the Turn column is present and at `(8, 9)` when it is not —
-    /// i.e. the Total and Cost columns, whichever indices they land on. Cost/1M
-    /// carries none.
-    fn sortable_flags(has_turn: bool) -> Vec<bool> {
-        // Hour, Source
-        let mut flags = vec![true, false];
-        if has_turn {
-            flags.push(false); // Turn
-        }
-        // Msgs, Input, Output, Cache R, Cache W, Cache✕
-        flags.extend([false; 6]);
-        // Total, Cost, Cost/1M
-        flags.extend([true, true, false]);
-        flags
-    }
-
-    /// No header label exceeds the `Constraint::Length` its own layout declares,
-    /// in any language.
-    ///
-    /// #1367 translated every header without re-checking the budgets these
-    /// layouts were solved against, and in `sessions.rs` that shipped Korean
-    /// `메시지` clipped to `메시` — a truncated word with no ellipsis, in the one
-    /// column whose job is saying how many messages a row has. Nothing here
-    /// overflows today; this test is what keeps it that way when the next
-    /// language or the next relabelling lands.
-    ///
-    /// Labels and widths both come from the renderer's own helpers, never
-    /// restated here: a test that keeps its own copy of either passes while the
-    /// renderer uses something else.
     #[test]
     fn no_header_overflows_its_budget_in_any_language() {
-        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
-            check_header_budgets(cache_metric);
-        }
-    }
-
-    fn check_header_budgets(cache_metric: CacheMetric) {
+        // The full layout with turns includes every possible header.
+        let (columns, _) = table_columns(u16::MAX, true);
         for lang in TuiLanguage::ALL {
             for group_by in &GROUPINGS {
-                for has_turn in [true, false] {
-                    assert_header_layout_fits(
-                        &format!("hourly/wide(turn={has_turn},group={group_by:?})"),
-                        lang,
-                        &header_labels(lang, cache_metric, group_by, false, false, has_turn),
-                        &header_widths(false, false, has_turn),
-                        &sortable_flags(has_turn),
-                    );
+                for metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+                    for column in &columns {
+                        let label = column.label(lang, metric, group_by);
+                        assert_header_fits(
+                            "hourly",
+                            label,
+                            lang,
+                            label,
+                            column.width(),
+                            column.sort_field().is_some(),
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// At and above the width its own `Length`s add up to, the wide layout gets
-    /// every cell it asked for, so every header must render in full — in every
-    /// language. Below that ratatui shrinks every column and clips English
-    /// headers too, which is the pre-existing #964-class over-ask this tab never
-    /// solved, not a localization defect.
+    /// Check the first width that fits the complete table and wider layouts.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
         for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
@@ -1012,8 +947,8 @@ mod tests {
 
     fn check_rendered_headers(cache_metric: CacheMetric) {
         for has_turn in [true, false] {
-            let widths = header_widths(false, false, has_turn);
-            let needed = fixed_layout_width(&widths, 1).expect("wide layout is all Length");
+            let (columns, _) = table_columns(u16::MAX, has_turn);
+            let needed = required_width(&columns);
             // +2 for the block borders the table draws inside.
             for width in [needed + 2, needed + 22, 200] {
                 for lang in TuiLanguage::ALL {
@@ -1022,7 +957,10 @@ mod tests {
                             &format!("hourly(width={width},turn={has_turn},group={group_by:?})"),
                             lang,
                             &header_for(lang, cache_metric, group_by, width, has_turn),
-                            &header_labels(lang, cache_metric, group_by, false, false, has_turn),
+                            &columns
+                                .iter()
+                                .map(|c| c.label(lang, cache_metric, group_by))
+                                .collect::<Vec<_>>(),
                         );
                     }
                 }
