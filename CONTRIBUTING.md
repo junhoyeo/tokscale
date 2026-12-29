@@ -6,11 +6,11 @@ Thanks for your interest in improving Tokscale. This guide covers the developmen
 
 Before writing code for a new built-in client, verify that it meets **at least one** of these requirements:
 
+- **200+ followers** on the client's official X (Twitter) account. Personal accounts (including founders' accounts) and parent company accounts do not count.
 - **500+ GitHub stars** on the client's own repository.
-- **1,000+ downloads** of the client's official package from one public registry over the last seven complete UTC days.
-- **5+ distinct users** explicitly requesting support for this client in Tokscale issues or issue comments. Count each person once, excluding bots, the PR author, and the client's team.
+- **10,000+ downloads** of the client's official package from one public registry over the last seven complete UTC days.
 
-Use the client's own numbers, not those of an upstream project or SDK. If you cannot verify any of these requirements, do not start work or open a PR.
+Use the client's own numbers. Do not count adoption of an upstream project or SDK, even for a fork. If you cannot verify at least one requirement from public sources, do not start work or open a PR.
 
 Include the count, date (UTC), and public source links in the PR description. Meeting a requirement qualifies the client for review, not automatic inclusion. Fixes to existing clients are exempt.
 
