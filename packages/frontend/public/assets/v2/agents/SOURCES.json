@@ -433,6 +433,14 @@
       "source": ".github/assets/client-empryo.png",
       "readme_row": "Empryo",
       "retrieved": "2026-11-18"
+    },
+    "client-codeaf.webp": {
+      "clients": [
+        "codeaf"
+      ],
+      "source": ".github/assets/client-codeaf.png",
+      "readme_row": "Code AF",
+      "retrieved": "2026-12-29"
     }
   }
 }
