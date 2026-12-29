@@ -30,8 +30,10 @@ See [development setup](./CONTRIBUTING.md#development-setup) for prerequisites. 
 ## Git and pull requests
 
 - Before committing, check `git config user.name`, `git config user.email`, and `git remote -v`. If the identity or remote is unexpected, stop and ask for confirmation. Never commit under a temporary agent identity.
-- Keep commits atomic. Use `<type>(<scope>): <description>` for commits and PR titles, for example `fix(pricing): resolve LiteLLM catalog aliases`.
-- Use `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, or `perf`. Describe the change itself, not the agent, review process, or internal labels.
+- Keep each commit to one logical change. For commit subjects and PR titles, use `<type>(<scope>): <description>` with `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, or `perf`.
+- **Name the change, not the review.** Avoid vague summaries, priority labels (`P0`–`P3`), agent names (`Oracle`), and process jargon (`audit`, `hardening`, `wave`, `compliance`, `verification pass`).
+  - `fix: address P0 review findings from Oracle` → `fix(pricing): resolve LiteLLM catalog aliases`
+  - `fix(tui): address feedback` → `fix(tui): preserve cost precision in the Hourly view`
 - For GitHub PRs, issues, and comments, prefer `gh ... --body-file <path>` over inline shell strings. Keep Markdown backticks literal and write prose paragraphs without hard wrapping, including in commit bodies.
 - Check the [CLA requirements](./CONTRIBUTING.md#licensing-and-the-cla) for frontend changes.
 - Verify the PR title before merging: it becomes the commit subject on `main`. Use squash merge only (`gh pr merge --squash`).
