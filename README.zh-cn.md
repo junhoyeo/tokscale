@@ -289,6 +289,8 @@ tokscale monthly --json            # 月度分解为 JSON
 tokscale models --json > report.json   # 保存到文件
 ```
 
+在 OpenCode 的 `tokscale models --json` 报告中，输出和推理分开统计。例如，`totalOutput` 为 1,400，`totalReasoning` 为 600，两者合计 2,000 个 token。顶层的 `totalReasoning` 已经汇总了 `entries` 各行的 `reasoning`，再加一次就会重复计算。
+
 ### TUI 功能
 
 交互式 TUI 模式提供：

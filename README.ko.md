@@ -288,6 +288,8 @@ tokscale monthly --json            # 월별 분석을 JSON으로
 tokscale models --json > report.json   # 파일로 저장
 ```
 
+OpenCode의 `tokscale models --json` 보고서는 출력 토큰과 추론 토큰을 따로 집계합니다. 예를 들어 `totalOutput`이 1,400이고 `totalReasoning`이 600이면 두 값을 합쳐 2,000토큰입니다. 최상위 `totalReasoning`은 이미 `entries`의 각 항목에 있는 `reasoning`을 합한 값이므로 다시 더하면 추론 토큰이 중복 집계됩니다.
+
 ### TUI 기능
 
 인터랙티브 TUI 모드는 다음을 제공합니다:
