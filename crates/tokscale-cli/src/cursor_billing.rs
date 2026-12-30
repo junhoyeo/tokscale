@@ -105,14 +105,19 @@ fn page_shape(value: &Value) -> String {
 
 /// Top-level key names with their JSON types, e.g. `data:array,pagination:object`.
 ///
-/// Names and types only, never a value. A provider-controlled key name could
-/// itself carry account data, so a name is echoed only when it looks like a
-/// plain camelCase/snake_case identifier and is short. Anything else is
-/// summarised as `other:<type>`, which still tells an unfamiliar envelope apart
-/// from a known one without repeating arbitrary text.
+/// A provider-controlled key can identify an account even if it looks like a
+/// plain identifier. Report only known field names and the types of other fields.
 fn object_keys(value: &Value) -> String {
     const MAX_KEYS: usize = 24;
-    const MAX_KEY_LEN: usize = 40;
+    const KNOWN_KEYS: &[&str] = &[
+        "data",
+        "pagination",
+        "error",
+        "message",
+        "availability",
+        "billingItems",
+        "nextPage",
+    ];
 
     let Some(map) = value.as_object() else {
         return json_type(Some(value)).to_owned();
@@ -124,10 +129,7 @@ fn object_keys(value: &Value) -> String {
         .iter()
         .take(MAX_KEYS)
         .map(|(key, value)| {
-            let identifier_like = (key.len() <= MAX_KEY_LEN)
-                && key.starts_with(|c: char| c.is_ascii_alphabetic())
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if identifier_like {
+            if KNOWN_KEYS.contains(&key.as_str()) {
                 format!("{key}:{}", json_type(Some(value)))
             } else {
                 format!("other:{}", json_type(Some(value)))
@@ -671,15 +673,8 @@ async fn fetch_billing(
                 if state != MISSING_TEAM {
                     only_missing_team = false;
                 } else if account.is_none() {
-                    account = Some(
-                        account::fetch(
-                            &client,
-                            &headers,
-                            &endpoint,
-                            budget.saturating_sub(started.elapsed()),
-                        )
-                        .await,
-                    );
+                    account =
+                        Some(account::fetch(&client, &headers, &endpoint, started, budget).await);
                 }
                 // The window is not covered and its rows are discarded. This
                 // is a provider answer about the range, not about the account:
@@ -777,15 +772,14 @@ enum WindowWalk {
 /// responses that carry no rows and no pagination, so neither is an invalid
 /// page to be repaired and neither is an empty window to be marked covered.
 ///
-/// Only bodies that also lack `data` and `pagination` qualify. A page carrying
-/// either is parsed as a page, so this can never silently drop rows.
+/// Any extra field (including an error) must go through normal page parsing.
 fn unserved_state(value: &Value) -> Option<String> {
     let map = value.as_object()?;
-    if map.contains_key("data") || map.contains_key("pagination") {
-        return None;
-    }
     if map.is_empty() {
         return Some("empty-object".to_owned());
+    }
+    if map.len() != 1 {
+        return None;
     }
     // The state word is provider-controlled text, so it is clamped to a short
     // identifier before it can reach a warning line.
@@ -2067,6 +2061,8 @@ mod tests {
             br#"{"data":null,"data":[],"pagination":{"hasMore":false}}"#,
             br#"{"data":[null],"pagination":{"hasMore":false}}"#,
             br#"{"data":[{"product":"cursor"}],"pagination":{"hasMore":false}}"#,
+            br#"{"availability":"missing_team_id","error":"upstream failure"}"#,
+            br#"{"availability":"missing_team_id","unexpected":true}"#,
         ];
         for body in malformed {
             let (_url, _requests, _guard) = serve_billing_pages(vec![(200, body.to_vec())]);
@@ -2356,29 +2352,28 @@ mod tests {
         Ok(())
     }
 
-    /// The diagnostic must be able to identify an unfamiliar success envelope
-    /// without printing any value from it.
     #[test]
-    fn page_shape_reports_key_names_and_types_but_no_values() {
+    fn page_shape_reports_only_known_names_and_no_values() {
         let page = json!({
             "billingItems": [{"secret": "private-account-data"}],
             "nextPage": "private-cursor",
             "availability": "missing_team_id",
             "account-scoped field": "private-email@example.com",
+            "user_ABC123": 42,
         });
         let shape = page_shape(&page);
         assert!(shape.contains("billingItems:array"), "{shape}");
         assert!(shape.contains("nextPage:string"), "{shape}");
         assert!(shape.contains("availability:string"), "{shape}");
-        // A key name outside the conservative identifier alphabet is
-        // summarised by type instead of being repeated.
         assert!(shape.contains("other:string"), "{shape}");
+        assert!(shape.contains("other:number"), "{shape}");
         for value in [
             "private-account-data",
             "private-cursor",
             "private-email",
             "missing_team_id",
             "account-scoped field",
+            "user_ABC123",
         ] {
             assert!(!shape.contains(value), "{value} leaked into {shape}");
         }

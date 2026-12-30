@@ -9,7 +9,7 @@ use super::super::{read_cursor_response_bytes_with_cap, CURSOR_HTTP_TIMEOUT};
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -49,11 +49,18 @@ impl AccountContext {
     }
 }
 
-/// Best effort: a read that fails leaves its facts unknown.
+fn request_timeout(budget: Duration, elapsed: Duration) -> Option<Duration> {
+    let remaining = budget.saturating_sub(elapsed);
+    (!remaining.is_zero()).then_some(remaining.min(CURSOR_HTTP_TIMEOUT))
+}
+
+/// Both reads share the billing walk's budget. A failed or skipped read leaves
+/// its facts unknown.
 pub(super) async fn fetch(
     client: &Client,
     headers: &HeaderMap,
     billing_endpoint: &str,
+    started: Instant,
     budget: Duration,
 ) -> AccountContext {
     let post = |path: &'static str| async move {
@@ -62,7 +69,7 @@ pub(super) async fn fetch(
             .post(url)
             .headers(headers.clone())
             .json(&json!({}))
-            .timeout(budget.min(CURSOR_HTTP_TIMEOUT))
+            .timeout(request_timeout(budget, started.elapsed())?)
             .send()
             .await
             .ok()?;
@@ -121,6 +128,21 @@ fn count_teams(value: &Value) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_requests_get_only_the_remaining_walk_budget() {
+        let budget = Duration::from_secs(1);
+        assert_eq!(
+            request_timeout(budget + CURSOR_HTTP_TIMEOUT, Duration::ZERO),
+            Some(CURSOR_HTTP_TIMEOUT)
+        );
+        assert_eq!(
+            request_timeout(budget, Duration::from_millis(600)),
+            Some(Duration::from_millis(400))
+        );
+        assert_eq!(request_timeout(budget, budget), None);
+        assert_eq!(request_timeout(budget, budget + budget), None);
+    }
 
     #[test]
     fn plan_info_without_is_merged_is_not_unified() {
