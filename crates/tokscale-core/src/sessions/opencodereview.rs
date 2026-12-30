@@ -151,12 +151,26 @@ fn session_id_from_path(path: &Path) -> String {
         .to_string()
 }
 
+/// `prompt_tokens` is the whole prompt: OpenCodeReview adds Anthropic's cache
+/// reads and writes to it, and OpenAI's count already holds the cached part.
+/// Take them out, since the cache buckets are counted and priced separately.
 fn tokens_from_usage(usage: &Value) -> TokenBreakdown {
+    let prompt = number_field(usage, "prompt_tokens");
+    let cache_read = number_field(usage, "cache_read_tokens");
+    let cache_write = number_field(usage, "cache_write_tokens");
+    let cached = cache_read.saturating_add(cache_write);
+
     TokenBreakdown {
-        input: number_field(usage, "prompt_tokens"),
+        // More cache than prompt means that the prompt count left it out, as a
+        // proxy can report it. The prompt is then already the uncached part.
+        input: if cached <= prompt {
+            prompt - cached
+        } else {
+            prompt
+        },
         output: number_field(usage, "completion_tokens"),
-        cache_read: number_field(usage, "cache_read_tokens"),
-        cache_write: number_field(usage, "cache_write_tokens"),
+        cache_read,
+        cache_write,
         cache_write_1h: 0,
         reasoning: 0,
     }
@@ -238,7 +252,7 @@ mod tests {
 
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].client, "opencodereview");
-        assert_eq!(msgs[0].tokens.input, 1000);
+        assert_eq!(msgs[0].tokens.input, 400);
         assert_eq!(msgs[0].tokens.output, 200);
         assert_eq!(msgs[0].tokens.cache_read, 500);
         assert_eq!(msgs[0].tokens.cache_write, 100);
@@ -246,6 +260,37 @@ mod tests {
         assert_eq!(msgs[0].duration_ms, Some(1500));
         assert_eq!(msgs[0].session_id, "test-session-123");
         assert!(msgs[0].workspace_key.is_some());
+    }
+
+    #[test]
+    fn counts_the_cached_part_of_the_prompt_once() {
+        // (prompt, cache read, cache write) -> uncached input
+        for (prompt, read, write, input) in [
+            (100_000, 90_000, 0, 10_000),
+            (100_000, 60_000, 30_000, 10_000),
+            (100_000, 60_000, 40_000, 0),
+            (100_000, 0, 0, 100_000),
+            // Prompt counts that leave the cache out are kept.
+            (10_000, 90_000, 0, 10_000),
+            (10_000, 6_000, 6_000, 10_000),
+        ] {
+            let msgs = parse_events(&llm_response(
+                "2026-01-15T10:00:05Z",
+                "claude-sonnet-4-20250514",
+                prompt,
+                2_000,
+                read,
+                write,
+            ));
+            assert_eq!(msgs.len(), 1);
+            let tokens = &msgs[0].tokens;
+            assert_eq!(
+                (tokens.input, tokens.cache_read, tokens.cache_write),
+                (input, read, write),
+                "prompt {prompt}, cache read {read}, cache write {write}"
+            );
+            assert_eq!(tokens.output, 2_000);
+        }
     }
 
     #[test]

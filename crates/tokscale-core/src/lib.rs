@@ -20771,7 +20771,7 @@ mod tests {
 
             assert_eq!(messages.len(), 2);
             assert!(messages.iter().all(|m| m.client == "opencodereview"));
-            assert_eq!(messages.iter().map(|m| m.tokens.input).sum::<i64>(), 1300);
+            assert_eq!(messages.iter().map(|m| m.tokens.input).sum::<i64>(), 700);
             assert_eq!(messages.iter().map(|m| m.tokens.output).sum::<i64>(), 250);
             assert_eq!(
                 messages.iter().map(|m| m.tokens.cache_read).sum::<i64>(),
