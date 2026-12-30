@@ -2745,29 +2745,29 @@ fn extract_headless_usage(value: &Value) -> Option<CodexHeadlessUsage> {
         .or_else(|| extract_i64(usage.get("completion_tokens")))
         .or_else(|| extract_i64(usage.get("output")))
         .unwrap_or(0);
-    let cached_tokens = extract_i64(usage.get("cached_input_tokens"))
+    let cached = extract_i64(usage.get("cached_input_tokens"))
         .or_else(|| extract_i64(usage.get("cache_read_input_tokens")))
         .or_else(|| extract_i64(usage.get("cached_tokens")))
-        .unwrap_or(0);
+        .or_else(|| extract_i64(usage.pointer("/input_tokens_details/cached_tokens")))
+        .or_else(|| extract_i64(usage.pointer("/prompt_tokens_details/cached_tokens")));
+    let cached_tokens = cached.unwrap_or(0);
 
     let model = extract_model_from_value(value)
         .or_else(|| value.get("data").and_then(extract_model_from_value));
     let timestamp_ms = extract_timestamp_from_value(value);
 
     Some(CodexHeadlessUsage {
-        has_supported_counters: [
-            "input_tokens",
-            "prompt_tokens",
-            "input",
-            "output_tokens",
-            "completion_tokens",
-            "output",
-            "cached_input_tokens",
-            "cache_read_input_tokens",
-            "cached_tokens",
-        ]
-        .iter()
-        .any(|key| extract_i64(usage.get(*key)).is_some()),
+        has_supported_counters: cached.is_some()
+            || [
+                "input_tokens",
+                "prompt_tokens",
+                "input",
+                "output_tokens",
+                "completion_tokens",
+                "output",
+            ]
+            .iter()
+            .any(|key| extract_i64(usage.get(*key)).is_some()),
         input: input_tokens.saturating_sub(cached_tokens),
         output: output_tokens,
         cached: cached_tokens,
@@ -3322,6 +3322,36 @@ mod tests {
         assert_eq!(messages[0].tokens.input, 100);
         assert_eq!(messages[0].tokens.output, 30);
         assert_eq!(messages[0].tokens.cache_read, 20);
+    }
+
+    #[test]
+    fn headless_usage_keeps_nested_cached_input() {
+        for content in [
+            r#"{"type":"response.completed","response":{"model":"fixture-model","usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":20},"output_tokens":30}}}"#,
+            r#"{"model":"fixture-model","usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":20},"completion_tokens":30}}"#,
+        ] {
+            let file = create_test_file(content);
+            let messages = parse_codex_file(file.path());
+
+            assert_eq!(messages.len(), 1);
+            let tokens = &messages[0].tokens;
+            assert_eq!(
+                (tokens.input, tokens.cache_read, tokens.output),
+                (100, 20, 30)
+            );
+            assert_eq!(tokens.total(), 150);
+        }
+    }
+
+    #[test]
+    fn headless_usage_keeps_explicit_flat_cached_input() {
+        let content = r#"{"type":"turn.completed","model":"fixture-model","usage":{"input_tokens":120,"cached_input_tokens":0,"input_tokens_details":{"cached_tokens":20},"output_tokens":30}}"#;
+        let file = create_test_file(content);
+        let messages = parse_codex_file(file.path());
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 120);
+        assert_eq!(messages[0].tokens.cache_read, 0);
     }
 
     #[test]
