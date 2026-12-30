@@ -33,6 +33,7 @@ use std::sync::Mutex;
 /// collapses them to a single name instead of letting every thread become its
 /// own Agents row.
 pub const CODEX_DEFAULT_AGENT: &str = "Codex";
+const T3_CODE_AGENT: &str = "T3 Code";
 /// Agents-tab bucket for threads Codex started itself: any `source.subagent`
 /// variant, e.g. the `thread_spawn` workers of Ultra mode's orchestrated team.
 /// Guardian reviews have their own bucket.
@@ -1511,6 +1512,15 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                             CODEX_GUARDIAN_AGENT
                         } else if state.session_is_subagent {
                             CODEX_SUBAGENT_AGENT
+                        } else if !state.session_owned_by_openclaw
+                            && (state.session_agent.as_deref() == Some(T3_CODE_AGENT)
+                                || payload.originator.as_deref().is_some_and(|name| {
+                                    name.trim().eq_ignore_ascii_case(T3_CODE_AGENT)
+                                }))
+                        {
+                            // Keep the rollout in Codex's deduplication path. Later
+                            // metadata can omit the original app-server client name.
+                            T3_CODE_AGENT
                         } else {
                             CODEX_DEFAULT_AGENT
                         }
@@ -4607,6 +4617,38 @@ mod tests {
 
         assert_eq!(messages.len(), 1);
         messages[0].agent.as_ref().map(ToString::to_string)
+    }
+
+    #[test]
+    fn t3_code_changes_only_the_agent_of_a_codex_turn() {
+        let rollout = concat!(
+            r#"{"type":"session_meta","payload":{"id":"thread-1","originator":"T3 Code","source":"vscode"}}"#,
+            "\n",
+            r#"{"type":"session_meta","payload":{"id":"thread-1","source":"vscode"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"model":"gpt-5.2"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":3}}}}"#,
+        );
+        for (originator, expected) in [("T3 Code", "T3 Code"), ("Codex Desktop", "Codex")] {
+            let file = create_test_file(&rollout.replace("T3 Code", originator));
+            let messages = parse_codex_file(file.path());
+            assert_eq!(messages.len(), 1);
+            let message = &messages[0];
+            assert_eq!(message.client, "codex");
+            assert_eq!(message.agent.as_deref(), Some(expected));
+            assert_eq!(message.tokens.input, 8);
+            assert_eq!(message.tokens.cache_read, 2);
+            assert_eq!(message.tokens.output, 3);
+        }
+    }
+
+    #[test]
+    fn t3_code_preserves_subagent_attribution() {
+        let agent = single_turn_agent(
+            r#"{"type":"session_meta","payload":{"originator":"T3 Code","thread_source":"subagent"}}"#,
+        );
+        assert_eq!(agent.as_deref(), Some(CODEX_SUBAGENT_AGENT));
     }
 
     #[test]

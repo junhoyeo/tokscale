@@ -24200,7 +24200,7 @@ mod tests {
         .unwrap();
 
         let shared_content = concat!(
-            r#"{"timestamp":"2026-06-22T08:00:00Z","type":"session_meta","payload":{"id":"55555555-5555-7555-8555-555555555555","source":"interactive","model_provider":"openai","cwd":"/repo"}}"#,
+            r#"{"timestamp":"2026-06-22T08:00:00Z","type":"session_meta","payload":{"id":"55555555-5555-7555-8555-555555555555","originator":"T3 Code","source":"vscode","model_provider":"openai","cwd":"/repo"}}"#,
             "\n",
             r#"{"timestamp":"2026-06-22T08:00:01Z","type":"turn_context","payload":{"model":"gpt-5.5"}}"#,
             "\n",
@@ -24254,6 +24254,14 @@ mod tests {
                 session_ids.contains("archived-only"),
                 "archived_sessions/archived-only.jsonl must be scanned and parsed"
             );
+
+            let t3: Vec<_> = messages
+                .iter()
+                .filter(|m| m.agent.as_deref() == Some("T3 Code"))
+                .collect();
+            assert_eq!(t3.len(), 1);
+            assert_eq!(t3[0].client, "codex");
+            assert_eq!(t3[0].tokens.input, 30);
 
             // 50 (live-only) + 70 (archived-only) + 30 (shared, once) = 150.
             assert_eq!(messages.iter().map(|m| m.tokens.input).sum::<i64>(), 150);

@@ -2464,7 +2464,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v20->v21: preserve exact token_count response evidence across scans.
         // v21->v22: apply recorded model/provider hints in headless captures.
         // v22->v23: split nested cached input out of headless prompt totals.
-        ClientId::Codex => 23,
+        // v23->v24: reattribute T3 Code rollouts in the Agents tab.
+        ClientId::Codex => 24,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
         // the recorded (end-anchored) timestamp directly. Follow-up to #890.
@@ -6660,7 +6661,7 @@ mod tests {
     #[test]
     fn historical_codex_cache_is_stale_before_decoding_old_state() {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        assert_eq!(identity.parser_version, 23);
+        assert_eq!(identity.parser_version, 24);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("old.bin");
         for bytes in [
@@ -8367,7 +8368,7 @@ mod tests {
         // rows, so it has to be asserted rather than assumed.
         // v21->v22 reparses headless captures with recorded attribution hints.
         // v22->v23 reparses headless captures with nested cached input counters.
-        assert_eq!(parser_version(ClientId::Codex), 23);
+        assert_eq!(parser_version(ClientId::Codex), 24);
         assert_eq!(parser_version(ClientId::Claude), 2);
     }
 
@@ -10334,7 +10335,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 23);
+        assert_eq!(cached.parser_version, 24);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -10443,7 +10444,7 @@ mod tests {
         let fresh_entry = fresh_cache
             .get(identity, &source)
             .expect("the production scan must persist the rebuilt shard");
-        assert_eq!(fresh_entry.parser_version, 23);
+        assert_eq!(fresh_entry.parser_version, 24);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the rebuilt shard must carry valid incremental metadata"
@@ -10563,7 +10564,7 @@ mod tests {
         let fresh_entry = fresh_cache
             .get(identity, &source)
             .expect("the production scan must persist the rebuilt shard");
-        assert_eq!(fresh_entry.parser_version, 23);
+        assert_eq!(fresh_entry.parser_version, 24);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
             "the rebuilt shard must carry valid incremental metadata"
@@ -10655,7 +10656,7 @@ mod tests {
             assert_eq!(missing_usage_warnings(), 0);
         }
         let entry = SourceMessageCache::load().get(identity, &source).unwrap();
-        assert_eq!(entry.parser_version, 23);
+        assert_eq!(entry.parser_version, 24);
         let state = &entry.codex_incremental.as_ref().unwrap().state;
         assert!(state.has_entered_review_mode);
         assert!(!state.has_own_turn_context);
