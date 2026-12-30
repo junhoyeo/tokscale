@@ -292,6 +292,8 @@ tokscale monthly --json            # 月別内訳をJSON形式で
 tokscale models --json > report.json   # ファイルに保存
 ```
 
+OpenCode の `tokscale models --json` レポートでは、出力と推論を別々に集計します。たとえば `totalOutput` が 1,400、`totalReasoning` が 600 なら、合計は 2,000 トークンです。最上位の `totalReasoning` は `entries` の各行の `reasoning` を合計した値なので、各行の値をさらに足すと推論トークンを二重に数えてしまいます。
+
 ### TUI機能
 
 インタラクティブTUIモードは以下を提供します：

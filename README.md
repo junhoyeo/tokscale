@@ -295,6 +295,8 @@ tokscale models --json > report.json   # Save to file
 tokscale sessions --json --today    # Sessions with project, model, tokens, cost and active window
 ```
 
+For OpenCode, `tokscale models --json` reports output and reasoning separately. If `totalOutput` is 1,400 and `totalReasoning` is 600, the two add up to 2,000 tokens. The top-level `totalReasoning` already sums the `reasoning` values in `entries`. Adding those rows again would double-count reasoning.
+
 ### TUI Features
 
 The interactive TUI mode provides:
