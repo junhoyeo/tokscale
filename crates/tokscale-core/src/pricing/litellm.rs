@@ -33,6 +33,32 @@ pub struct ModelPricing {
 }
 
 impl ModelPricing {
+    // The request-wide 272K calculator scales ordinary writes by the input
+    // ratio. A published long write rate must agree with that calculation.
+    pub(super) fn scaled_272k_write_rate(&self, high_input: f64) -> Option<f64> {
+        let input = self
+            .input_cost_per_token
+            .filter(|v| v.is_finite() && *v > 0.0)?;
+        let write = self
+            .cache_creation_input_token_cost
+            .filter(|v| v.is_finite() && *v >= 0.0)?;
+        Some(write * (high_input / input))
+    }
+
+    pub(super) fn matches_272k_write_rate(
+        &self,
+        high_input: Option<f64>,
+        listed: Option<f64>,
+    ) -> bool {
+        let (Some(derived), Some(listed)) = (
+            high_input.and_then(|v| self.scaled_272k_write_rate(v)),
+            listed,
+        ) else {
+            return false;
+        };
+        derived.is_finite() && (derived - listed).abs() <= listed * 1e-9
+    }
+
     /// Every rate this row can carry, base rates and long-context tiers alike,
     /// as one list.
     ///

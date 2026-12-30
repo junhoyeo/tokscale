@@ -9883,6 +9883,46 @@ fn pricing_explain_fixture_cmd(tmp: &Path) -> Command {
 }
 
 #[test]
+fn pricing_explain_applies_the_example_gateway_policy_in_json_and_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    prime_pricing_cache(tmp.path());
+    fs::write(
+        tmp.path().join(".config/tokscale/custom-pricing.json"),
+        include_str!("../../../examples/custom-pricing.json"),
+    )
+    .unwrap();
+    let session = tmp
+        .path()
+        .join(".local/share/opencode/storage/message/gateway");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(
+        session.join("msg_1.json"),
+        r#"{
+          "id":"msg_1", "sessionID":"gateway", "role":"assistant",
+          "modelID":"vendor/gpt-6.1-sol", "providerID":"vendor", "cost":0,
+          "tokens":{"input":270540,"output":630,"reasoning":0,"cache":{"read":7936,"write":0}},
+          "time":{"created":1736510400000}
+        }"#,
+    )
+    .unwrap();
+
+    let json = pricing_explain_fixture_cmd(tmp.path())
+        .args(["--billing-provider", "vendor", "--json"])
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+    let row = &report[0];
+    assert_eq!(row["pricingPolicy"], "full_request_272k");
+    assert_eq!(row["rateBasis"], "above_272k_tokens");
+    assert!((row["finalEstimate"].as_f64().unwrap() - 1.0931972).abs() < 1e-9);
+    pricing_explain_fixture_cmd(tmp.path())
+        .args(["--billing-provider", "vendor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("above_272k_tokens"));
+}
+
+#[test]
 fn pricing_explain_names_submission_safety_gap_in_json_and_text() {
     let tmp = TempDir::new().unwrap();
     write_codex_token_session(

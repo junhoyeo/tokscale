@@ -207,11 +207,7 @@ fn kunavo_272k_rates(tiers: &[serde_json::Value], base: &ModelPricing) -> Option
     }
     let tier: ModelCostTier = serde_json::from_value(raw.clone()).ok()?;
     let high_input = per_token(tier.input?)?;
-    // This calculator derives long cache writes from the input ratio.
-    let derived =
-        base.cache_creation_input_token_cost? * (high_input / base.input_cost_per_token?);
-    let listed = per_token(tier.cache_write?)?;
-    if !derived.is_finite() || (derived - listed).abs() > listed * 1e-9 {
+    if !base.matches_272k_write_rate(Some(high_input), tier.cache_write.and_then(per_token)) {
         return None;
     }
     Some((

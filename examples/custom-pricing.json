@@ -21,6 +21,21 @@
         "input_cost_per_million_tokens": 0,
         "output_cost_per_million_tokens": 0
       }
+    },
+    {
+      "provider_id": "vendor",
+      "model_id": "vendor/gpt-6.1-sol",
+      "pricing_policy": "full_request_272k",
+      "pricing": {
+        "input_cost_per_million_tokens": 2,
+        "output_cost_per_million_tokens": 10,
+        "cache_read_input_token_cost_per_million_tokens": 0.1,
+        "cache_creation_input_token_cost_per_million_tokens": 2.5,
+        "input_cost_per_million_tokens_above_272k_tokens": 4,
+        "output_cost_per_million_tokens_above_272k_tokens": 15,
+        "cache_read_input_token_cost_per_million_tokens_above_272k_tokens": 0.2,
+        "cache_creation_input_token_cost_per_million_tokens_above_272k_tokens": 5
+      }
     }
   ]
 }

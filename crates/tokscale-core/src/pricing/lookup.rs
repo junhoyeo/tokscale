@@ -1,4 +1,4 @@
-use super::{aliases, litellm::ModelPricing, self_hosted};
+use super::{aliases, custom::CustomPricingPolicy, litellm::ModelPricing, self_hosted};
 use crate::{provider_identity, strip_parenthesized_reasoning_tier, TokenBreakdown};
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -187,6 +187,8 @@ impl ResolutionKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolutionEvidence {
     pub kind: ResolutionKind,
+    /// Only an exact provider override can supply a request-wide custom policy.
+    pub custom_pricing_policy: Option<CustomPricingPolicy>,
     /// Number of usable candidates considered by a fuzzy lookup. Deterministic
     /// paths report one.
     pub candidate_count: usize,
@@ -217,6 +219,7 @@ impl ResolutionEvidence {
     pub(super) fn deterministic(kind: ResolutionKind) -> Self {
         Self {
             kind,
+            custom_pricing_policy: None,
             candidate_count: 1,
             price_consensus: true,
             exact_model_identity: true,
@@ -285,6 +288,7 @@ impl ResolutionEvidence {
             } else {
                 donor.kind
             },
+            custom_pricing_policy: None,
             candidate_count: self.candidate_count.max(donor.candidate_count),
             price_consensus: self.price_consensus && donor.price_consensus,
             exact_model_identity: self.exact_model_identity && donor.exact_model_identity,
@@ -2225,7 +2229,7 @@ fn is_anthropic_haiku_55_catalog_result(result: &LookupResult) -> bool {
     is_public_pricing_catalog_result(result) && is_anthropic_haiku_55_model(&result.matched_key)
 }
 
-fn anthropic_haiku_55_prompt_tokens(usage: &TokenBreakdown) -> i64 {
+fn prompt_tokens_with_cache(usage: &TokenBreakdown) -> i64 {
     usage
         .input
         .max(0)
@@ -2238,7 +2242,7 @@ fn needs_anthropic_haiku_55_100k_tier_borrow(
     usage: &TokenBreakdown,
 ) -> bool {
     is_anthropic_haiku_55_catalog_result(result)
-        && anthropic_haiku_55_prompt_tokens(usage)
+        && prompt_tokens_with_cache(usage)
             > ANTHROPIC_HAIKU_55_PRICING_THRESHOLD_TOKENS
         // This branch is only for a base-complete hinted row whose tier is the
         // remaining gap. Base bucket and ordinary 1-hour borrowing retain the
@@ -2357,7 +2361,7 @@ fn uncovered_required_request_tiers(
 
     let valid = |rate: Option<f64>| rate.is_some_and(is_valid_price_value);
     let cache_write = usage.cache_write.max(0);
-    let prompt_tokens = anthropic_haiku_55_prompt_tokens(usage);
+    let prompt_tokens = prompt_tokens_with_cache(usage);
 
     // OpenAI's 272K card is request-wide. Once a catalog row publishes any
     // part of that card, every populated request bucket needs its matching high
@@ -2613,7 +2617,7 @@ fn should_prefer_openai_tiered_litellm(
 // fire over an OpenRouter entry that actually had cache-read pricing,
 // silently dropping it. cache_read is now required present+valid like
 // input/output, symmetric with them, for this preference decision only.
-fn has_complete_openai_272k_pricing(pricing: &ModelPricing) -> bool {
+pub(super) fn has_complete_openai_272k_pricing(pricing: &ModelPricing) -> bool {
     has_valid_rate_pair(
         pricing.input_cost_per_token,
         pricing.input_cost_per_token_above_272k_tokens,
@@ -2640,11 +2644,7 @@ fn compute_anthropic_haiku_55_full_request_100k_cost(
     apply_request_tier: bool,
 ) -> f64 {
     let mut pricing = result.pricing.clone();
-    let prompt_tokens = usage
-        .input
-        .max(0)
-        .saturating_add(usage.cache_read.max(0))
-        .saturating_add(usage.cache_write.max(0));
+    let prompt_tokens = prompt_tokens_with_cache(usage);
 
     // Anthropic documents the request-wide switch and every threshold bucket:
     // https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing
@@ -2974,6 +2974,11 @@ fn compute_google_gemini_full_request_200k_cost(
     )
 }
 
+pub(super) fn above_full_request_272k(usage: &TokenBreakdown, multi_call_aggregate: bool) -> bool {
+    !multi_call_aggregate
+        && prompt_tokens_with_cache(usage) > TIERED_PRICING_THRESHOLD_272K_TOKENS as i64
+}
+
 pub(super) fn compute_cost_for_lookup(
     result: &LookupResult,
     provider_id: Option<&str>,
@@ -3007,35 +3012,40 @@ fn compute_cost_for_lookup_inner(
             usage.reasoning,
         )
     };
-    if uses_anthropic_haiku_55_full_request_100k_pricing(result) {
-        return compute_anthropic_haiku_55_full_request_100k_cost(
-            result,
-            usage,
-            !multi_call_aggregate,
-        );
-    }
-    if uses_xai_full_request_200k_pricing(result, provider_id) {
-        return compute_xai_full_request_200k_cost(result, usage, !multi_call_aggregate);
-    }
-    if uses_google_gemini_full_request_200k_pricing(result, provider_id) {
-        return compute_google_gemini_full_request_200k_cost(result, usage, !multi_call_aggregate);
-    }
+    if result.source == "Custom" {
+        if result.evidence.custom_pricing_policy != Some(CustomPricingPolicy::FullRequest272k) {
+            return calculate(&result.pricing);
+        }
+    } else {
+        if uses_anthropic_haiku_55_full_request_100k_pricing(result) {
+            return compute_anthropic_haiku_55_full_request_100k_cost(
+                result,
+                usage,
+                !multi_call_aggregate,
+            );
+        }
+        if uses_xai_full_request_200k_pricing(result, provider_id) {
+            return compute_xai_full_request_200k_cost(result, usage, !multi_call_aggregate);
+        }
+        if uses_google_gemini_full_request_200k_pricing(result, provider_id) {
+            return compute_google_gemini_full_request_200k_cost(
+                result,
+                usage,
+                !multi_call_aggregate,
+            );
+        }
 
-    let total_input = usage
-        .input
-        .max(0)
-        .saturating_add(usage.cache_read.max(0))
-        .saturating_add(usage.cache_write.max(0));
-    let kunavo = result.source == "Models.dev"
-        && super::models_dev::uses_kunavo_272k_card(&result.matched_key);
-    if !kunavo && !uses_openai_full_request_272k_pricing(result, provider_id) {
-        return calculate(&result.pricing);
+        let kunavo = result.source == "Models.dev"
+            && super::models_dev::uses_kunavo_272k_card(&result.matched_key);
+        if !kunavo && !uses_openai_full_request_272k_pricing(result, provider_id) {
+            return calculate(&result.pricing);
+        }
     }
 
     let mut pricing = result.pricing.clone();
     // Like xAI's 200K tier, the 272K tier is selected per request, so a
     // multi-call aggregate stays on the base rates.
-    if multi_call_aggregate || total_input <= TIERED_PRICING_THRESHOLD_272K_TOKENS as i64 {
+    if !above_full_request_272k(usage, multi_call_aggregate) {
         pricing.input_cost_per_token_above_272k_tokens = None;
         pricing.output_cost_per_token_above_272k_tokens = None;
         pricing.cache_read_input_token_cost_above_272k_tokens = None;
@@ -3046,10 +3056,7 @@ fn compute_cost_for_lookup_inner(
         .input_cost_per_token_above_272k_tokens
         .filter(|price| is_valid_price_value(*price))
     {
-        let input_multiplier = pricing
-            .input_cost_per_token
-            .filter(|base| is_valid_price_value(*base) && *base > 0.0)
-            .map(|base| high / base);
+        let high_write = pricing.scaled_272k_write_rate(high);
         for rate in [
             &mut pricing.input_cost_per_token,
             &mut pricing.input_cost_per_token_above_128k_tokens,
@@ -3060,15 +3067,9 @@ fn compute_cost_for_lookup_inner(
             *rate = Some(high);
         }
 
-        if let (Some(multiplier), Some(cache_write_price)) = (
-            input_multiplier,
-            pricing
-                .cache_creation_input_token_cost
-                .filter(|price| is_valid_price_value(*price)),
-        ) {
-            let high = Some(cache_write_price * multiplier);
-            pricing.cache_creation_input_token_cost = high;
-            pricing.cache_creation_input_token_cost_above_200k_tokens = high;
+        if high_write.is_some() {
+            pricing.cache_creation_input_token_cost = high_write;
+            pricing.cache_creation_input_token_cost_above_200k_tokens = high_write;
         }
     }
     if let Some(high) = pricing
@@ -4289,6 +4290,7 @@ fn select_best_match(
                 matched_key: (*k).clone(),
                 evidence: ResolutionEvidence {
                     kind,
+                    custom_pricing_policy: None,
                     candidate_count,
                     price_consensus,
                     exact_model_identity: terminal_model_identity(requested_model_id)

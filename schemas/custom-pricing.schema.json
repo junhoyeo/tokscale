@@ -32,11 +32,20 @@
             "type": "string",
             "pattern": "\\S"
           },
-          "pricing": {
-            "$ref": "#/$defs/pricing"
+          "pricing_policy": {
+            "const": "full_request_272k",
+            "description": "Exact raw model only. Above 272,000 input tokens including reads and writes, apply long rates to the entire request. Aggregates use base rates."
           },
+          "pricing": { "type": "object" },
           "notes": {},
           "source": {}
+        },
+        "if": { "required": ["pricing_policy"] },
+        "then": {
+          "properties": { "pricing": { "$ref": "#/$defs/fullRequest272kPricing" } }
+        },
+        "else": {
+          "properties": { "pricing": { "$ref": "#/$defs/pricing" } }
         },
         "additionalProperties": false
       }
@@ -44,6 +53,65 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "fullRequest272kPricing": {
+      "type": "object",
+      "description": "One unit per base and long rate. Tokscale also checks that the cache write rate scales by the input rate ratio.",
+      "properties": {
+        "input_cost_per_million_tokens": {"type": "number", "exclusiveMinimum": 0},
+        "input_cost_per_token": {"type": "number", "exclusiveMinimum": 0},
+        "output_cost_per_million_tokens": {"type": "number", "minimum": 0},
+        "output_cost_per_token": {"type": "number", "minimum": 0},
+        "cache_read_input_token_cost_per_million_tokens": {"type": "number", "minimum": 0},
+        "cache_read_input_token_cost": {"type": "number", "minimum": 0},
+        "cache_creation_input_token_cost_per_million_tokens": {"type": "number", "minimum": 0},
+        "cache_creation_input_token_cost": {"type": "number", "minimum": 0},
+        "input_cost_per_million_tokens_above_272k_tokens": {"type": "number", "minimum": 0},
+        "input_cost_per_token_above_272k_tokens": {"type": "number", "minimum": 0},
+        "output_cost_per_million_tokens_above_272k_tokens": {"type": "number", "minimum": 0},
+        "output_cost_per_token_above_272k_tokens": {"type": "number", "minimum": 0},
+        "cache_read_input_token_cost_per_million_tokens_above_272k_tokens": {"type": "number", "minimum": 0},
+        "cache_read_input_token_cost_above_272k_tokens": {"type": "number", "minimum": 0},
+        "cache_creation_input_token_cost_per_million_tokens_above_272k_tokens": {"type": "number", "minimum": 0},
+        "cache_creation_input_token_cost_above_272k_tokens": {"type": "number", "minimum": 0},
+        "notes": {},
+        "source": {}
+      },
+      "additionalProperties": false,
+      "allOf": [
+        { "oneOf": [
+          { "required": ["input_cost_per_million_tokens"] },
+          { "required": ["input_cost_per_token"] }
+        ] },
+        { "oneOf": [
+          { "required": ["output_cost_per_million_tokens"] },
+          { "required": ["output_cost_per_token"] }
+        ] },
+        { "oneOf": [
+          { "required": ["cache_read_input_token_cost_per_million_tokens"] },
+          { "required": ["cache_read_input_token_cost"] }
+        ] },
+        { "oneOf": [
+          { "required": ["cache_creation_input_token_cost_per_million_tokens"] },
+          { "required": ["cache_creation_input_token_cost"] }
+        ] },
+        { "oneOf": [
+          { "required": ["input_cost_per_million_tokens_above_272k_tokens"] },
+          { "required": ["input_cost_per_token_above_272k_tokens"] }
+        ] },
+        { "oneOf": [
+          { "required": ["output_cost_per_million_tokens_above_272k_tokens"] },
+          { "required": ["output_cost_per_token_above_272k_tokens"] }
+        ] },
+        { "oneOf": [
+          { "required": ["cache_read_input_token_cost_per_million_tokens_above_272k_tokens"] },
+          { "required": ["cache_read_input_token_cost_above_272k_tokens"] }
+        ] },
+        { "oneOf": [
+          { "required": ["cache_creation_input_token_cost_per_million_tokens_above_272k_tokens"] },
+          { "required": ["cache_creation_input_token_cost_above_272k_tokens"] }
+        ] }
+      ]
+    },
     "pricing": {
       "type": "object",
       "properties": {
