@@ -3215,7 +3215,8 @@ fn scan_all_clients_with_env_strategy_inner(
     // the Codex roots as lookup inputs for an OpenClaw-only scan: the parse
     // lanes hand those rollouts to the openclaw lane and the client filter
     // drops the rest, so Codex usage is never output unrequested.
-    if enabled.contains(&ClientId::OpenClaw) {
+    // T3 Code also uses the Codex roots. Scan once, then filter by originator.
+    if enabled.contains(&ClientId::OpenClaw) || enabled.contains(&ClientId::T3Code) {
         enabled_with_lookups.insert(ClientId::Codex);
     }
 
@@ -3242,6 +3243,7 @@ fn scan_all_clients_with_env_strategy_inner(
             client_id,
             ClientId::OpenCode
                 | ClientId::Codex
+                | ClientId::T3Code
                 | ClientId::Mcode
                 | ClientId::OpenClaw
                 | ClientId::RooCode

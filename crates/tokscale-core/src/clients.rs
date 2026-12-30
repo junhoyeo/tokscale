@@ -1325,6 +1325,20 @@ define_clients!(
         parse_local: true,
         // Endpoint receipts can repeat usage already logged by agent clients.
         submit_default: false
+    },
+    T3Code = 68 => {
+        id: "t3code",
+        display: "T3 Code",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-t3code.png"),
+        root: PathRoot::EnvVar {
+            var: "CODEX_HOME",
+            fallback_relative: ".codex",
+        },
+        relative: "sessions",
+        pattern: "*.jsonl*",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 

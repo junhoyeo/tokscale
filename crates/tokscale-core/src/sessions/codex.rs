@@ -33,7 +33,7 @@ use std::sync::Mutex;
 /// collapses them to a single name instead of letting every thread become its
 /// own Agents row.
 pub const CODEX_DEFAULT_AGENT: &str = "Codex";
-const T3_CODE_AGENT: &str = "T3 Code";
+pub(crate) const T3_CODE_CLIENT_ID: &str = "t3code";
 /// Agents-tab bucket for threads Codex started itself: any `source.subagent`
 /// variant, e.g. the `thread_spawn` workers of Ultra mode's orchestrated team.
 /// Guardian reviews have their own bucket.
@@ -437,6 +437,9 @@ pub(crate) struct CodexParseState {
     /// across incremental re-parses of appended chunks.
     #[serde(default)]
     pub session_owned_by_openclaw: bool,
+    /// Persist the app-server originator across incremental reads.
+    #[serde(default)]
+    pub session_owned_by_t3code: bool,
     /// `turn_id` of the turn being read, from its `task_started` /
     /// `turn_context`. Attributes each token_count to the turn that produced
     /// it, which is the granularity OpenClaw's transcript mirror uses when it
@@ -1460,6 +1463,10 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                     if codex_originator_is_openclaw(payload.originator.as_deref()) {
                         state.session_owned_by_openclaw = true;
                     }
+                    state.session_owned_by_t3code |= payload
+                        .originator
+                        .as_deref()
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case("T3 Code"));
                     if codex_source_is_exec(payload.source.as_ref()) {
                         state.session_is_headless = true;
                     }
@@ -1512,15 +1519,6 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                             CODEX_GUARDIAN_AGENT
                         } else if state.session_is_subagent {
                             CODEX_SUBAGENT_AGENT
-                        } else if !state.session_owned_by_openclaw
-                            && (state.session_agent.as_deref() == Some(T3_CODE_AGENT)
-                                || payload.originator.as_deref().is_some_and(|name| {
-                                    name.trim().eq_ignore_ascii_case(T3_CODE_AGENT)
-                                }))
-                        {
-                            // Keep the rollout in Codex's deduplication path. Later
-                            // metadata can omit the original app-server client name.
-                            T3_CODE_AGENT
                         } else {
                             CODEX_DEFAULT_AGENT
                         }
@@ -2015,6 +2013,8 @@ fn new_codex_usage_message(
             OPENCLAW_CLIENT_ID,
             state.session_id_from_meta.as_deref().unwrap_or(session_id),
         )
+    } else if state.session_owned_by_t3code {
+        (T3_CODE_CLIENT_ID, session_id)
     } else {
         ("codex", session_id)
     };
@@ -2704,7 +2704,11 @@ fn parse_codex_headless_line(
 
     let used_fallback_timestamp = usage.timestamp_ms.is_none();
     let mut message = UnifiedMessage::new_with_agent(
-        "codex",
+        if state.session_owned_by_t3code {
+            T3_CODE_CLIENT_ID
+        } else {
+            "codex"
+        },
         model.clone(),
         provider,
         session_id,
@@ -4620,7 +4624,7 @@ mod tests {
     }
 
     #[test]
-    fn t3_code_changes_only_the_agent_of_a_codex_turn() {
+    fn t3_code_changes_only_the_client_of_a_codex_turn() {
         let rollout = concat!(
             r#"{"type":"session_meta","payload":{"id":"thread-1","originator":"T3 Code","source":"vscode"}}"#,
             "\n",
@@ -4630,13 +4634,13 @@ mod tests {
             "\n",
             r#"{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":3}}}}"#,
         );
-        for (originator, expected) in [("T3 Code", "T3 Code"), ("Codex Desktop", "Codex")] {
+        for (originator, expected) in [("T3 Code", "t3code"), ("Codex Desktop", "codex")] {
             let file = create_test_file(&rollout.replace("T3 Code", originator));
             let messages = parse_codex_file(file.path());
             assert_eq!(messages.len(), 1);
             let message = &messages[0];
-            assert_eq!(message.client, "codex");
-            assert_eq!(message.agent.as_deref(), Some(expected));
+            assert_eq!(message.client, expected);
+            assert_eq!(message.agent.as_deref(), Some(CODEX_DEFAULT_AGENT));
             assert_eq!(message.tokens.input, 8);
             assert_eq!(message.tokens.cache_read, 2);
             assert_eq!(message.tokens.output, 3);

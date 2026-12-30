@@ -79,7 +79,8 @@ const COPILOT_CACHE_FORMAT_VERSION: u32 = 21;
 const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
 // Store confirmed response IDs outside the shared message layout. This
 // preserves unrelated clients' shards, especially retained Claude history.
-const CODEX_CACHE_FORMAT_VERSION: u32 = 18;
+// Incremental parse state now remembers T3 Code ownership.
+const CODEX_CACHE_FORMAT_VERSION: u32 = 22;
 const GROK_CACHE_FORMAT_VERSION: u32 = 19;
 const _: () = assert!(CODEX_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
 // Store the append checkpoint only on Droid shards.
@@ -1488,6 +1489,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             pending_turn_start: state.pending_turn_start,
             forked_child_task_started_turn_ids: state.forked_child_task_started_turn_ids,
             forked_child_is_user_fork: state.forked_child_is_user_fork,
+            session_owned_by_t3code: false,
             session_owned_by_openclaw: state.session_owned_by_openclaw,
             current_turn_id: state.current_turn_id,
             turn_id_announced_by_task_started: state.turn_id_announced_by_task_started,
@@ -1635,6 +1637,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             pending_turn_start: state.pending_turn_start,
             forked_child_task_started_turn_ids: state.forked_child_task_started_turn_ids,
             forked_child_is_user_fork: state.forked_child_is_user_fork,
+            session_owned_by_t3code: false,
             session_owned_by_openclaw: state.session_owned_by_openclaw,
             current_turn_id: state.current_turn_id,
             turn_id_announced_by_task_started: state.turn_id_announced_by_task_started,
@@ -1786,6 +1789,7 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             pending_turn_start: state.pending_turn_start,
             forked_child_task_started_turn_ids: state.forked_child_task_started_turn_ids,
             forked_child_is_user_fork: state.forked_child_is_user_fork,
+            session_owned_by_t3code: false,
             session_owned_by_openclaw: state.session_owned_by_openclaw,
             current_turn_id: state.current_turn_id,
             turn_id_announced_by_task_started: state.turn_id_announced_by_task_started,
@@ -2464,7 +2468,7 @@ fn parser_version(client: ClientId) -> u32 {
         // v20->v21: preserve exact token_count response evidence across scans.
         // v21->v22: apply recorded model/provider hints in headless captures.
         // v22->v23: split nested cached input out of headless prompt totals.
-        // v23->v24: reattribute T3 Code rollouts in the Agents tab.
+        // v23->v24: attribute T3 Code rollouts to their own client.
         ClientId::Codex => 24,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
@@ -2846,6 +2850,7 @@ fn parser_version(client: ClientId) -> u32 {
         // v2: model path sanitization and distinct prefix-cache write tokens.
         // v3: reject one-character names derived from filesystem paths.
         ClientId::Vllm => 3,
+        ClientId::T3Code => 1,
         // Shared-family members are versioned by `SHARED_PARSER_FAMILIES`
         // through the roster lookup at the top of this function. Listing
         // them here keeps the match exhaustive at compile time; reaching

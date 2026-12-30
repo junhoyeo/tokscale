@@ -96,6 +96,7 @@ pub const CLIENT_UI: [ClientUi; ClientId::COUNT] = [
     ClientUi { hotkey: '$' }, // Factory Cloud
     ClientUi { hotkey: '&' }, // Code AF
     ClientUi { hotkey: '^' }, // vLLM
+    ClientUi { hotkey: '*' }, // T3 Code
 ];
 
 pub fn display_name(client: ClientId) -> &'static str {

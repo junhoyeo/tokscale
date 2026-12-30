@@ -2,6 +2,13 @@
   "retrieved": "2026-10-21",
   "note": "Icons from the logo column of README.md's Overview table, resized to 64x64 tiles (transparent ones on white, wide ones fitted into the square). 9router.svg is the favicon of https://9router.com because the README has no 9Router row.",
   "files": {
+    "client-t3code.webp": {
+      "clients": [
+        "t3code"
+      ],
+      "source": ".github/assets/client-t3code.png",
+      "readme_row": "T3 Code"
+    },
     "client-aside.webp": {
       "clients": [
         "aside"
