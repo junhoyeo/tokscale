@@ -175,6 +175,69 @@ describeWithPostgres("submission security PostgreSQL integration", () => {
     await expectNoSubmission(victim);
   });
 
+  it("rejects a change of scan timezone before the same device can add a second day", async () => {
+    const a = await account();
+    const sql = database();
+    const original = payload("gpt-5", 900);
+    const shifted = payload("gpt-5", 900);
+    shifted.contributions[0].date = "2026-04-29";
+    shifted.meta.dateRange = { start: "2026-04-29", end: "2026-04-29" };
+    shifted.years[0].range = shifted.meta.dateRange;
+    const seoul = { parserVersions: { opencode: 1 }, fullHistory: true, bucketTimezone: "Asia/Seoul" };
+    const utc = { ...seoul, bucketTimezone: "UTC" };
+
+    // An old CLI can submit before and after this device first declares its zone.
+    expect((await submit(a.token, original)).status).toBe(200);
+    expect((await submit(a.token, { ...original, scanScope: seoul })).status).toBe(200);
+    expect((await submit(a.token, original)).status).toBe(200);
+    const totals = () => sql`SELECT total_tokens, submit_count FROM submissions WHERE user_id = ${a.id}`;
+    const [before] = await totals();
+    expect(Number(before.total_tokens)).toBe(1000);
+    const conflict = await submit(a.token, { ...shifted, scanScope: utc });
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json()).error).toContain("Asia/Seoul");
+    const unpinned = await submit(a.token, { ...shifted, scanScope: { ...utc, bucketTimezone: null } });
+    expect(unpinned.status).toBe(409);
+    const [after] = await totals();
+    expect(after).toEqual(before);
+
+    // A legitimate same-zone partial rescan still cannot erase history.
+    const partial = { ...payload("gpt-5", 100), scanScope: { ...seoul, fullHistory: false } };
+    expect((await submit(a.token, partial)).status).toBe(200);
+    const [retained] = await totals();
+    expect(Number(retained.total_tokens)).toBe(1000);
+
+    const other = { ...shifted, device: { id: "second-device" }, scanScope: utc };
+    expect((await submit(a.token, other)).status).toBe(200);
+    const [combined] = await sql`SELECT total_tokens FROM submissions WHERE user_id = ${a.id}`;
+    expect(Number(combined.total_tokens)).toBe(2000);
+  });
+
+  it("serializes simultaneous first pins and does not rekey the winner", async () => {
+    const a = await account();
+    const zones = ["Asia/Seoul", "America/Los_Angeles"];
+    const request = (bucketTimezone: string) => submit(a.token, {
+      ...payload(),
+      scanScope: { parserVersions: { opencode: 1 }, fullHistory: false, bucketTimezone },
+    });
+    const responses = await Promise.all(zones.map(request));
+    expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+    const winner = zones[responses.findIndex((r) => r.ok)];
+    expect((await request(winner)).status).toBe(200);
+  });
+
+  it("does not bind imported or legacy usage to a scanner timezone", async () => {
+    const a = await account();
+    const scope = { parserVersions: { opencode: 1 }, fullHistory: true, bucketTimezone: "UTC" };
+    const imported = { ...payload(), scanScope: scope, provenance: { origin: "backfill" } };
+    expect((await submit(a.token, imported)).status).toBe(200);
+    const legacy = { ...payload(), device: undefined, scanScope: scope };
+    expect((await submit(a.token, legacy)).status).toBe(200);
+    const pins = await database()`SELECT bucket_timezone FROM submitted_devices WHERE user_id = ${a.id}`;
+    expect(pins).toHaveLength(2);
+    expect(pins.every((device) => device.bucket_timezone === null)).toBe(true);
+  });
+
   it("stores SQL and HTML model names literally without executing them", async () => {
     const a = await account();
     const model = "fake-'); UPDATE users SET leaderboard_hidden = true; DROP TABLE moderation_actions; -- <img src=x onerror=alert(1)>";

@@ -5798,6 +5798,9 @@ type TsRecountProofs = std::collections::BTreeMap<
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TsScanScope {
+    /// The pin actually used by this scan. Send null for a local fallback;
+    /// only older clients omit the field entirely.
+    bucket_timezone: Option<&'static str>,
     parser_versions: std::collections::BTreeMap<String, u32>,
     full_history: bool,
     full_history_clients: Vec<String>,
@@ -6197,6 +6200,7 @@ fn submit_scan_scope(
     };
     let every_client_complete = full_history_clients.len() == clients.len();
     Some(TsScanScope {
+        bucket_timezone: None,
         parser_versions,
         // Fail closed for receivers predating `fullHistoryClients`.
         full_history: full_history && every_client_complete,
@@ -8653,10 +8657,24 @@ fn run_submit_command(
             amp_full_history_safe,
         );
         if let Some(scope) = scan_scope.as_mut() {
+            scope.bucket_timezone = tokscale_core::BucketTimezone::from_scanner_settings(
+                &report_options.scanner_settings,
+            )
+            .pinned_name();
             withhold_coverage_for_clients(scope, &incomplete_source_clients);
         }
 
         println!("{}", "  Data to submit:".white());
+        if let Some(scope) = &scan_scope {
+            println!(
+                "{}",
+                format!(
+                    "    Day timezone: {}",
+                    scope.bucket_timezone.unwrap_or("local (not pinned)")
+                )
+                .bright_black()
+            );
+        }
         println!(
             "{}",
             format!(

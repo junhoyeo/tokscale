@@ -14,6 +14,22 @@ inflation without weakening that protection.
 > Several *adjacent* defects this document catalogued have since been fixed and
 > are marked inline — see "Already fixed" below.
 
+### Device timezone guard (#960)
+
+Device-aware CLI submissions declare the actual scan's `scanScope.bucketTimezone`.
+The first non-null pin is stored on the submitting user's device row. A later
+conflicting pin or an explicit unpinned scan (`null`) fails with HTTP 409 in the
+same transaction, before existing rows are merged. This also applies to filtered
+submissions. The caller can restore the previously used zone and retry. An older
+CLI that omits this field cannot participate in the check; it neither clears nor
+changes the stored pin. Backfills and the shared legacy bucket do not set it.
+
+This prevents a **new** split between declared zones. It cannot establish which
+zone an earlier CLI used, or tell a pruned session from a moved one. The existing
+reproduction for a payload without calendar identity still applies. Do not use
+this field, a date range, or the per-cell observations as authority to erase or
+replace a previously credited day.
+
 ### Already fixed
 
 Found while investigating #960, shipped separately, and no longer open:

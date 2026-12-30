@@ -378,6 +378,9 @@ export const submittedDevices = pgTable(
       .notNull()
       .defaultNow(),
     lastSubmittedAt: timestamp("last_submitted_at", { withTimezone: true }),
+    // First declared scanner zone for this device. Private, never the viewer's
+    // display timezone. Null until a compatible CLI sends a pinned scan.
+    bucketTimezone: varchar("bucket_timezone", { length: 64 }),
 
     /**
      * Per-device session-shape metrics, kept as monotonic high-water marks.
