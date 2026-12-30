@@ -2739,38 +2739,32 @@ fn extract_headless_usage(value: &Value) -> Option<CodexHeadlessUsage> {
 
     let input_tokens = extract_i64(usage.get("input_tokens"))
         .or_else(|| extract_i64(usage.get("prompt_tokens")))
-        .or_else(|| extract_i64(usage.get("input")))
-        .unwrap_or(0);
+        .or_else(|| extract_i64(usage.get("input")));
     let output_tokens = extract_i64(usage.get("output_tokens"))
         .or_else(|| extract_i64(usage.get("completion_tokens")))
-        .or_else(|| extract_i64(usage.get("output")))
-        .unwrap_or(0);
+        .or_else(|| extract_i64(usage.get("output")));
     let cached = extract_i64(usage.get("cached_input_tokens"))
         .or_else(|| extract_i64(usage.get("cache_read_input_tokens")))
         .or_else(|| extract_i64(usage.get("cached_tokens")))
         .or_else(|| extract_i64(usage.pointer("/input_tokens_details/cached_tokens")))
         .or_else(|| extract_i64(usage.pointer("/prompt_tokens_details/cached_tokens")));
-    let cached_tokens = cached.unwrap_or(0);
+
+    // Cached tokens are a subset of the prompt. A cache-only report has no
+    // prompt total to bound it, unlike an explicit zero.
+    let prompt = input_tokens.or(cached).unwrap_or(0).max(0);
+    let cache_read = cached.unwrap_or(0).clamp(0, prompt);
 
     let model = extract_model_from_value(value)
         .or_else(|| value.get("data").and_then(extract_model_from_value));
     let timestamp_ms = extract_timestamp_from_value(value);
 
     Some(CodexHeadlessUsage {
-        has_supported_counters: cached.is_some()
-            || [
-                "input_tokens",
-                "prompt_tokens",
-                "input",
-                "output_tokens",
-                "completion_tokens",
-                "output",
-            ]
-            .iter()
-            .any(|key| extract_i64(usage.get(*key)).is_some()),
-        input: input_tokens.saturating_sub(cached_tokens),
-        output: output_tokens,
-        cached: cached_tokens,
+        has_supported_counters: input_tokens.is_some()
+            || output_tokens.is_some()
+            || cached.is_some(),
+        input: prompt - cache_read,
+        output: output_tokens.unwrap_or(0),
+        cached: cache_read,
         model,
         timestamp_ms,
     })
@@ -3340,6 +3334,32 @@ mod tests {
                 (100, 20, 30)
             );
             assert_eq!(tokens.total(), 150);
+        }
+    }
+
+    #[test]
+    fn headless_usage_bounds_cache_reads_by_the_reported_prompt() {
+        for (usage, input, cache_read) in [
+            (
+                serde_json::json!({"input_tokens":50,"input_tokens_details":{"cached_tokens":100}}),
+                0,
+                50,
+            ),
+            (
+                serde_json::json!({"prompt_tokens":50,"prompt_tokens_details":{"cached_tokens":-10}}),
+                50,
+                0,
+            ),
+            (
+                serde_json::json!({"input_tokens":0,"cached_input_tokens":20}),
+                0,
+                0,
+            ),
+            (serde_json::json!({"cached_input_tokens":20}), 0, 20),
+        ] {
+            let row = serde_json::json!({"usage": usage});
+            let parsed = extract_headless_usage(&row).unwrap();
+            assert_eq!((parsed.input, parsed.cached), (input, cache_read), "{row}");
         }
     }
 
