@@ -89,7 +89,10 @@ export default function PrivacyPage() {
       </ul>
       <p>
         Each machine you submit from is recorded as a device, identified by a
-        device key and the device label reported by the CLI.
+        device key and the device label reported by the CLI. When the CLI pins a
+        timezone for grouping usage by day, Tokscale stores that timezone privately
+        on the device record to prevent counting the same usage on two dates. It
+        does not appear on your public profile.
       </p>
 
       <h2>What is public</h2>

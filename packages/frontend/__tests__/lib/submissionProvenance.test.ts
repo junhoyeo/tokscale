@@ -161,6 +161,14 @@ describe("submission scan scope", () => {
     expect(result.data?.scanScope?.completeDayClients).toEqual(["cursor"]);
   });
 
+  it.each(["", "+09:00", "ETC/NotAZone", "UTC\n", "a".repeat(65)])(
+    "rejects invalid scanner timezone %j", (bucketTimezone) => {
+      const body = buildSubmission();
+      body.scanScope = { parserVersions: { codex: 1 }, fullHistory: false, bucketTimezone };
+      expect(validateSubmission(body).valid).toBe(false);
+    },
+  );
+
   it("rejects invalid parser generations and unregistered clients", () => {
     const zero = buildSubmission();
     zero.scanScope = { parserVersions: { copilot: 0 }, fullHistory: true };

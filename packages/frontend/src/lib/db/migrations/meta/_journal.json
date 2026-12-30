@@ -281,6 +281,13 @@
       "when": 1798109999831,
       "tag": "0039_invalidate_explore_snapshots",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1798654313604,
+      "tag": "0040_device_bucket_timezone",
+      "breakpoints": true
     }
   ]
 }

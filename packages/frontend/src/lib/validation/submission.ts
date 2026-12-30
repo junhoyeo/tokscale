@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { SUPPORTED_CLIENT_TYPES } from "../types";
+import { isValidTimeZone } from "../timezone";
 
 // ============================================================================
 // SCHEMAS
@@ -271,6 +272,13 @@ const SubmissionDataSchema = z.preprocess(normalizeLegacySources, z.object({
   // scans still identify their parser but cannot establish/advance a
   // cumulative rollout high-water.
   scanScope: z.object({
+    // Omission is a legacy scan. Null means the new CLI could not pin its
+    // calendar. Numeric offsets are not stable across DST transitions.
+    bucketTimezone: z.string()
+      .max(64)
+      .regex(/^[A-Za-z][A-Za-z0-9_+./-]*$/)
+      .refine(isValidTimeZone, "Invalid scanner timezone")
+      .nullish(),
     parserVersions: z.record(DeclaredParserSchema, NonNegativeIntegerSchema.min(1))
       .transform((versions) => {
         delete versions.sable;

@@ -1,0 +1,1 @@
+ALTER TABLE "submitted_devices" ADD COLUMN "bucket_timezone" varchar(64);

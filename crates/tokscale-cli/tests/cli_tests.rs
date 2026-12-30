@@ -7809,21 +7809,10 @@ fn test_submit_stealth_preview_shorthands_upload_without_warnings() {
     );
 }
 
-#[test]
-fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_details() {
+fn capture_opencode_submit(base: &Path, warnings: Vec<String>) -> (serde_json::Value, String) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
-    let tmp = create_temp_fixture_dir();
-    write_fake_credentials(tmp.path());
-    let warnings: Vec<String> = (1..=9)
-        .map(|day| format!("Day 2026-05-{day:02}: Preserved hermes because this same-device resubmit would reduce 1,000 tokens to {day}00."))
-        .chain([
-            "Ignored Amp changes because this snapshot cannot advance the device high-water.".to_string(),
-            "Day 2026-06-01: Preserved workbuddy because this same-device resubmit would reduce 90 tokens to 80.".to_string(),
-            "Day 2026-06-02: Preserved unrelated warning with a different format.".to_string(),
-        ])
-        .collect();
     let body = serde_json::json!({"success":true,"warnings":warnings}).to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -7847,7 +7836,7 @@ fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_detail
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
-        {
+        let request = {
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
             let mut content_length = 0;
@@ -7865,11 +7854,13 @@ fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_detail
             }
             let mut request = vec![0; content_length];
             reader.read_exact(&mut request).unwrap();
-        }
+            request
+        };
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        request
     });
 
-    let output = cmd_with_home(tmp.path())
+    let output = cmd_with_home(base)
         .env("TOKSCALE_API_URL", api)
         .env("TOKSCALE_API_TOKEN", "fixture-token")
         .env("NO_PROXY", "127.0.0.1")
@@ -7877,13 +7868,40 @@ fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_detail
         .args(["--no-spinner", "submit", "--client", "opencode"])
         .output()
         .unwrap();
-    server.join().unwrap();
+    let request = server.join().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    (
+        serde_json::from_slice(&request).unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[test]
+fn submit_declares_the_same_pinned_timezone_as_its_preview() {
+    let tmp = create_bucket_timezone_fixture_dir();
+    pin_bucket_timezone(tmp.path(), "Asia/Seoul");
+    let (body, stdout) = capture_opencode_submit(tmp.path(), vec![]);
+    assert_eq!(body["scanScope"]["bucketTimezone"], "Asia/Seoul");
+    assert!(stdout.contains("Day timezone: Asia/Seoul"));
+}
+
+#[test]
+fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_details() {
+    let tmp = create_temp_fixture_dir();
+    write_fake_credentials(tmp.path());
+    let warnings: Vec<String> = (1..=9)
+        .map(|day| format!("Day 2026-05-{day:02}: Preserved hermes because this same-device resubmit would reduce 1,000 tokens to {day}00."))
+        .chain([
+            "Ignored Amp changes because this snapshot cannot advance the device high-water.".to_string(),
+            "Day 2026-06-01: Preserved workbuddy because this same-device resubmit would reduce 90 tokens to 80.".to_string(),
+            "Day 2026-06-02: Preserved unrelated warning with a different format.".to_string(),
+        ])
+        .collect();
+    let (_, stdout) = capture_opencode_submit(tmp.path(), warnings);
     assert!(
         stdout.contains(
             "Preserved hermes: 9 daily token decreases on this device from 2026-05-01 through 2026-05-09 (stored -> incoming)"

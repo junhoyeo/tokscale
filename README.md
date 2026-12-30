@@ -1159,9 +1159,18 @@ Historical submitted day rows are monotonic, so re-keying prior usage would
 permanently double count it. Relocating a device requires a server
 resync/replacement transition before choosing a different bucket timezone.
 
-Existing installs are unaffected until they pin, and the run that pins reports
-exactly what it would have reported anyway: the zone recorded is the one the
-machine was already using.
+`submit` and `autosubmit` include the pinned IANA name in `scanScope.bucketTimezone`.
+Check it with `tokscale config get timezone` or `tokscale submit --dry-run`.
+The server remembers the first declared zone for each device. If a later scan
+reports a different zone or explicitly reports an unpinned local clock, the
+server rejects the submission (HTTP 409) before updating any usage. Restore the
+original `scanner.bucketTimezone` in that device's `settings.json` and retry.
+Do not create a new device ID to work around a conflict: the same logs would
+then count on both devices.
+
+Older clients that omit the field remain compatible but cannot detect a zone
+conflict. Imported aggregates and device-less runs do not establish a pin.
+The guard does not change public display preferences or rewrite existing history.
 
 Use `scanner.extraScanPaths` for persistent extra roots such as project-level `.codex` directories or imported Gemini/OpenClaw histories. Tokscale automatically discovers Hermes profile databases under `$HERMES_HOME/profiles/*/state.db` (or `~/.hermes/profiles/*/state.db` when `HERMES_HOME` is unset). Use `scanner.extraScanPaths.hermes` only for non-standard Hermes profile locations; entries may point at a profile directory containing `state.db` or directly at a `state.db` file. For an OmO Native agent directory outside `~/.omo/agent`, add it to `scanner.extraScanPaths.senpi`; the entry may point at the agent directory or its `sessions/` directory (see [Senpi (OmO Native)](#senpi-omo-native)). Tokscale merges these paths with the default scan roots on every run and deduplicates overlapping roots by canonical path.
 

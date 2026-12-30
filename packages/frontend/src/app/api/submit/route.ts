@@ -508,6 +508,7 @@ async function recordRatchetCensus(params: {
 }
 
 class SubmissionUserMissingError extends Error {}
+class DeviceTimezoneConflict extends Error {}
 
 /**
  * POST /api/submit
@@ -723,6 +724,11 @@ export async function POST(request: Request) {
       }
 
       const submitDevice = getSubmitDevice(data);
+      // Calendar identity belongs to one physical scanner, not a shared
+      // legacy bucket or an imported history.
+      const bucketTimezone = isBackfill || submitDevice.key === LEGACY_SUBMIT_DEVICE_KEY
+        ? undefined
+        : data.scanScope?.bucketTimezone;
       const submittedAt = new Date();
       // Session-shape metrics are recorded PER DEVICE as monotonic high-water
       // marks. The per-device max still protects against a truncated local
@@ -743,6 +749,7 @@ export async function POST(request: Request) {
           userId: tokenRecord.userId,
           deviceKey: submitDevice.key,
           displayName: submitDevice.name,
+          bucketTimezone,
           lastSubmittedAt: submittedAt,
           updatedAt: submittedAt,
           ...(incomingDeviceMetrics ?? {}),
@@ -751,6 +758,7 @@ export async function POST(request: Request) {
           target: [submittedDevices.userId, submittedDevices.deviceKey],
           set: {
             displayName: sql`COALESCE(EXCLUDED.display_name, ${submittedDevices.displayName})`,
+            bucketTimezone: sql`COALESCE(${submittedDevices.bucketTimezone}, EXCLUDED.bucket_timezone)`,
             lastSubmittedAt: submittedAt,
             updatedAt: submittedAt,
             // A submit filtered by --clients/--date reports metrics for only
@@ -769,9 +777,23 @@ export async function POST(request: Request) {
         })
         .returning({
           id: submittedDevices.id,
+          bucketTimezone: submittedDevices.bucketTimezone,
           parserVersions: submittedDevices.parserVersions,
           parserStates: submittedDevices.parserStates,
         });
+
+      // The upsert serializes first submissions. Throw inside the transaction
+      // so even device and token updates roll back before any day can move.
+      if (
+        bucketTimezone !== undefined &&
+        submittedDevice.bucketTimezone &&
+        bucketTimezone !== submittedDevice.bucketTimezone
+      ) {
+        throw new DeviceTimezoneConflict(
+          `This device previously submitted with scanner.bucketTimezone set to ${submittedDevice.bucketTimezone}. ` +
+          "Restore that value in settings.json before resubmitting. No usage was changed."
+        );
+      }
 
       // ------------------------------------------
       // STEP 3b: Fetch existing daily breakdown for merge
@@ -1988,6 +2010,9 @@ export async function POST(request: Request) {
       warnings: warnings.length > 0 ? warnings : undefined,
     });
   } catch (error) {
+    if (error instanceof DeviceTimezoneConflict) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
     if (error instanceof SubmissionUserMissingError) {
       return NextResponse.json({ error: "Invalid API token" }, { status: 401 });
     }
