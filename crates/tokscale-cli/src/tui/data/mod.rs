@@ -2431,6 +2431,7 @@ mod tests {
         assert_eq!(clients[63], ClientId::Empryo);
         assert_eq!(clients[64], ClientId::DevinCloud);
         assert_eq!(clients[65], ClientId::FactoryCloud);
+        assert_eq!(clients[66], ClientId::Codeaf);
     }
 
     #[test]
@@ -2502,6 +2503,7 @@ mod tests {
             "Empryo",
             "Devin Cloud",
             "Factory Cloud",
+            "Code AF",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);
@@ -2563,6 +2565,7 @@ mod tests {
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Proma), 'J');
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Bb), 'Z');
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Qoder), 'Q');
+        assert_eq!(crate::tui::client_ui::hotkey(ClientId::Codeaf), '&');
     }
 
     #[test]
@@ -2715,6 +2718,10 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('$'),
             Some(ClientId::FactoryCloud)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('&'),
+            Some(ClientId::Codeaf)
         );
     }
 

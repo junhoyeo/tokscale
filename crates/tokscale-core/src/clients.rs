@@ -1293,6 +1293,23 @@ define_clients!(
         // already logs locally, so a default submit would double-count.
         // Include explicitly with --client factory-cloud to submit them.
         submit_default: false
+    },
+    // Code AF appends one counts-only record per model turn to a single
+    // append-only log under `v3` of its data directory; `CODEAF_HOME`
+    // relocates that directory. The resolved scan root includes v3.
+    Codeaf = 66 => {
+        id: "codeaf",
+        display: "Code AF",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-codeaf.png"),
+        root: PathRoot::EnvVar {
+            var: "CODEAF_HOME",
+            fallback_relative: ".codeaf",
+        },
+        relative: "v3",
+        pattern: "usage.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 

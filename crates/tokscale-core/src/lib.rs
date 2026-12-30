@@ -5431,6 +5431,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::empryo::parse_empryo_file,
     );
 
+    // Code AF writes one append-only log. Deduplicate synced copies by
+    // stable row ID when present.
+    parse_cached_lane_deduped(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::Codeaf,
+        sessions::codeaf::parse_codeaf_file,
+    );
+
     // Muse Code `model_completed` records carry usage but never a cost, so
     // every message leaves the parser at 0.0 and pricing is its only cost
     // source. That makes the generic source cache safe here — unlike Junie
@@ -9585,6 +9597,21 @@ pub fn parse_local_clients_with_codex_rollouts(
     let empryo_count = summed_parsed_message_count(&empryo_msgs);
     counts.set(ClientId::Empryo, empryo_count);
     messages.extend(empryo_msgs);
+
+    let codeaf_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::Codeaf)
+        .par_iter()
+        .flat_map(|path| sessions::codeaf::parse_codeaf_file(path))
+        .collect();
+    let mut codeaf_seen: HashSet<String> = HashSet::new();
+    let codeaf_msgs: Vec<ParsedMessage> = codeaf_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut codeaf_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let codeaf_count = summed_parsed_message_count(&codeaf_msgs);
+    counts.set(ClientId::Codeaf, codeaf_count);
+    messages.extend(codeaf_msgs);
 
     let muse_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Muse)
