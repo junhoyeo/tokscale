@@ -933,25 +933,50 @@ fn upsert_credentials_in_home(home: &Path, token: &str, label: Option<&str>) -> 
     Ok(account_id)
 }
 
-/// Best-effort: refresh saved Cursor credentials from the desktop `state.vscdb`.
-///
-/// Used before sync so tokscale picks up tokens refreshed by the Cursor app
-/// without requiring a manual cookie paste.
-///
-/// A desktop token is only persisted once it is known to work. A token whose
-/// JWT `exp` is already past is not saved: it would overwrite a working cookie
-/// for the same account, and sync would then authenticate with a credential the
-/// server rejects instead of the one that was working. An unreadable `exp` is
-/// left to the server, which is what a desktop session always relied on before.
+/// First import is local so a failed first sync still records the normal
+/// account-scoped retry cooldown. Only use this when no login is saved.
 fn ensure_credentials_from_local_cursor() -> Result<Option<String>> {
-    let token = match read_local_cursor_session_token() {
-        Ok(token) => token,
-        Err(_) => return Ok(None),
-    };
-    if access_token_expired(&token) {
+    let Some(token) = desktop_session_for_sync() else {
         return Ok(None);
-    }
+    };
     Ok(Some(upsert_credentials(&token, None)?))
+}
+
+fn desktop_session_for_sync() -> Option<String> {
+    read_local_cursor_session_token()
+        .ok()
+        .filter(|token| !access_token_expired(token))
+}
+
+async fn refresh_desktop_session(home: &Path) -> Result<()> {
+    let Some(token) = desktop_session_for_sync() else {
+        return Ok(());
+    };
+    save_desktop_session_for_sync(home, &token, validate_cursor_session(&token)).await
+}
+
+/// An unexpired desktop session can still be revoked. Do not displace a
+/// working login (including a manually entered fallback) until Cursor accepts
+/// its replacement. The validation future is polled only for a change.
+async fn save_desktop_session_for_sync(
+    home: &Path,
+    token: &str,
+    validation: impl std::future::Future<Output = Result<SessionValidation>>,
+) -> Result<()> {
+    if let Some(store) = load_credentials_store_from_home(home) {
+        if store
+            .accounts
+            .get(&store.active_account_id)
+            .is_some_and(|current| current.session_token == token)
+        {
+            return Ok(());
+        }
+        if matches!(validation.await?, SessionValidation::Rejected) {
+            return Ok(());
+        }
+    }
+    upsert_credentials_in_home(home, token, None)?;
+    Ok(())
 }
 
 /// Whether the access token inside a session token carries a JWT `exp` that has
@@ -1974,94 +1999,39 @@ pub fn load_credentials_for(name_or_id: &str) -> Option<CursorCredentials> {
 }
 
 #[derive(Debug)]
-pub struct ValidateSessionResult {
-    pub valid: bool,
-    pub membership_type: Option<String>,
-    pub error: Option<String>,
+enum SessionValidation {
+    Valid(Option<String>),
+    Rejected,
 }
 
-pub async fn validate_cursor_session(token: &str) -> ValidateSessionResult {
-    let client = match build_cursor_http_client() {
-        Ok(client) => client,
-        Err(e) => {
-            return ValidateSessionResult {
-                valid: false,
-                membership_type: None,
-                error: Some(format!("Failed to build HTTP client: {}", e)),
-            };
-        }
-    };
-    let response = match client
+/// Only a definite rejection should prompt for a different login. A network
+/// failure, server error or unexpected response says nothing about the session.
+async fn validate_cursor_session(token: &str) -> Result<SessionValidation> {
+    let response = build_cursor_http_client()?
         .get(USAGE_SUMMARY_ENDPOINT)
         .headers(build_cursor_headers(token))
         .send()
         .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
-            return ValidateSessionResult {
-                valid: false,
-                membership_type: None,
-                error: Some(format!("Failed to connect: {}", e)),
-            };
-        }
-    };
-
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED
-        || response.status() == reqwest::StatusCode::FORBIDDEN
-    {
-        return ValidateSessionResult {
-            valid: false,
-            membership_type: None,
-            error: Some("Session token expired or invalid".to_string()),
-        };
+        .context("Failed to connect to Cursor")?;
+    let status = response.status();
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Ok(SessionValidation::Rejected);
     }
-
-    if !response.status().is_success() {
-        return ValidateSessionResult {
-            valid: false,
-            membership_type: None,
-            error: Some(format!("API returned status {}", response.status())),
-        };
-    }
-
-    let data: serde_json::Value = match response.json().await {
-        Ok(d) => d,
-        Err(e) => {
-            return ValidateSessionResult {
-                valid: false,
-                membership_type: None,
-                error: Some(format!("Failed to parse response: {}", e)),
-            };
-        }
-    };
-
-    let has_billing_start = data
-        .get("billingCycleStart")
-        .and_then(|v| v.as_str())
-        .is_some();
-    let has_billing_end = data
-        .get("billingCycleEnd")
-        .and_then(|v| v.as_str())
-        .is_some();
-
-    if has_billing_start && has_billing_end {
-        let membership_type = data
-            .get("membershipType")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        ValidateSessionResult {
-            valid: true,
-            membership_type,
-            error: None,
-        }
-    } else {
-        ValidateSessionResult {
-            valid: false,
-            membership_type: None,
-            error: Some("Invalid response format".to_string()),
-        }
-    }
+    anyhow::ensure!(status.is_success(), "Cursor API returned status {status}");
+    let data: serde_json::Value = response
+        .json()
+        .await
+        .context("Failed to parse Cursor response")?;
+    anyhow::ensure!(
+        data["billingCycleStart"].is_string() && data["billingCycleEnd"].is_string(),
+        "Invalid Cursor usage summary"
+    );
+    Ok(SessionValidation::Valid(
+        data["membershipType"].as_str().map(str::to_owned),
+    ))
 }
 
 pub async fn fetch_cursor_usage_events_json(
@@ -2805,9 +2775,7 @@ pub async fn sync_cursor_cache_with_explicit_timeout(
         }
     }
     if explicit || !cursor_desktop_auto_import_is_disabled_in_home(&home) {
-        // Prefer a fresh token from the local Cursor desktop login when
-        // available, avoiding stale manually-pasted cookies after a refresh.
-        let _ = ensure_credentials_from_local_cursor();
+        let _ = refresh_desktop_session(&home).await;
     }
 
     let configured_secs =
@@ -2876,7 +2844,7 @@ where
     Fut: std::future::Future<Output = Result<String>>,
 {
     if !cursor_desktop_auto_import_is_disabled_in_home(home) {
-        let _ = ensure_credentials_from_local_cursor();
+        let _ = refresh_desktop_session(home).await;
     }
 
     sync_cursor_cache_with_fetcher_in_home(home, None, fetch_usage_json).await
@@ -3006,48 +2974,32 @@ pub fn run_cursor_login(name: Option<String>) -> Result<()> {
         }
     };
 
-    // A local session that Cursor rejects must not end the login: the desktop
-    // token can be stale or expired while the browser session is fine. Fall
-    // back to the cookie prompt instead of exiting, which is what the encrypted
-    // envelope did before it could be read at all.
-    let mut rejection = None;
-    let mut token = match local {
-        Some(token) => token,
-        None => match prompt_for_session_cookie()? {
-            Some(token) => token,
-            None => return Ok(()),
-        },
+    let verified_desktop = if let Some(token) = local.filter(|token| !access_token_expired(token)) {
+        match rt.block_on(validate_cursor_session(&token))? {
+            SessionValidation::Valid(_) => Some(token),
+            SessionValidation::Rejected => {
+                println!("  The local desktop session was rejected.");
+                None
+            }
+        }
+    } else {
+        None
     };
-
-    loop {
-        println!();
-        println!("{}", "  Validating session token...".bright_black());
-        let result = rt.block_on(async { validate_cursor_session(&token).await });
-        if result.valid {
-            break;
+    let token = match verified_desktop {
+        Some(token) => token,
+        None => {
+            let Some(pasted) = prompt_for_session_cookie()? else {
+                return Ok(());
+            };
+            if matches!(
+                rt.block_on(validate_cursor_session(&pasted))?,
+                SessionValidation::Rejected
+            ) {
+                anyhow::bail!("Session token expired or invalid. Please check and try again.");
+            }
+            pasted
         }
-        let msg = result
-            .error
-            .unwrap_or_else(|| "Invalid session token".to_string());
-        if rejection.is_some() {
-            println!(
-                "\n  {}\n",
-                format!("{}. Please check and try again.", msg).red()
-            );
-            std::process::exit(1);
-        }
-        println!("\n  {}", format!("{}.", msg).red());
-        println!(
-            "{}",
-            "  The local desktop session was rejected. Paste the WorkosCursorSessionToken cookie instead."
-                .bright_black()
-        );
-        rejection = Some(msg);
-        match prompt_for_session_cookie()? {
-            Some(pasted) => token = pasted,
-            None => return Ok(()),
-        }
-    }
+    };
 
     let account_id = save_credentials(&token, name.as_deref())?;
 
@@ -3158,18 +3110,14 @@ pub fn run_cursor_status(name: Option<String>) -> Result<()> {
 
     println!("{}", "  Validating session...".bright_black());
 
-    let result = rt.block_on(async { validate_cursor_session(&credentials.session_token).await });
-
-    if result.valid {
-        println!("  {}", "Session: Valid".green());
-        if let Some(membership) = result.membership_type {
-            println!("{}", format!("  Membership: {}", membership).bright_black());
+    match rt.block_on(validate_cursor_session(&credentials.session_token))? {
+        SessionValidation::Valid(membership) => {
+            println!("  {}", "Session: Valid".green());
+            if let Some(membership) = membership {
+                println!("  {}", format!("Membership: {}", membership).bright_black());
+            }
         }
-    } else {
-        let msg = result
-            .error
-            .unwrap_or_else(|| "Invalid / Expired".to_string());
-        println!("  {}", format!("Session: {}", msg).red());
+        SessionValidation::Rejected => println!("  {}", "Session: Expired or invalid".red()),
     }
     println!();
 
@@ -3665,6 +3613,44 @@ mod tests {
             extract_user_id_from_session_token(&session),
             Some("user_01ABCXYZ".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_refresh_preserves_the_saved_login_until_validation_succeeds() -> Result<()> {
+        let home = TempDir::new()?;
+        let saved = "user_FALLBACK::saved";
+        let candidate = "user_FALLBACK::replacement";
+        let account = upsert_credentials_in_home(home.path(), saved, Some("work"))?;
+        let load = || {
+            load_credentials_store_from_home(home.path())
+                .unwrap()
+                .accounts[&account]
+                .clone()
+        };
+
+        save_desktop_session_for_sync(home.path(), saved, async { panic!("unchanged login") })
+            .await?;
+        save_desktop_session_for_sync(home.path(), candidate, async {
+            Ok(SessionValidation::Rejected)
+        })
+        .await?;
+        assert_eq!(load().session_token, saved);
+        assert!(
+            save_desktop_session_for_sync(home.path(), candidate, async {
+                anyhow::bail!("offline")
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(load().session_token, saved);
+
+        save_desktop_session_for_sync(home.path(), candidate, async {
+            Ok(SessionValidation::Valid(None))
+        })
+        .await?;
+        assert_eq!(load().session_token, candidate);
+        assert_eq!(load().label.as_deref(), Some("work"));
+        Ok(())
     }
 
     #[test]
