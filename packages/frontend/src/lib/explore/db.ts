@@ -13,14 +13,16 @@
  * are exported uncached for scripts and measurements.
  */
 import { createHash } from "node:crypto";
-import { getExploreCacheGeneration } from "./revision";
+import { getExploreCacheGeneration, withExploreRevision } from "./revision";
 import { partitionedCache } from "./partitionedCache";
+import { ExploreRefreshUnavailable, previousPeriodSnapshot, refreshSnapshot } from "./snapshot";
 import { foldModelMixes, type ModelMixRollup } from "@/lib/benchmarks/usage";
 import { sql, type SQL } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { isHiddenCellSql, isHiddenClientSql, isHiddenModelSql, modelCellsSql } from "@/lib/hiddenUsage/sql";
 import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import {
+  buildDailyTokens,
   buildModelCatalog,
   buildModelDetail,
   buildPeriodRollup,
@@ -31,14 +33,14 @@ import {
   type UsageFact,
   type UserTotals,
 } from "./rollup";
-import type { ExplorePeriod, ModelDetail } from "./types";
+import type { DailyTokens, ExplorePeriod, ModelDetail } from "./types";
 import { maxAnchorDate, queryStart, resolveWindow, toIsoDate, type ExploreWindow } from "./window";
 
 export { EXPLORE_REVALIDATE_SECONDS } from "./partitionedCache";
-const CACHE_VERSION = "v6-partitions";
+const CACHE_VERSION = "v7-shared-refresh";
 
-// Only concurrent work is shared in memory; completed results live exclusively
-// in Next's tagged cache, so a privacy invalidation cannot miss a second TTL.
+// Only concurrent work is shared in process. Next's tagged cache and the
+// short database handoff both use the committed privacy revision.
 interface PendingLoad { readers: number; settled: boolean; result?: Promise<unknown> }
 const pending = new Map<string, PendingLoad>();
 async function shareColdLoad<T>(key: string, read: (computeOnce: (compute: () => Promise<T>) => Promise<T>) => Promise<T>): Promise<T> {
@@ -65,12 +67,21 @@ async function shareColdLoad<T>(key: string, read: (computeOnce: (compute: () =>
   }
 }
 
+type DbExecutor = Pick<typeof db, "execute">;
+
 /** Visible (not leaderboard-hidden) day rows. */
 const VISIBLE_DAYS = sql`
   daily_breakdown d
   INNER JOIN submissions s ON s.id = d.submission_id
   INNER JOIN users u ON u.id = s.user_id
 `;
+
+// Guard the expansion itself: a separate object filter on daily_breakdown
+// can underestimate the row count and lead to a large sort.
+const CLIENT_CELLS = sql`jsonb_each(CASE
+  WHEN jsonb_typeof(d.source_breakdown) = 'object' THEN d.source_breakdown
+  ELSE '{}'::jsonb
+END) AS c(key, value)`;
 
 /**
  * Model cells of one client entry. Rows written before per-model maps existed
@@ -87,10 +98,12 @@ const CELL_TOKENS = sql`COALESCE((m.value->>'tokens')::float8, 0)`;
  * production's database without migrating it: until the column exists there,
  * nothing counts as hidden.
  */
-async function loadHideLists(): Promise<string> {
+async function loadHideLists(executor: DbExecutor = db): Promise<string> {
   try {
-    const rows = await db.execute<{ id: string; hidden_usage: unknown }>(sql`
-      SELECT id::text AS id, hidden_usage FROM users WHERE hidden_usage IS NOT NULL
+    const rows = await executor.execute<{ id: string; hidden_usage: unknown }>(sql`
+      SELECT id::text AS id, hidden_usage - 'mcp' AS hidden_usage
+      FROM users WHERE hidden_usage IS NOT NULL
+        AND (hidden_usage->'clients' <> '[]'::jsonb OR hidden_usage->'models' <> '[]'::jsonb)
     `);
     return JSON.stringify(Object.fromEntries(rows.map((row) => [row.id, row.hidden_usage])));
   } catch (error) {
@@ -128,8 +141,8 @@ interface Bounds {
   latestDate: string | null;
 }
 
-export async function computeBounds(now: Date = new Date()): Promise<Bounds> {
-  const rows = await db.execute<{ first_date: string | null; latest_date: string | null }>(sql`
+export async function computeBounds(now: Date = new Date(), executor: DbExecutor = db): Promise<Bounds> {
+  const rows = await executor.execute<{ first_date: string | null; latest_date: string | null }>(sql`
     SELECT to_char(MIN(d.date), 'YYYY-MM-DD') AS first_date, to_char(MAX(d.date), 'YYYY-MM-DD') AS latest_date
     FROM ${VISIBLE_DAYS}
     WHERE u.leaderboard_hidden = false AND d.tokens > 0 AND d.date <= ${maxAnchorDate(now)}
@@ -137,20 +150,23 @@ export async function computeBounds(now: Date = new Date()): Promise<Bounds> {
   return { firstDate: rows[0]?.first_date ?? null, latestDate: rows[0]?.latest_date ?? null };
 }
 
-export async function computeWindow(period: ExplorePeriod, now: Date = new Date()): Promise<ExploreWindow> {
-  const bounds = await computeBounds(now);
+export async function computeWindow(
+  period: ExplorePeriod,
+  now: Date = new Date(),
+  executor: DbExecutor = db,
+): Promise<ExploreWindow> {
+  const bounds = await computeBounds(now, executor);
   return resolveWindow(period, bounds, toIsoDate(now.getTime()));
 }
 
-export async function computeCatalogEntries(): Promise<CatalogEntry[]> {
-  const hideLists = await loadHideLists();
-  const rows = await db.execute<Record<string, unknown>>(sql`
+export async function computeCatalogEntries(executor: DbExecutor = db): Promise<CatalogEntry[]> {
+  const hideLists = await loadHideLists(executor);
+  const rows = await executor.execute<Record<string, unknown>>(sql`
     SELECT c.key AS client, m.key AS model, to_char(MIN(d.date), 'YYYY-MM-DD') AS first_seen, SUM(${CELL_TOKENS}) AS tokens
     FROM ${VISIBLE_DAYS}
-    CROSS JOIN LATERAL jsonb_each(d.source_breakdown) AS c(key, value)
+    CROSS JOIN LATERAL ${CLIENT_CELLS}
     CROSS JOIN LATERAL ${MODEL_CELLS}
     WHERE u.leaderboard_hidden = false
-      AND jsonb_typeof(d.source_breakdown) = 'object'
       AND jsonb_typeof(c.value) = 'object'
       AND ${CELL_TOKENS} > 0
       AND ${visibleCell(hideLists)}
@@ -159,12 +175,12 @@ export async function computeCatalogEntries(): Promise<CatalogEntry[]> {
   return rows.map((r) => ({ client: String(r.client), model: String(r.model), firstSeen: String(r.first_seen), tokens: num(r.tokens) }));
 }
 
-export async function computeCatalog(): Promise<ModelCatalog> {
-  return buildModelCatalog(await computeCatalogEntries());
+export async function computeCatalog(executor: DbExecutor = db): Promise<ModelCatalog> {
+  return buildModelCatalog(await computeCatalogEntries(executor));
 }
 
-export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> {
-  return (await computeFactsWithHidden(window)).facts.filter((fact) => !fact.modelHidden);
+export async function computeFacts(window: ExploreWindow, executor: DbExecutor = db): Promise<UsageFact[]> {
+  return (await computeFactsWithHidden(window, executor)).facts.filter((fact) => !fact.modelHidden);
 }
 
 /**
@@ -174,28 +190,39 @@ export async function computeFacts(window: ExploreWindow): Promise<UsageFact[]> 
  * not facts at all; only their identified tokens are returned, for coverage,
  * whose denominator (the per-user totals) includes them.
  */
-async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: UsageFact[]; hiddenIdentifiedTokens: number }> {
-  const hideLists = await loadHideLists();
-  const rows = await db.execute<Record<string, unknown>>(sql`
-    SELECT s.user_id::text AS user_id, c.key AS client, m.key AS model, (d.date >= ${window.start}) AS current,
-      ${isHiddenClientSql(hideListOf(hideLists), sql`c.key`)} AS hidden_client,
-      ${isHiddenModelSql(hideListOf(hideLists), sql`m.key`)} AS hidden_model,
-      SUM(${CELL_TOKENS}) AS tokens,
-      SUM(COALESCE((m.value->>'cost')::float8, 0)) AS cost,
-      SUM(COALESCE((m.value->>'input')::float8, 0)) AS input,
-      SUM(COALESCE((m.value->>'output')::float8, 0)) AS output,
-      SUM(COALESCE((m.value->>'cacheRead')::float8, 0)) AS cache_read,
-      SUM(COALESCE((m.value->>'cacheWrite')::float8, 0)) AS cache_write,
-      SUM(COALESCE((m.value->>'reasoning')::float8, 0)) AS reasoning
-    FROM ${VISIBLE_DAYS}
-    CROSS JOIN LATERAL jsonb_each(d.source_breakdown) AS c(key, value)
-    CROSS JOIN LATERAL ${MODEL_CELLS}
+async function computeFactsWithHidden(
+  window: ExploreWindow,
+  executor: DbExecutor = db,
+): Promise<{ facts: UsageFact[]; hiddenIdentifiedTokens: number }> {
+  const hideLists = await loadHideLists(executor);
+  // One submission per user: group all their devices together without sorting
+  // every account's cells at once. Visibility depends only on the raw keys and user.
+  const rows = await executor.execute<Record<string, unknown>>(sql`
+    SELECT s.user_id::text AS user_id, f.client, f.model, f.current,
+      ${isHiddenClientSql(hideListOf(hideLists), sql`f.client`)} AS hidden_client,
+      ${isHiddenModelSql(hideListOf(hideLists), sql`f.model`)} AS hidden_model,
+      f.tokens, f.cost, f.input, f.output, f.cache_read, f.cache_write, f.reasoning
+    FROM submissions s
+    INNER JOIN users u ON u.id = s.user_id
+    CROSS JOIN LATERAL (
+      SELECT c.key AS client, m.key AS model, (d.date >= ${window.start}) AS current,
+        SUM(${CELL_TOKENS}) AS tokens,
+        SUM(COALESCE((m.value->>'cost')::float8, 0)) AS cost,
+        SUM(COALESCE((m.value->>'input')::float8, 0)) AS input,
+        SUM(COALESCE((m.value->>'output')::float8, 0)) AS output,
+        SUM(COALESCE((m.value->>'cacheRead')::float8, 0)) AS cache_read,
+        SUM(COALESCE((m.value->>'cacheWrite')::float8, 0)) AS cache_write,
+        SUM(COALESCE((m.value->>'reasoning')::float8, 0)) AS reasoning
+      FROM daily_breakdown d
+      CROSS JOIN LATERAL ${CLIENT_CELLS}
+      CROSS JOIN LATERAL ${MODEL_CELLS}
+      WHERE d.submission_id = s.id
+        AND d.date >= ${queryStart(window)} AND d.date <= ${window.end}
+        AND jsonb_typeof(c.value) = 'object'
+        AND ${CELL_TOKENS} > 0
+      GROUP BY 1, 2, 3
+    ) f
     WHERE u.leaderboard_hidden = false
-      AND d.date >= ${queryStart(window)} AND d.date <= ${window.end}
-      AND jsonb_typeof(d.source_breakdown) = 'object'
-      AND jsonb_typeof(c.value) = 'object'
-      AND ${CELL_TOKENS} > 0
-    GROUP BY 1, 2, 3, 4, 5, 6
   `);
   const flag = (value: unknown) => value === true || value === "t";
   let hiddenIdentifiedTokens = 0;
@@ -223,8 +250,8 @@ async function computeFactsWithHidden(window: ExploreWindow): Promise<{ facts: U
   return { facts, hiddenIdentifiedTokens };
 }
 
-export async function computeUserTotals(window: ExploreWindow): Promise<UserTotals[]> {
-  const rows = await db.execute<Record<string, unknown>>(sql`
+export async function computeUserTotals(window: ExploreWindow, executor: DbExecutor = db): Promise<UserTotals[]> {
+  const rows = await executor.execute<Record<string, unknown>>(sql`
     SELECT u.id::text AS user_id, u.username, u.display_name, u.avatar_url,
       SUM(d.tokens)::float8 AS tokens,
       SUM(d.cost)::float8 AS cost,
@@ -246,24 +273,45 @@ export async function computeUserTotals(window: ExploreWindow): Promise<UserTota
   }));
 }
 
+/** One person's daily totals. Reads only that person's rows, never the whole window. */
+export async function computeDailyTokens(username: string, now: Date = new Date()): Promise<DailyTokens | null> {
+  const rows = await db.execute<{ date: string; tokens: unknown }>(sql`
+    SELECT to_char(d.date, 'YYYY-MM-DD') AS date, SUM(d.tokens)::float8 AS tokens
+    FROM ${VISIBLE_DAYS}
+    WHERE lower(u.username) = ${username.toLowerCase()} AND u.leaderboard_hidden = false AND d.tokens > 0
+    GROUP BY 1
+  `);
+  return buildDailyTokens(rows.map((r) => ({ date: String(r.date), tokens: num(r.tokens) })), toIsoDate(now.getTime()));
+}
+
 interface PeriodData {
   rollup: PeriodRollup;
   mixes: ModelMixRollup;
 }
 
-async function computePeriodData(period: ExplorePeriod, catalog: ModelCatalog, now: Date = new Date()): Promise<PeriodData> {
-  const window = await computeWindow(period, now);
-  const { facts, hiddenIdentifiedTokens } = await computeFactsWithHidden(window);
-  const users = await computeUserTotals(window);
+async function computePeriodData(
+  period: ExplorePeriod,
+  catalog: ModelCatalog,
+  now: Date = new Date(),
+  executor: DbExecutor = db,
+): Promise<PeriodData> {
+  const window = await computeWindow(period, now, executor);
+  const { facts, hiddenIdentifiedTokens } = await computeFactsWithHidden(window, executor);
+  const users = await computeUserTotals(window, executor);
   return {
     rollup: buildPeriodRollup({ window, facts, users, catalog, hiddenIdentifiedTokens }),
     mixes: foldModelMixes(window, facts),
   };
 }
 
-export async function computePeriodRollup(period: ExplorePeriod, catalog?: ModelCatalog, now: Date = new Date()): Promise<PeriodRollup> {
+export async function computePeriodRollup(
+  period: ExplorePeriod,
+  catalog?: ModelCatalog,
+  now: Date = new Date(),
+  executor: DbExecutor = db,
+): Promise<PeriodRollup> {
   // This uncached entry point does not call any cached dependencies either.
-  return (await computePeriodData(period, catalog ?? await computeCatalog(), now)).rollup;
+  return (await computePeriodData(period, catalog ?? await computeCatalog(executor), now, executor)).rollup;
 }
 
 type DetailQueryResult = {
@@ -393,42 +441,71 @@ export async function computeModelDetail(
 
 async function getCatalogForGeneration(generation: string): Promise<ModelCatalog> {
   return shareColdLoad(`${generation}:catalog`, (once) =>
-    partitionedCache(() => once(computeCatalog), ["explore", CACHE_VERSION, generation, "catalog"]));
+    partitionedCache(
+      () => once(() => refreshSnapshot("catalog", CACHE_VERSION, generation, computeCatalog)),
+      ["explore", CACHE_VERSION, generation, "catalog"],
+    ));
 }
 
 export async function getModelCatalog(): Promise<ModelCatalog> {
-  return getCatalogForGeneration(await getExploreCacheGeneration());
+  return withExploreRevision(getCatalogForGeneration);
 }
 
-async function getPeriodData(period: ExplorePeriod, generation?: string): Promise<PeriodData> {
-  const version = generation ?? await getExploreCacheGeneration();
+async function getPeriodData(
+  period: ExplorePeriod,
+  revision: string,
+  model?: string,
+): Promise<PeriodData & { refreshError?: ExploreRefreshUnavailable }> {
   // Never put this lookup inside the cached callback: Next bypasses nested
   // unstable_cache reads, even when a catalog entry is already warm.
-  return shareColdLoad(`${version}:period:${period}`, async (once) => {
-    const catalog = await getCatalogForGeneration(version);
-    return partitionedCache(
-      () => once(() => computePeriodData(period, catalog)),
-      ["explore", CACHE_VERSION, version, "period", period],
-    );
+  return shareColdLoad(`${revision}:period:${period}`, async (once) => {
+    const catalog = await getCatalogForGeneration(revision);
+    try {
+      return await partitionedCache(
+        () => once(() => refreshSnapshot(period, CACHE_VERSION, revision,
+          (reader) => computePeriodData(period, catalog, new Date(), reader))),
+        ["explore", CACHE_VERSION, revision, "period", period],
+      );
+    } catch (error) {
+      if (!(error instanceof ExploreRefreshUnavailable)) throw error;
+      // Outside the manifest cache so the next request can pick up a fresh
+      // publication. A missing row in an older rollup cannot prove no usage.
+      const prior = await shareColdLoad<PeriodData | null>(`${revision}:previous:${period}`, (once) =>
+        once(() => previousPeriodSnapshot<PeriodData>(period, CACHE_VERSION, revision)));
+      if (!prior || (model && !hasPeriodUsage(prior.rollup, model))) throw error;
+      return { ...prior, refreshError: error };
+    }
   });
 }
 
-export async function getPeriodRollup(period: ExplorePeriod): Promise<PeriodRollup> {
-  return (await getPeriodData(period)).rollup;
+export async function getPeriodRollup(period: ExplorePeriod, model?: string): Promise<PeriodRollup> {
+  return (await withExploreRevision((revision) => getPeriodData(period, revision, model))).rollup;
 }
 
 /** Pricing uses the same facts as leaderboards; do not scan them a second time. */
 export async function getPeriodModelMixes(period: ExplorePeriod): Promise<ModelMixRollup> {
-  return (await getPeriodData(period)).mixes;
+  return (await withExploreRevision((revision) => getPeriodData(period, revision))).mixes;
+}
+
+export async function getDailyTokens(username: string): Promise<DailyTokens | null> {
+  const key = username.toLowerCase();
+  const generation = await getExploreCacheGeneration();
+  return shareColdLoad(`${generation}:daily:${key}`, (once) => partitionedCache(
+    () => once(() => computeDailyTokens(key)),
+    ["explore", CACHE_VERSION, generation, "daily", key],
+  ));
 }
 
 export async function getModelDetailCached(rawKey: string, period: ExplorePeriod): Promise<ModelDetail | null> {
   const key = modelKey(rawKey);
   if (!isIdentifiedModelKey(key)) return null;
-  const generation = await getExploreCacheGeneration();
+  return withExploreRevision((generation) => getDetailForGeneration(key, period, generation));
+}
+
+async function getDetailForGeneration(key: string, period: ExplorePeriod, generation: string): Promise<ModelDetail | null> {
   const catalog = await getCatalogForGeneration(generation);
   if (!catalog.aliases[key]?.length) return null;
-  const { rollup } = await getPeriodData(period, generation);
+  const { rollup, refreshError } = await getPeriodData(period, generation, key);
   // No usage in this period: skip the detail scan and its cache entry.
   if (!hasPeriodUsage(rollup, key)) return null;
   // A dependency can return its previous snapshot during ordinary SWR. Bind
@@ -436,7 +513,12 @@ export async function getModelDetailCached(rawKey: string, period: ExplorePeriod
   // a later fresh rollup cannot hit a detail built with the older summary.
   const dependencies = createHash("sha256").update(JSON.stringify({ catalog, rollup })).digest("hex");
   return shareColdLoad(`${generation}:model:${key}:${period}:${dependencies}`, (once) => partitionedCache(
-    () => once(() => computeModelDetail(key, period, { catalog, rollup })),
+    () => {
+      // Reuse matching cached details, but never mix a recovered summary with
+      // a new scan of users and trends (or publish that mix for another TTL).
+      if (refreshError) throw refreshError;
+      return once(() => computeModelDetail(key, period, { catalog, rollup }));
+    },
     ["explore", CACHE_VERSION, generation, "model", key, period, dependencies],
   ));
 }

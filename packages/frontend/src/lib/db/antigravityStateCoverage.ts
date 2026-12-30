@@ -2,6 +2,7 @@ import type { ClientBreakdownData, ModelBreakdownData } from "./helpers";
 import {
   modelsForHighWater,
   PARSER_HIGH_WATER_STATE_VERSION,
+  PROOF_COST_TOLERANCE as SNAPSHOT_COST_TOLERANCE,
   type ClientRecountProof,
   type DeviceParserStates,
   type RecountProofCell,
@@ -214,7 +215,8 @@ export function validateAntigravityRecountProof(
         !sameCoverage(modelToCoverage(model), corr) ||
         !Number.isFinite(model.cost) ||
         model.cost < 0 ||
-        model.cost - entry.corrected.cost > PROOF_COST_TOLERANCE
+        // The folded snapshot rounds cost to the stored scale; the proof does not.
+        model.cost - entry.corrected.cost > SNAPSHOT_COST_TOLERANCE
       ) {
         return undefined;
       }
@@ -517,11 +519,44 @@ function legacyLedgerCoverage(
   return { total, unverifiable };
 }
 
+// transcript.jsonl can fold thinking into output, or SQLite can restore the
+// split. Only transfer the exact offset witnessed in the same CLI day/model.
+// Keep the remaining family coverage and legacy ledger floors intact.
+function alignCliOutputSplit(
+  stored: ClientBreakdownData,
+  incoming: ClientBreakdownData | undefined,
+): ClientBreakdownData {
+  if (!incoming || !stored.models) return stored;
+  const total = emptyCoverage();
+  let outputDelta = 0;
+  for (const [modelId, before] of Object.entries(stored.models)) {
+    if (!before || !COVERAGE_FIELDS.every((field) =>
+      Number.isSafeInteger(before[field]) && before[field] >= 0
+    )) return stored;
+    addCoverage(total, before);
+    const after = ownValue(incoming.models, modelId);
+    if (!after || before.output === after.output) continue;
+    if (
+      before.output + before.reasoning === after.output + after.reasoning &&
+      sameCoverage({ ...before, output: after.output, reasoning: after.reasoning }, after)
+    ) {
+      outputDelta += after.output - before.output;
+    }
+  }
+  if (!outputDelta || !sameCoverage(total, stored)) return stored;
+  return {
+    ...stored,
+    output: stored.output + outputDelta,
+    reasoning: stored.reasoning - outputDelta,
+  };
+}
+
 /** Combine the stored family ledger and legacy per-client parser ledgers. */
 export function antigravityPriorCoverage(
   existingDays: PriorDay[],
   parserStates?: DeviceParserStates,
   recountProofs?: AntigravityRecountProofs,
+  sameGenerationCli?: Record<string, ClientBreakdownData>,
 ): { total: Coverage; unverifiable: boolean; recountCostReduction: number } {
   const existingBreakdowns = existingDays.map((day) =>
     (day.sourceBreakdown ?? {}) as Record<string, ClientBreakdownData>,
@@ -596,6 +631,13 @@ export function antigravityPriorCoverage(
     existingDays.forEach((day, index) => {
       const rawCell = rawClientCells[index];
       if (!rawCell) return;
+      if (client === "antigravity-cli" && sameGenerationCli && day.date) {
+        adjustedBreakdowns[index][client] = alignCliOutputSplit(
+          rawCell,
+          ownValue(sameGenerationCli, day.date),
+        );
+        return;
+      }
       const adjusted = adjustCellWithRecountProof(rawCell, day.date, proof);
       const allowedCellReduction = Math.min(adjusted.removedCost, rawCell.cost);
       recountCostReduction += allowedCellReduction;

@@ -10,7 +10,7 @@ tokscale pricing claude-sonnet-4-20250514 --offline --json --no-spinner
 tokscale --no-spinner report --offline --no-summarize
 ```
 
-Offline mode reads existing session files, source caches, custom pricing and any usable cached pricing catalogs regardless of their age. It does not refresh Cursor or Amp history, quotas, server statistics or Wrapped assets. TUI quota cards can display an existing cache; refresh, Codex login and limit-reset actions cannot start network work. Wrapped requires cached fonts from an earlier online run; optional uncached images are omitted. `report` requires `--no-summarize` because summarizers may invoke external network-capable programs.
+Offline mode reads existing session files, source caches, custom pricing and any usable cached pricing catalogs regardless of their age. It does not refresh Cursor or Amp history, quotas, server statistics or Wrapped assets. TUI quota cards can display an existing cache; refresh, Codex login and limit-reset actions cannot start network work. Clicking GitHub shows the repository URL without opening a browser. Wrapped requires cached fonts from an earlier online run; optional uncached images are omitted. `report` requires `--no-summarize` because summarizers may invoke external network-capable programs.
 
 Unknown prices remain unknown and may produce an incomplete-cost notice. A zero total with that notice is not a claim that the usage was free. Offline mode does not backdate, renew or silently overwrite catalog timestamps. Missing remote-only history is not reconstructed. Local report/source caches may still be written normally.
 

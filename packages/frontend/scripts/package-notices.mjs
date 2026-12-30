@@ -11,9 +11,12 @@ const noticeFiles = [
   "TRADEMARKS.md",
   "packages/frontend/LICENSE",
   "packages/frontend/LICENSING.md",
+  "packages/frontend/src/app/fonts/OFL.txt",
   "packages/frontend/src/content/LICENSE.md",
   "packages/frontend/src/content/third-party/models-dev/LICENSE",
   "packages/frontend/src/content/third-party/models-dev/README.md",
+  "packages/frontend/src/lib/wrapped/assets/NOTICES.txt",
+  "packages/frontend/src/components/boardui/NOTICES.txt",
 ];
 
 const index = `# Tokscale frontend notices
@@ -23,6 +26,9 @@ Start with the [frontend licensing scope](./packages/frontend/LICENSING.md).
 - [Full GNU AGPL v3 license](./packages/frontend/LICENSE)
 - [Content-data license and third-party terms](./packages/frontend/src/content/LICENSE.md)
 - [models.dev MIT notice](./packages/frontend/src/content/third-party/models-dev/LICENSE) and [retrieval provenance](./packages/frontend/src/content/third-party/models-dev/README.md)
+- [Cal Sans font license (SIL OFL 1.1)](./packages/frontend/src/app/fonts/OFL.txt)
+- [Slopie Wrapped artwork, drawing code and font notices](./packages/frontend/src/lib/wrapped/assets/NOTICES.txt)
+- [BoardUI MIT notice and settings component sources](./packages/frontend/src/components/boardui/NOTICES.txt)
 - [Inherited MIT copyright and permission notice](./LICENSE)
 - [Trademark policy](./TRADEMARKS.md)
 - [Contributor License Agreement](./CLA.md)

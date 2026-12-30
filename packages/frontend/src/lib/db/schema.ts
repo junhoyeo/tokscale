@@ -17,6 +17,7 @@ import {
   check,
 } from "drizzle-orm/pg-core";
 import { relations, sql } from "drizzle-orm";
+import type { McpVisibility } from "@/lib/hiddenUsage/mcp";
 import {
   USERS_USERNAME_LOWER_UNIQUE_INDEX,
   usernameLowerExpression,
@@ -59,9 +60,14 @@ export const users = pgTable(
      * Clients and models the user chose not to list by name on public pages.
      * Display only: totals, ranks and the stored usage rows are unchanged,
      * and the profile shows what is hidden as one unnamed "hidden" amount.
+     * MCP visibility is also display-only and persists across submissions.
      * See lib/hiddenUsage for the matching rules. NULL when nothing is hidden.
      */
-    hiddenUsage: jsonb("hidden_usage").$type<{ clients: string[]; models: string[] }>(),
+    hiddenUsage: jsonb("hidden_usage").$type<{
+      clients: string[];
+      models: string[];
+      mcp?: McpVisibility;
+    }>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -1005,3 +1011,12 @@ export const exploreCacheRevision = pgTable(
   },
   (table) => [check("explore_cache_revision_singleton", sql`${table.id} = 1`)],
 );
+
+// One replaceable result per expensive Explore query, not a history of refreshes.
+export const exploreSnapshots = pgTable("explore_snapshots", {
+  slot: text("slot").primaryKey(),
+  version: text("version").notNull(),
+  revision: bigint("revision", { mode: "bigint" }).notNull(),
+  refreshedAt: timestamp("refreshed_at", { withTimezone: true }).notNull(),
+  payload: text("payload").notNull(),
+});

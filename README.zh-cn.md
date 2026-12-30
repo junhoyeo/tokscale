@@ -69,13 +69,13 @@
 | <img width="48px" src=".github/assets/client-sakana.png" alt="Sakana Fugu" /> | [Sakana Fugu](https://sakana.ai/fugu/) | 通过 Codex 追踪 — `~/.codex/sessions/` 和 `~/.codex/archived_sessions/` 中的 rollout (`model_provider: sakana`) |
 | <img width="48px" src=".github/assets/client-copilot.jpg" alt="Copilot" /> | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-the-github-copilot-coding-agent-in-cli) | `~/.copilot/session-store.db`（CLI 用量事件；无需 OTEL）、`~/.copilot/otel/*.jsonl` (+ `COPILOT_OTEL_FILE_EXPORTER_PATH`)、`~/.copilot/data.db` |
 | <img width="48px" src=".github/assets/client-hermes.png" alt="Hermes Agent" /> | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | `$HERMES_HOME/state.db` 和 `$HERMES_HOME/profiles/*/state.db`（回退：`~/.hermes/...`） |
-| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `$GEMINI_CLI_HOME/tmp/*/chats/*.json`（回退：`~/.gemini/tmp/*/chats/*.json`） |
+| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/*/chats/*.{json,jsonl}` 或 `$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*.{json,jsonl}` |
 | <img width="48px" src=".github/assets/client-cursor.jpg" alt="Cursor" /> | [Cursor IDE](https://cursor.com/) | Cursor API 用量缓存于 `~/.config/tokscale/cursor-cache/usage*.json`（仍会读取旧版 `usage*.csv` 缓存；桌面端自动登录或粘贴 cookie；而非 `~/.cursor`） |
 | <img width="48px" src=".github/assets/client-amp.png" alt="Amp" /> | [Amp (AmpCode)](https://ampcode.com/) | `~/.config/tokscale/amp-cache/threads/` (`tokscale amp sync`) |
 | <img width="48px" src=".github/assets/client-codebuff.png" alt="Codebuff" /> | [Codebuff](https://codebuff.com/) | `~/.config/manicode/`（+ `manicode-dev`、`manicode-staging`；可通过 `CODEBUFF_DATA_DIR` 覆盖） |
 | <img width="48px" src=".github/assets/client-freebuff.png" alt="Freebuff" /> | [Freebuff](https://github.com/CodebuffAI/freebuff) | 与 Codebuff 共用 `~/.config/manicode/`（同一运行时）；令牌消耗从转录估算（无本地用量；可通过 `FREEBUFF_DATA_DIR` 覆盖） |
 | <img width="48px" src=".github/assets/client-droid.png" alt="Droid" /> | [Droid (Factory Droid)](https://factory.ai/) | `~/.factory/sessions/` |
-| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` |
+| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` 以及 Pi Roam 会话存储（macOS: `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`；Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite`；Windows: `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite`） |
 | <img width="48px" src="https://omp.sh/favicon-180x180.png" alt="Oh My Pi" /> | [omp (Oh My Pi)](https://github.com/can1357/oh-my-pi) | `~/.omp/agent/sessions/**/*.jsonl` |
 | <img width="48px" src=".github/assets/client-senpi.png" alt="Senpi" /> | [Senpi (OmO Native)](https://github.com/code-yeongyu/senpi) | `~/.senpi/agent/sessions/`（通过 `SENPI_CODING_AGENT_DIR` 覆盖）和 `~/.omo/agent/sessions/`（OmO Native，omo-ai 5.1.0+），以及各项目 `.omo/senpi-task/children/` 下的任务子会话；其他 OmO 位置可通过 `scanner.extraScanPaths.senpi` 添加 |
 | <img width="48px" src="https://github.com/getkimchi.png" alt="Kimchi" /> | [Kimchi Coding](https://kimchi.dev/) | `~/.config/kimchi/harness/sessions/`（可通过 `KIMCHI_CODING_AGENT_DIR` 覆盖） |
@@ -115,7 +115,7 @@
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin CLI" /> | [Devin CLI](https://devin.ai/) | `~/.local/share/devin/cli/sessions.db`（SQLite） |
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin Desktop" /> | [Devin Desktop](https://devin.ai/) | ACP 事件：macOS `~/Library/Application Support/Devin/User/acp-events/`；Linux `~/.config/Devin/User/acp-events/`；Windows `%APPDATA%\Devin\User\acp-events\` |
 | <img width="48px" src="https://github.com/augmentcode.png" alt="Augment Code" /> | [Augment Code](https://www.augmentcode.com/)（Auggie CLI） | `~/.augment/sessions/*.json` |
-| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | 通过 `hf:` 模型前缀或 `synthetic` provider 从其他来源重归属（+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`） |
+| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | 经网关转发的消息保留原客户端。[Octofriend](https://github.com/synthetic-lab/octofriend) 使用独立的 SQLite 数据库。 |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd`（未压缩写出时为 `session.jsonl`，带版本号的 `session.v<N>.jsonl[.zstd]` 拼写也会读取；可通过 `DSH_HOME` 覆盖） |
 | <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/v2/<sessionId>/log.jsonl` 或 `~/.fx/sessions/<sessionId>/usage-v2.json` (按会话聚合) |
 | <img width="48px" src="https://github.com/meta-models.png" alt="Muse Code" /> | [Muse Code](https://dev.meta.ai/docs/muse-code) | `~/.local/share/muse/sessions/**/session.jsonl`（Windows 通用 XDG 路径，含 `subagent/<uuid>/` 子代理记录） |
@@ -129,6 +129,7 @@
 | <img width="48px" src=".github/assets/client-droid.png" alt="Factory Cloud" /> | [Factory Cloud](https://factory.ai) | `~/.config/tokscale/factory-cloud-cache/usage.json` (BYOK API sync via `tokscale factory-cloud login` + `tokscale factory-cloud sync`; requires Enterprise Manager/Owner Analytics access) |
 | <img width="48px" src="packages/frontend/public/assets/v2/agents/raven.png" alt="Raven" /> | [Raven](https://github.com/EverMind-AI/Raven) | `~/.raven/telemetry/usage-*.jsonl`（设置后为 `$RAVEN_HOME/telemetry/`；在 Raven 标记委派记录之前，不统计 `openai_api` HTTP 子代理的用量） |
 | <img width="48px" src=".github/assets/client-empryo.png" alt="Empryo" /> | [Empryo](https://empryo.com) | Unix：`~/.empryo/usage/usage-<YYYY-MM>.jsonl`（绝对路径 `$EMPRYO_HOME` 替换 `~`）。Windows：`%LOCALAPPDATA%\Empryo\usage\usage-<YYYY-MM>.jsonl`（备用路径：`%USERPROFILE%\AppData\Local\Empryo\usage\`）。 |
+| <img width="48px" src=".github/assets/client-codeaf.png" alt="Code AF" /> | [Code AF](https://github.com/Agent-Field/codeaf) | `~/.codeaf/v3/usage.jsonl`（可通过 `$CODEAF_HOME` 更改根目录；Windows：`%USERPROFILE%\.codeaf\v3\usage.jsonl`） |
 
 使用 [🚅 LiteLLM 的价格数据](https://github.com/BerriAI/litellm)提供实时价格计算，支持分层定价模型和缓存 Token 折扣。
 
@@ -147,7 +148,7 @@
   - [快速开始](#快速开始)
   - [先决条件](#先决条件)
   - [开发环境设置](#开发环境设置)
-  - [构建原生模块](#构建原生模块)
+  - [构建发布版 CLI](#构建发布版-cli)
 - [使用方法](#使用方法)
   - [基本命令](#基本命令)
   - [TUI 功能](#tui-功能)
@@ -155,6 +156,8 @@
   - [日期筛选](#日期筛选)
   - [价格查询](#价格查询)
   - [社交平台命令](#社交平台命令)
+    - [缺少价格时如何提交用量](#缺少价格时如何提交用量)
+  - [导入历史用量](#导入历史用量)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE 命令](#cursor-ide-命令)
   - [Antigravity 命令](#antigravity-命令)
@@ -201,7 +204,7 @@
   - 支持可配置颜色主题的 GitHub 风格贡献图
   - 实时筛选和排序
   - 零闪烁渲染
-- **多平台支持** - 跟踪 OpenCode、Claude Code、Codex CLI、Prime Agent、Copilot CLI、Cursor IDE、Gemini CLI、Amp、Codebuff、Droid、OpenClaw、Hermes Agent、Pi、Kimchi Coding、Reasonix、Kimi CLI、Kimi Work、Qwen CLI、Roo Code、Kilo、Mux、Kilo CLI、Crush、Goose、Antigravity、Antigravity CLI、Antigravity IDE Extension、Zed、Kiro、Trae、Warp/Oz、Cline、Gajae-Code、Grok Build、Jcode、MiMo Code、Xiaomi MiMo AI、Command Code、Junie、ZCode、OpenCodeReview、CodeBuddy、WorkBuddy、Devin CLI、Devin Desktop、Augment Code、Synthetic、Cherry Studio、LM Studio、Unsloth Studio、Hindsight、fx、Oh My Pi、Muse Code、Aside、Mistral Vibe、Proma、BB、Qoder、Capy、Raven、Empryo 和 Devin Cloud 的使用情况
+- **多平台支持** - 跟踪 OpenCode、Claude Code、Codex CLI、Prime Agent、Copilot CLI、Cursor IDE、Gemini CLI、Amp、Codebuff、Droid、OpenClaw、Hermes Agent、Pi、Kimchi Coding、Reasonix、Kimi CLI、Kimi Work、Qwen CLI、Roo Code、Kilo、Mux、Kilo CLI、Crush、Goose、Antigravity、Antigravity CLI、Antigravity IDE Extension、Zed、Kiro、Trae、Warp/Oz、Cline、Gajae-Code、Grok Build、Jcode、MiMo Code、Xiaomi MiMo AI、Command Code、Junie、ZCode、OpenCodeReview、CodeBuddy、WorkBuddy、Devin CLI、Devin Desktop、Augment Code、Synthetic、Cherry Studio、LM Studio、Unsloth Studio、Hindsight、fx、Oh My Pi、Muse Code、Aside、Mistral Vibe、Proma、BB、Qoder、Capy、Raven、Empryo、Devin Cloud 和 Code AF 的使用情况
 - **实时定价** - 从 LiteLLM 获取当前价格，带 1 小时磁盘缓存；OpenRouter 自动回退和新模型的 Cursor 定价支持
 - **详细分解** - 输入、输出、缓存读写和推理 Token 跟踪
 - **原生 Rust 核心** - 所有解析和聚合在 Rust 中完成，处理速度提升 10 倍
@@ -237,36 +240,24 @@ npx tokscale@latest --light
 ### 先决条件
 
 - [Node.js](https://nodejs.org/) 或 [Bun](https://bun.sh/)
-- （可选）从源码构建原生模块的 Rust 工具链
+- 从源码构建 CLI 需要 Rust 工具链
 
 ### 开发环境设置
 
-本地开发或从源码构建：
+安装 Rust 后，克隆仓库并构建 CLI：
 
 ```bash
-# 克隆仓库
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# 安装 Bun（如果尚未安装）
-curl -fsSL https://bun.sh/install | bash
-
-# 安装依赖
-bun install
-
-# 开发模式运行 CLI
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **注意**：`bun run cli` 用于本地开发。通过 `bunx tokscale` 安装后，命令直接运行。下面的使用部分显示已安装的二进制命令。
+### 构建发布版 CLI
 
-### 构建原生模块
-
-原生 Rust 模块是 CLI 操作**必需**的。它通过并行文件扫描和 SIMD JSON 解析提供约 10 倍的处理速度：
+在仓库根目录运行以下命令，生成优化后的 CLI 可执行文件 `target/release/tokscale`：
 
 ```bash
-# 构建原生核心（从仓库根目录运行）
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **注意**：通过 `bunx tokscale@latest` 安装时，原生二进制文件已预构建并包含在内。仅在本地开发时才需要从源码构建。
@@ -300,6 +291,8 @@ tokscale monthly --json            # 月度分解为 JSON
 tokscale models --json > report.json   # 保存到文件
 ```
 
+在 OpenCode 的 `tokscale models --json` 报告中，输出和推理分开统计。例如，`totalOutput` 为 1,400，`totalReasoning` 为 600，两者合计 2,000 个 token。顶层的 `totalReasoning` 已经汇总了 `entries` 各行的 `reasoning`，再加一次就会重复计算。
+
 ### TUI 功能
 
 交互式 TUI 模式提供：
@@ -325,7 +318,7 @@ tokscale models --json > report.json   # 保存到文件
   - `r`：刷新数据；`Shift+R` 切换自动刷新；`+`/`-` 调整间隔
   - `e`：导出为 JSON
   - `q` 或 `Ctrl+C`：退出
-- **鼠标支持**：点击标签、按钮和筛选器
+- **鼠标支持**：可点击标签页、按钮、筛选器、滚动条和底部快捷键。点击可排序的列标题进行排序，再次点击可反转顺序。单击选中行，双击有详情的行可查看详情。
 - **主题**：Green、Halloween、Teal、Blue、Pink、Purple、Orange、Monochrome、YlGnBu、Graphite、Lagoon、Dusk、Terminal
 - **终端背景**：`terminal` 主题（用 `p` 选择，或使用 `--theme terminal`）不会为面板、对话框、空的图表单元格或选中项绘制背景填充，因此终端背景和透明效果会直接显示。图表颜色保持不变。选中行改用粗体和下划线，而不是背景色。
 - **设置持久化**：偏好设置保存到 `~/.config/tokscale/settings.json`（参见[配置](#配置)）
@@ -625,20 +618,50 @@ tokscale logout
 
 <img alt="CLI Submit" src="./.github/assets/cli-submit.png" />
 
-#### 未定价的用量不会提交
+#### 缺少价格时如何提交用量
 
-提交前，每条消息都必须解析到一个能覆盖其所有已填充 token 桶（输入、输出、缓存读、缓存写）的权威价格。无法定价的消息会被跳过，并显示为 `Warning: excluded N unpriced provider/model message(s)` 警告——未知模型绝不会以编造或猜测的价格提交，其余已定价用量仍会正常提交。
+| 定价情况 | `tokscale submit` 的处理方式 |
+| --- | --- |
+| 有可信价格库，但供应商未报告费用，且模型价格或某项所需费率缺失 | 保留全部 token，受影响的每条消息费用暂记为 `$0.00`。仅受影响的日期标记为 `costIsComplete: false`，服务器会保留当天已记录的更高花费。 |
+| 价格库完全不可用，且有用量需要暂记零费用 | 阻止整次提交并报告 `pricing data is unavailable for submission`。 |
+| 每条记录都有供应商提供的权威费用 | 即使没有价格库，满足其他提交条件的记录也会按供应商报告的费用提交。 |
+| 需要估算费用，且你将所有所需费率显式设为 `0` | 费用估算为 `$0.00`，不会因此将当日费用标为不完整。零费率不会覆盖供应商报告的权威费用。 |
 
-排除原因：
+例如，某条网关消息使用了缓存输入，但缺少缓存读取费率。该消息的 token 仍计入总量，CLI 会提示 `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` 并说明原因。其他已定价消息的费用保持不变。
 
-- `no authoritative model-to-price mapping` — 该模型 ID 在 LiteLLM、OpenRouter、models.dev 以及你的自定义定价中都不存在。
-- `generic routing label has no authoritative model-to-price mapping` — 该 ID 是路由标签（如 `auto`、`gemini-default` 等），其实际底层模型随每次请求变化，因此直接拒绝计价。若你清楚该标签实际对应的费率，可在 `custom-pricing.json` 中为它显式声明一条条目。
-- `pricing does not cover every populated token bucket` — 找到了价格行，但缺少本次用量实际填充的某项费率（最常见的是缓存读或缓存创建）。
-- `model price match does not establish the requested provider` — 仅通过模型 ID 的模型部分或供应商前缀猜测匹配到价格行，无法确定该费率就是你的供应商实际计费的费率。
-- `model price match does not exactly name the requested model` — 通过模糊匹配找到了价格行，但无法证明该键精确对应你实际使用的模型。
-- `model price lookup is ambiguous across non-equivalent candidates` — 匹配到多个候选行，但它们给出的价格并不一致。
+运行 `tokscale pricing explain --json --no-spinner` 查看日志中的原始模型 ID 和计费渠道。在 [custom-pricing.json](#自定义价格覆盖) 中，全局 `models` 条目以精确的模型 ID 为键。若仅针对某个网关，请在 `provider_overrides` 中添加条目，将完整的计费渠道填入 `provider_id`，原始模型 ID 填入 `model_id`，费率填入 `pricing`。
 
-要纳入被排除的用量，请在 `~/.config/tokscale/custom-pricing.json` 中添加精确匹配条目——显式的 `0` 即声明真正免费的模型——然后重新运行 `tokscale submit --dry-run`，直到不再出现警告。可用 `tokscale pricing <model-id>` 确认最终命中的是哪条条目。该文件以模型 ID 单独作为键——即警告中 `provider/model` 的 `model` 部分。
+用 `tokscale pricing my-model --billing-provider gateway --source custom --no-spinner` 核对匹配结果。运行 `tokscale submit --dry-run --no-spinner` 确认警告消失后，重新提交以更新当日费用。
+
+### 导入历史用量
+
+换机后找不到原始会话文件时，仍可在本地预览 clawdboard 账号导出文件或 `ccusage daily --json` 报告。下面两份示例记录的是同一天的同一笔 Codex 用量。任选一份，按标注的文件名保存后运行对应命令。
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+每条命令都会将标准化的 JSON 写到标准输出。请在 `contributions[0]` 中核对日期 `date`（`2026-01-03`）、客户端 `clients[0].client`（`codex`）、用量 `totals.tokens`（120 个 token）和费用 `totals.cost`（1 美元）。加上 `--dry-run` 只显示摘要。
+
+准备提交时，如果本机扫描发现同一天、同一客户端的 token 用量大于 0，Tokscale 会跳过对应的导入记录。对于 Factory Cloud，订阅用量（`factory-subscription`）与使用自带 API 密钥（BYOK）产生的用量分别核对。一类用量的本机记录不会导致另一类用量的导入记录被跳过。如果原始会话文件已丢失，扫描就无法识别对应的历史提交。
+
+要在不上传的情况下查看筛选后的总量，请使用自己的文件重新运行导入命令，去掉 `--offline` 并加上 `--submit --dry-run`。将剩余用量与排行榜历史记录对照。如果这部分用量不在历史记录中，请用 `tokscale login` 登录，去掉 `--dry-run` 后重新运行，即可上传并标记为 `backfill`。
 
 ### Autosubmit
 
@@ -1183,16 +1206,16 @@ tokscale sources --json
 - **交互式提示**：悬停查看详细的每日分解
 - **每日分解面板**：点击查看每个来源和模型的详情
 - **年份筛选**：在年份之间导航
-- **来源筛选**：按平台筛选（OpenCode、Claude、Codex、Copilot、Cursor、Gemini、Amp、Codebuff、Droid、OpenClaw、Hermes Agent、Pi、Prime Agent、Kimi、Qwen、Roo Code、Kilo、Mux、Kilo CLI、Crush、Goose、Antigravity、Antigravity CLI、Antigravity IDE Extension、Zed、Kiro、Trae、Warp、Cline、Gajae-Code、Grok Build、Jcode、MiMo Code、Xiaomi MiMo AI、Command Code、Junie、ZCode、OpenCodeReview、CodeBuddy、WorkBuddy、Devin CLI、Devin Desktop、Augment Code、Synthetic、Cherry Studio、LM Studio、Unsloth、Hindsight、Muse Code、Aside、Mistral Vibe、Proma、BB、Qoder、Capy、Raven、Empryo、Devin Cloud）
+- **来源筛选**：按平台筛选（OpenCode、Claude、Codex、Copilot、Cursor、Gemini、Amp、Codebuff、Droid、OpenClaw、Hermes Agent、Pi、Prime Agent、Kimi、Qwen、Roo Code、Kilo、Mux、Kilo CLI、Crush、Goose、Antigravity、Antigravity CLI、Antigravity IDE Extension、Zed、Kiro、Trae、Warp、Cline、Gajae-Code、Grok Build、Jcode、MiMo Code、Xiaomi MiMo AI、Command Code、Junie、ZCode、OpenCodeReview、CodeBuddy、WorkBuddy、Devin CLI、Devin Desktop、Augment Code、Synthetic、Cherry Studio、LM Studio、Unsloth、Hindsight、Muse Code、Aside、Mistral Vibe、Proma、BB、Qoder、Capy、Raven、Empryo、Devin Cloud、Code AF）
 - **统计面板**：总成本、Token、活跃天数、连续记录
 - **FOUC 防护**：在 React 水合前应用主题（无闪烁）
 
 ### 运行前端
 
 ```bash
-cd packages/frontend
+# 在仓库根目录运行
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 打开 [http://localhost:3000](http://localhost:3000) 访问社交平台。
@@ -1327,17 +1350,10 @@ cargo --version
 
 ### 运行方法
 
-按照[开发环境设置](#开发环境设置)后，您可以：
+构建调试版后，在仓库根目录运行 `./target/debug/tokscale` 启动 TUI，或用以下命令打印报告：
 
 ```bash
-# 构建原生模块（可选但推荐）
-bun run build:core
-
-# 以开发模式运行（启动 TUI）
-cd packages/cli && bun src/index.ts
-
-# 或使用传统 CLI 模式
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1410,46 +1426,15 @@ export DATABASE_URL=postgresql://myuser:mypass@db:5432/mydb
 <details>
 <summary>高级开发</summary>
 
-### 项目脚本
+### 构建与测试
 
-| 脚本 | 描述 |
-|--------|-------------|
-| `bun run cli` | 开发模式运行 CLI（使用 Bun 的 TUI） |
-| `bun run build:core` | 构建原生 Rust 模块（发布版） |
-| `bun run build:cli` | 将 CLI TypeScript 构建到 dist/ |
-| `bun run build` | 同时构建 core 和 CLI |
-| `bun run dev:frontend` | 运行前端开发服务器 |
+以下命令均在仓库根目录运行。使用 Bun 脚本前，请先运行 `bun install` 安装依赖。环境设置和其他检查见[贡献指南](CONTRIBUTING.md#development-setup)。
 
-**特定包脚本**（从包目录内）：
-- `packages/cli`：`bun run dev`、`bun run tui`
-- `packages/core`：`bun run build:debug`、`bun run test`、`bun run bench`
-
-**注意**：此项目使用 **Bun** 作为开发时的包管理器。
-
-### 测试
-
-```bash
-# 测试原生模块（Rust）
-cd packages/core
-bun run test:rust      # Cargo 测试
-bun run test           # Node.js 集成测试
-bun run test:all       # 两者都
-```
-
-### 原生模块开发
-
-```bash
-cd packages/core
-
-# 调试模式构建（编译更快）
-bun run build:debug
-
-# 发布模式构建（优化版）
-bun run build
-
-# 运行 Rust 基准测试
-bun run bench
-```
+- 运行 Rust 工作区测试：`cargo test --workspace --all-features`
+  在 macOS 上，`--all-features` 会构建 `apple-fm`，需要 Xcode 26 或更高版本。
+- 将 TypeScript 启动器编译到 `packages/cli/dist/`：`bun run build:cli`
+- 启动前端开发服务器：`bun run dev:frontend`
+- 运行前端测试：`bun run --cwd packages/frontend test`
 
 ### 图表命令选项
 
@@ -1509,14 +1494,12 @@ tokscale graph --output packages/frontend/public/my-data.json
 - 零拷贝字符串处理
 - 使用 map-reduce 的高效并行聚合
 
-#### 运行基准测试
+#### 查看处理耗时
+
+构建调试版后，在仓库根目录运行以下命令。`--benchmark` 只显示本次运行的处理耗时，不会执行完整的基准测试。
 
 ```bash
-# 生成合成数据
-cd packages/benchmarks && bun run generate
-
-# 运行 Rust 基准测试
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -1567,6 +1550,7 @@ AI 编程工具将会话数据存储在跨平台位置。大多数工具在所�
 | Cursor | API 同步 | API 同步 | 通过 API 获取并缓存为 `usage*.json`（仍会读取旧版 `usage*.csv` 缓存）；桌面端自动登录仅读取 `state.vscdb` 认证；不解析本地 `~/.cursor` 会话数据 |
 | Droid | `~/.factory/` | `%USERPROFILE%\.factory\` | 所有平台使用相同路径 |
 | Pi | `~/.pi/` | `%USERPROFILE%\.pi\` | 所有平台使用相同路径 |
+| Pi Roam | `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`； Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite` | `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite` | 计入 `pi` 客户端 |
 | Oh My Pi | `~/.omp/` | `%USERPROFILE%\.omp\` | 所有平台使用相同路径（[Oh My Pi](https://github.com/can1357/oh-my-pi)） |
 | Kimchi Coding | `~/.config/kimchi/harness/sessions/` | `%USERPROFILE%\.config\kimchi\harness\sessions\` | 可通过 `KIMCHI_CODING_AGENT_DIR` 环境变量覆盖；Pi 兼容的 JSONL 会话 |
 | Kimi CLI | `~/.kimi/` | `%USERPROFILE%\.kimi\` | 所有平台使用相同路径 |
@@ -1601,7 +1585,7 @@ AI 编程工具将会话数据存储在跨平台位置。大多数工具在所�
 | Devin CLI | `~/.local/share/devin/cli/sessions.db` | `%USERPROFILE%\.local\share\devin\cli\sessions.db` | 读取权威的本地 SQLite 用量数据库 |
 | Devin Desktop | Linux：`~/.config/Devin/User/acp-events/`；macOS：`~/Library/Application Support/Devin/User/acp-events/` | `%APPDATA%\Devin\User\acp-events\` | 解析 ACP 用量事件；存在 CLI 数据库时会解析匹配的会话标题 |
 | Augment Code | `~/.augment/sessions/` | `%USERPROFILE%\.augment\sessions\` | 解析 Auggie CLI 会话 JSON 快照（`*.json`）；关联键为顶层 `sessionId` |
-| Synthetic | 从其他来源重归属 | 从其他来源重归属 | 检测 `hf:` 模型前缀 + `synthetic` provider |
+| Synthetic | 原客户端的会话文件 + `~/.local/share/octofriend/sqlite.db` | 原客户端的会话文件 + `%USERPROFILE%\.local\share\octofriend\sqlite.db` | 网关记录保留原客户端，Octofriend 记录使用 `client=synthetic`。 |
 | Hindsight | `$HINDSIGHT_HOME/usage/`（回退：`~/.hindsight/usage/`） | `%HINDSIGHT_HOME%\usage\`（回退：`%USERPROFILE%\.hindsight\usage\`） | 通过 `tokscale hindsight sync` 进行 API 同步；Hindsight 本身不保留本地会话日志，数据从 LLM 追踪 API 同步到仅追加的 JSONL 缓存中 |
 | Muse Code | `~/.local/share/muse/sessions/` | `%USERPROFILE%\.local\share\muse\sessions\` | 全平台通用 XDG 路径；解析 `session.jsonl` 的 `model_completed` 用量事件及 `subagent/` 记录 |
 | Aside | `~/.aside/u/<account>/sessions/<session>/messages.jsonl` | `%USERPROFILE%\.aside\u\<account>\sessions\<session>\messages.jsonl` | 按账户读取原生浏览器用量；仅扫描 `messages.jsonl`，排除 artifacts、memory 和 passwords。 |
@@ -1613,6 +1597,7 @@ AI 编程工具将会话数据存储在跨平台位置。大多数工具在所�
 | Devin Cloud | `~/.config/tokscale/devin-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/devin-cloud-cache/`) | `%APPDATA%\tokscale\devin-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\devin-cloud-cache\`) | API sync via `tokscale devin-cloud login` and `tokscale devin-cloud sync` (reports refresh it automatically). 登录时，在不回显输入的提示中输入密钥，或在登录前设置 `DEVIN_API_KEY`。Exact token rows are imported only when Devin's Analytics API exposes them; ACU or credit rows are not converted into tokens. Cloud rows are ignored for sessions already represented by Devin CLI/Desktop logs. |
 | Factory Cloud | `~/.config/tokscale/factory-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/factory-cloud-cache/`) | `%APPDATA%\tokscale\factory-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\factory-cloud-cache\`) | API sync via `tokscale factory-cloud login` and `tokscale factory-cloud sync`; the key must belong to an Enterprise Manager or Owner with Analytics access. Factory exposes raw model tokens only for BYOK usage; managed-inference Factory Standard Credits are billing units and are not converted into tokens. Rows are UTC day/model aggregates rather than sessions, so counting the same BYOK usage through both `droid` and `factory-cloud` would double-count it. Factory Cloud rows appear in local reports and the TUI but are excluded from default submissions; pass `--client factory-cloud` to `tokscale submit` explicitly to submit them |
 | Empryo | `~/.empryo/usage/` | `%USERPROFILE%\.empryo\usage\` | Reads Empryo's own append-only `usage-<YYYY-MM>.jsonl` ledger, which records every model request — main turns, subagent runs, and internal lanes such as the session namer — with its model, provider, token buckets, duration and the cost Empryo recorded. The ledger's `input` is a cache-inclusive prompt total, so cached tokens are split out instead of counted twice. Session transcripts under `~/.empryo/sessions/` are not parsed: they record usage without a model identity |
+| Code AF | `~/.codeaf/v3/usage.jsonl` | `%USERPROFILE%\.codeaf\v3\usage.jsonl` | 读取 Code AF 仅追加、仅计数的用量日志，其中每个模型回合记录一行，包括提供商、模型和令牌桶（`$CODEAF_HOME` 可迁移该目录）。未计费的标记行会被跳过 |
 
 > **Devin Desktop 代理支持**：本地用量解析适用于会在 NDJSON 流中发出 `usage_update` 事件的 ACP 连接代理（例如 Cascade/Windsurf、claude-code、opencode）。默认的 **devin-cloud** 代理不会发出本地 `usage_update` 事件——其用量仍保留在服务器端，tokscale 无法在没有账号级 API 的情况下跟踪它。
 
@@ -1635,7 +1620,7 @@ Tokscale 将配置存储在：
 | 平台 | 默认值 | 配置文件 | 禁用设置 | 来源 |
 |----------|---------|-------------|-------------------|--------|
 | Claude Code | **⚠️ 30 天** | `~/.claude/settings.json` | `"cleanupPeriodDays": 9999999999` | [文档](https://docs.anthropic.com/en/docs/claude-code/settings) |
-| Gemini CLI | 禁用 | `$GEMINI_CLI_HOME/settings.json`（回退：`~/.gemini/settings.json`） | `"general.sessionRetention.enabled": false` | [文档](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md) |
+| Gemini CLI v0.74.1 | 默认开启清理（保留 30 天） | `~/.gemini/settings.json` 或 `$GEMINI_CLI_HOME/.gemini/settings.json` | `{"general":{"sessionRetention":{"enabled":false}}}` | [文档](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/docs/cli/session-management.md#L152-L186) |
 | Codex CLI | 禁用 | N/A | 无清理功能 | [#6015](https://github.com/openai/codex/issues/6015) |
 | OpenCode | 禁用 | N/A | 无清理功能 | [#4980](https://github.com/sst/opencode/issues/4980) |
 
@@ -1654,9 +1639,10 @@ Tokscale 将配置存储在：
 
 ### Gemini CLI
 
-**默认**：清理已禁用（会话永久保留）
+未设置时，Gemini CLI v0.74.1 [默认自动删除超过 30 天的会话](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settingsSchema.ts#L393-L419)。移除 `general.sessionRetention` 的显式配置可能会[恢复默认清理规则](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settings.ts#L266-L298)。
 
-如果您已启用清理并想禁用它，请在 `$GEMINI_CLI_HOME/settings.json`（回退：`~/.gemini/settings.json`）中删除或设置 `enabled: false`：
+要为 Tokscale 保留本地历史，请编辑上表中的配置文件，将 `general.sessionRetention.enabled` 显式设为 `false`，并保留其他设置。
+
 ```json
 {
   "general": {
@@ -1667,17 +1653,7 @@ Tokscale 将配置存储在：
 }
 ```
 
-或设置非常长的保留期：
-```json
-{
-  "general": {
-    "sessionRetention": {
-      "enabled": true,
-      "maxAge": "9999999d"
-    }
-  }
-}
-```
+保留更多会话历史会占用更多本地磁盘空间。
 
 ### Codex CLI
 
@@ -1800,7 +1776,7 @@ Claude 的 [`--teleport <session-id>`](https://code.claude.com/docs/en/claude-co
 
 位置：`~/.copilot/session-store.db`（CLI 用量事件；无需 OTEL）、`~/.copilot/otel/*.jsonl` 或 `COPILOT_OTEL_FILE_EXPORTER_PATH` 中指定的显式路径，以及桌面端 `~/.copilot/data.db`
 
-Copilot CLI 用量默认从 `session-store.db` 读取。文件导出的 OpenTelemetry JSONL 仍受支持，两者同时存在时按会话优先使用 OTEL。在运行 Copilot 之前启用 OTEL：
+Copilot CLI 用量默认从 `session-store.db` 读取。当导出的 OpenTelemetry JSONL 与 CLI 请求记录重叠时，Tokscale 优先采用匹配的 OTEL 记录，并保留未导出的请求。在运行 Copilot 之前启用 OTEL：
 
 ```bash
 export COPILOT_OTEL_ENABLED=true
@@ -1831,9 +1807,12 @@ Tokscale 将 `chat` span 作为 Token 统计的真实来源，并在第一阶段
 
 ### Gemini CLI
 
-位置：`$GEMINI_CLI_HOME/tmp/{projectHash}/chats/*.json`（回退：`~/.gemini/tmp/{projectHash}/chats/*.json`）
+位置：`~/.gemini/tmp/{projectHash}/chats/*.{json,jsonl}`
 
-包含消息数组的会话文件：
+设置 `GEMINI_CLI_HOME` 后，Tokscale 优先扫描 `$GEMINI_CLI_HOME/.gemini/tmp`，只有该目录不存在时才回退到 `$GEMINI_CLI_HOME/tmp`。
+
+JSONL 文件首行记录会话元数据，后续各行记录消息。JSON 文件使用 `messages` 数组，如下所示。
+
 ```json
 {
   "sessionId": "xxx",
@@ -1931,6 +1910,8 @@ Tokscale 读取具有 `provider`、`model` 和 `usage` 字段的原生独立 `us
 不含 usage 的记录不会增加 Token 计数。独立 usage 有上报成本时，Tokscale 保留该成本。否则，Tokscale 使用现有价格数据。
 
 此行为适用于 Pi、Oh My Pi、Senpi、Kimchi Coding 和 Prime Agent 的 Pi 格式解析器。Prime Agent 的独立 usage 不参与助手完成匹配。复制的记录保留其去重标识。Kimchi 保持现有的会话范围标识。升级后，解析器缓存会失效，因此 Tokscale 会再次读取会话。
+
+Pi Roam 是 Pi 的多代理应用，不写入 JSONL。它的每个会话在数据目录（macOS: `~/Library/Application Support/Pi/`；Linux: `$XDG_DATA_HOME/pi/`，默认 `~/.local/share/pi/`；Windows: `%LOCALAPPDATA%\Pi\`）下的 `pis/<pi>/workers/<session>/store.sqlite` 中有一个 SQLite 存储，Tokscale 将其计入同一个 `pi` 客户端。每个子代理是一个独立会话，并关联到启动它的会话；分叉的对话只计入自身的回复。压缩、提示缓存刷新以及从其他工具内部调用的工具不计入，因为 Pi Roam 只把它们加到没有请求时间的对话总计中。`pis/<pi>/server/store.sqlite` 除会话名称和文件夹外还保存凭据，Tokscale 从不打开该文件，因此这些会话不显示标题和工作区。使用 `--dir` 放在数据目录之外的 Pi 不会被发现。
 
 ### Senpi (OmO Native)
 
@@ -2087,9 +2068,11 @@ Codebuff（前身 Manicode）按聊天写入 JSON 文件。Tokscale 从 `metadat
 
 ### Synthetic (synthetic.new)
 
-Synthetic 通过后处理重归属其他来源的消息。当检测到 `hf:` 前缀模型 ID 或 `synthetic` / `glhf` / `octofriend` provider 时，消息会被归类为 `synthetic` 来源。
+Tokscale 根据模型 ID（如 `hf:` 前缀）或供应商（`synthetic`、`synthetic.new`、`glhf` 或 `octofriend`）识别经 Synthetic 网关转发的消息。`client` 表示记录消息的工具，`provider` 保留日志中的服务商名称，可能就是网关。扫描范围包含 Synthetic 时，Tokscale 会将网关消息的模型 ID 归一化以便计价，仅在 `provider` 为空或 `unknown` 时填入 `synthetic`。
 
-Tokscale 还会检测 `~/.local/share/octofriend/sqlite.db`，并在可用时解析包含 token 数据的记录。
+`--client synthetic` 同时匹配网关消息和 `client=synthetic` 的记录。后者来自独立的 Octofriend 数据库 `~/.local/share/octofriend/sqlite.db`，仅在有 token 用量时才计入。
+
+例如，Pi 的一条助手消息使用 `model=hf:deepseek-ai/DeepSeek-V3-0324`、`provider=synthetic`，输入 100 个 token，输出 5 个 token。报表显示 `client=pi`、`provider=synthetic`。`--client pi` 按工具匹配，`--client synthetic` 按网关匹配，各计 105 个 token。合并筛选 `--client pi,synthetic` 时，这条消息只计一次，仍为 105 个 token。
 
 ### MiMo Code
 
@@ -2184,11 +2167,11 @@ Tokscale 从 [LiteLLM 的价格数据库](https://github.com/BerriAI/litellm/blo
 
 欢迎贡献！请按照以下步骤操作：
 
-1. Fork 仓库
+1. Fork 仓库，克隆自己的 Fork 并进入仓库根目录
 2. 创建功能分支（`git checkout -b feature/amazing-feature`）
 3. 进行更改
-4. 运行测试（`cd packages/core && bun run test:all`）
-5. 提交更改（`git commit -m 'Add amazing feature'`）
+4. 运行测试（`cargo test --workspace --all-features`）
+5. 暂存并提交更改（`git commit -m 'feat(cli): add a model filter'`）
 6. 推送到分支（`git push origin feature/amazing-feature`）
 7. 打开 Pull Request
 

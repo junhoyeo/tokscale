@@ -75,7 +75,7 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Billing fields change CachedSourceEntry's positional layout. Copilot's
 // released v12 envelope must reparse rather than decode it as the new layout.
 // Copilot is dispatched by namespace before the other envelope versions.
-const COPILOT_CACHE_FORMAT_VERSION: u32 = 16;
+const COPILOT_CACHE_FORMAT_VERSION: u32 = 21;
 const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
 // Store confirmed response IDs outside the shared message layout. This
 // preserves unrelated clients' shards, especially retained Claude history.
@@ -2325,7 +2325,8 @@ fn parser_version(client: ClientId) -> u32 {
         // transcript events now carry billing identity only from time-bound
         // message/model-change evidence.
         // v8->v9: include identity/zstd SQL transcript archives.
-        ClientId::OpenClaw => 9,
+        // v9->v10: invalidate TUI aggregates built before OpenClaw reported titles.
+        ClientId::OpenClaw => 10,
         // These clients accumulated parser-only invalidations under the old
         // global schema. Their independent counters start from those histories
         // so future changes have an obvious local version to increment.
@@ -2415,7 +2416,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v15->v16: subtract inclusive reasoning_tokens from output_tokens in
         // Copilot session-store.db and session-state events so reasoning tokens are
         // not double-counted.
-        ClientId::Copilot => 16,
+        // v17->v18: recover VS Code Chat token counts stored in result.usage.
+        ClientId::Copilot => 18,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -2486,7 +2488,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v6 uses the context window reported by structured turn summaries.
         // v7 refreshes structured turns whose context samples match the request count.
         // v8 invalidates TUI aggregates built before SQLite snapshot context recovery.
-        ClientId::Kiro => 8,
+        // v9 reads the concrete model from IDE chat metadata before execution dedup.
+        ClientId::Kiro => 9,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -2663,7 +2666,12 @@ fn parser_version(client: ClientId) -> u32 {
         // byte-identical before and after, so only this bump discards the v1
         // rows still holding a provider-reported zero.
         // v2->v3: preserve prefixed raw model identities for custom pricing.
-        ClientId::Fx => 3,
+        // v3->v4: tolerate explicit JSON `null` in fx token counters so cached
+        // empty parses from fx 0.0.21+ native v2 logs are reparsed.
+        // v4->v5: attribute native usage to its `model_call` records instead of
+        // `fx-unknown`, count cached and reasoning tokens once in both formats,
+        // and leave usage a fork copied to its source session.
+        ClientId::Fx => 5,
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
@@ -2745,6 +2753,7 @@ fn parser_version(client: ClientId) -> u32 {
         // carried midnight hour does not suppress its residual daily row.
         ClientId::Capy => 2,
         ClientId::FactoryCloud => 1,
+        ClientId::Codeaf => 1,
         // v2 retains calls with an explicit zero cost and no token counts.
         // v2->v3: delegated sub-agent rows that repeat another record are
         // skipped, and rows written before `schema_version` are counted.
@@ -3027,6 +3036,7 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -3124,6 +3134,7 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -3219,6 +3230,7 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -3391,6 +3403,7 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
             codex_response_id: None,
             grok_snapshot_updated_at: None,
@@ -5297,6 +5310,7 @@ fn read_shard_with_limit_unchecked(
             Vec<(
                 Option<crate::sessions::copilot::CopilotContextProvenance>,
                 bool,
+                Option<crate::sessions::copilot::CopilotRequestEvidence>,
             )>,
         );
         return match bincode::options()
@@ -5309,10 +5323,12 @@ fn read_shard_with_limit_unchecked(
                     if entry.messages.len() != contexts.len() {
                         return ShardReadStatus::Invalid("Copilot context length mismatch".into());
                     }
-                    for (message, (context, incomplete)) in entry.messages.iter_mut().zip(contexts)
+                    for (message, (context, incomplete, request)) in
+                        entry.messages.iter_mut().zip(contexts)
                     {
                         message.copilot_context = context;
                         message.cache_hit_rate_incomplete = incomplete;
+                        message.copilot_request = request;
                     }
                     restored.push(entry);
                 }
@@ -5762,7 +5778,13 @@ fn write_shard_with_limit(
                 let contexts: Vec<_> = entry
                     .messages
                     .iter()
-                    .map(|message| (message.copilot_context, message.cache_hit_rate_incomplete))
+                    .map(|message| {
+                        (
+                            message.copilot_context,
+                            message.cache_hit_rate_incomplete,
+                            message.copilot_request.as_ref(),
+                        )
+                    })
                     .collect();
                 (entry, contexts)
             })
@@ -8552,7 +8574,9 @@ mod tests {
 
     #[test]
     fn copilot_context_cache_round_trip_and_legacy_rejection() {
-        use crate::sessions::copilot::{ContextOrigin, CopilotContextProvenance};
+        use crate::sessions::copilot::{
+            ContextOrigin, CopilotContextProvenance, CopilotRequestEvidence,
+        };
         let dir = TempDir::new().unwrap();
         let source = dir.path().join("source.jsonl");
         fs::write(&source, "{}").unwrap();
@@ -8570,6 +8594,10 @@ mod tests {
             crate::sessions::BillingIdentityOrigin::ExplicitRecord,
         );
         entry.messages[0].cache_hit_rate_incomplete = true;
+        entry.messages[0].copilot_request = Some(CopilotRequestEvidence {
+            id: Some("request-id".into()),
+            completed_at: Some(1_765_000_000_000),
+        });
         entry.messages[0].pricing_model_id = Some("raw-model".into());
         entry.messages[0].estimate_status = crate::sessions::EstimateStatus::CurrentEstimate;
         write_shard_with_limit(&path, identity, &[entry.clone()], MAX_CACHE_SHARD_BYTES).unwrap();
@@ -8646,7 +8674,11 @@ mod tests {
             payload: bincode::options()
                 .serialize(&vec![(
                     entry,
-                    Vec::<(Option<CopilotContextProvenance>, bool)>::new(),
+                    Vec::<(
+                        Option<CopilotContextProvenance>,
+                        bool,
+                        Option<CopilotRequestEvidence>,
+                    )>::new(),
                 )])
                 .unwrap(),
         };
@@ -8659,7 +8691,7 @@ mod tests {
 
     #[test]
     fn test_copilot_parser_version_invalidates_pre_coverage_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 16);
+        assert_eq!(parser_version(ClientId::Copilot), 18);
     }
 
     #[test]
@@ -8741,7 +8773,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::DevinCli), 8);
         assert_eq!(parser_version(ClientId::Zcode), 3);
         assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 8);
+        assert_eq!(parser_version(ClientId::Kiro), 9);
     }
 
     #[test]
@@ -9014,8 +9046,8 @@ mod tests {
     /// OpenClaw transcripts before their path classification changed.
     /// v7 retires SQLite scans that omitted compressed transcript rows.
     #[test]
-    fn test_openclaw_parser_version_invalidates_v6_entries() {
-        assert_eq!(parser_version(ClientId::OpenClaw), 9);
+    fn test_openclaw_parser_version_invalidates_pre_title_entries() {
+        assert_eq!(parser_version(ClientId::OpenClaw), 10);
     }
 
     #[test]
@@ -10575,7 +10607,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 9);
+        assert_eq!(cached.parser_version, parser_version(ClientId::OpenClaw));
         assert_eq!(cached.messages, parsed);
     }
 
@@ -13098,7 +13130,7 @@ mod tests {
             SourceFingerprint::check_fx_path_samples_only(&usage_path, Some(&legacy)),
             Some(FingerprintStatus::Changed(_))
         ));
-        assert_eq!(parser_version(ClientId::Fx), 3);
+        assert_eq!(parser_version(ClientId::Fx), 5);
     }
 
     #[test]
@@ -13107,8 +13139,11 @@ mod tests {
         // before and after the parser stopped stamping its absence as a
         // provider-reported $0.00, so the fingerprint keeps matching and only
         // this bump discards the v1 rows still holding the authoritative zero.
-        // Generation 3 also rebuilds v2 rows missing the prefixed raw model key.
-        assert_eq!(parser_version(ClientId::Fx), 3);
+        // Generation 3 also rebuilds v2 rows missing the prefixed raw model key,
+        // generation 4 reparses native logs that previously failed on `null`
+        // token fields, and generation 5 attributes native logs to paired
+        // `model_call` models instead of `fx-unknown`.
+        assert_eq!(parser_version(ClientId::Fx), 5);
     }
 
     #[test]

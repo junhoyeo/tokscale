@@ -8,9 +8,11 @@ mod copilot;
 mod cursor;
 mod devin;
 mod factory;
+mod flatkey;
 mod grok;
 pub mod helpers;
 mod kimi;
+mod litellm;
 mod minimax;
 mod minimax_tokenplan;
 mod opencode_go;
@@ -550,6 +552,18 @@ fn usage_providers(codex_fetch: Fetch) -> Vec<UsageProvider> {
             "OpenRouter",
             openrouter::has_credentials,
             Fetch::Report(openrouter::fetch_report),
+        ),
+        (
+            "litellm",
+            "LiteLLM",
+            litellm::has_credentials,
+            Fetch::Report(litellm::fetch_report),
+        ),
+        (
+            "flatkey",
+            "Flatkey",
+            flatkey::has_credentials,
+            Fetch::Single(flatkey::fetch),
         ),
     ]
 }

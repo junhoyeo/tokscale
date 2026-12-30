@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathRoot {
     Home,
+    GeminiHome,
     ReasonixHome,
     EmpryoConfig,
     XdgData,
@@ -99,6 +100,22 @@ impl PathRoot {
     pub fn resolve_with_env_strategy(&self, home_dir: &str, use_env_roots: bool) -> String {
         match self {
             PathRoot::Home => home_dir.to_string(),
+            PathRoot::GeminiHome => {
+                let Some(home) = std::env::var("GEMINI_CLI_HOME")
+                    .ok()
+                    .filter(|value| use_env_roots && !value.trim().is_empty())
+                else {
+                    return join_home(home_dir, ".gemini");
+                };
+
+                // Older Tokscale versions treated the override as .gemini itself.
+                let root = std::path::Path::new(&home);
+                let gemini = root.join(".gemini");
+                if !gemini.join("tmp").is_dir() && root.join("tmp").is_dir() {
+                    return home;
+                }
+                gemini.to_string_lossy().into_owned()
+            }
             PathRoot::ReasonixHome => {
                 if use_env_roots {
                     if let Some(state_home) =
@@ -479,10 +496,7 @@ define_clients!(
     Gemini = 4 => {
         id: "gemini",
         display: "Gemini CLI",
-        logo: Some("https://tokscale.ai/assets/logos/gemini.png"),root: PathRoot::EnvVar {
-            var: "GEMINI_CLI_HOME",
-            fallback_relative: ".gemini",
-        },
+        logo: Some("https://tokscale.ai/assets/logos/gemini.png"),root: PathRoot::GeminiHome,
         relative: "tmp",
         pattern: "*.json|*.jsonl",
         headless: false,
@@ -1280,7 +1294,24 @@ define_clients!(
         // Include explicitly with --client factory-cloud to submit them.
         submit_default: false
     },
-    Vllm = 66 => {
+    // Code AF appends one counts-only record per model turn to a single
+    // append-only log under `v3` of its data directory; `CODEAF_HOME`
+    // relocates that directory. The resolved scan root includes v3.
+    Codeaf = 66 => {
+        id: "codeaf",
+        display: "Code AF",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-codeaf.png"),
+        root: PathRoot::EnvVar {
+            var: "CODEAF_HOME",
+            fallback_relative: ".codeaf",
+        },
+        relative: "v3",
+        pattern: "usage.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
+    },
+    Vllm = 67 => {
         id: "vllm",
         display: "vLLM",
         logo: Some("https://github.com/vllm-project.png"),

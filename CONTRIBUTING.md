@@ -2,6 +2,18 @@
 
 Thanks for your interest in improving Tokscale. This guide covers the development workflow and the most common contribution — adding support for a new AI coding client. For commit-message and pull-request conventions, see [`AGENTS.md`](./AGENTS.md).
 
+## New client adoption
+
+Before writing code for a new built-in client, verify that it meets **at least one** of these requirements:
+
+- **200+ followers** on the client's official X (Twitter) account. Personal accounts (including founders' accounts) and parent company accounts do not count.
+- **500+ GitHub stars** on the client's own repository.
+- **10,000+ downloads** of the client's official package from one public registry over the last seven complete UTC days.
+
+Use the client's own numbers. Do not count adoption of an upstream project or SDK, even for a fork. If you cannot verify at least one requirement from public sources, do not start work or open a PR.
+
+Include the count, date (UTC), and public source links in the PR description. Meeting a requirement qualifies the client for review, not automatic inclusion. Fixes to existing clients are exempt.
+
 ## Licensing and the CLA
 
 - The CLI and core library (`crates/`) are under the [MIT License](./LICENSE). The web app (`packages/frontend`) is under the GNU AGPL v3.0; see [`packages/frontend/LICENSING.md`](./packages/frontend/LICENSING.md).
@@ -44,7 +56,7 @@ CI routes changes to the smallest relevant checks: Rust format, Clippy, and test
 
 A "client" is one AI coding tool whose local session logs Tokscale scans, parses, and reports (Claude Code, Codex, Cursor, and so on). A complete integration spans three areas — the Rust core, the CLI, and the web frontend — and the frontend half is required even though the Rust build passes without it. The single most common mistake is registering a client only in Rust: the CLI then scans and submits usage for it, but the server rejects every submission that includes it. See [Registry enforcement](#registry-enforcement) for why.
 
-Work through the checklist in order.
+[Verify adoption](#new-client-adoption) first, then work through the checklist in order.
 
 ### 1. Register the client (Rust core)
 

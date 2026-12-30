@@ -12,6 +12,7 @@ pub mod capy;
 pub mod cherrystudio;
 pub mod claudecode;
 pub mod cline;
+pub mod codeaf;
 pub mod codebuddy;
 pub mod codebuff;
 pub mod codex;
@@ -58,6 +59,7 @@ pub mod opencode_schema;
 pub mod opencodereview;
 pub(crate) mod opencodex;
 pub mod pi;
+pub mod pi_roam;
 pub mod prime_agent;
 pub mod proma;
 pub mod qoder;
@@ -201,6 +203,10 @@ pub struct UnifiedMessage {
     /// cache envelope so adding this does not change other clients' wire layout.
     #[serde(skip)]
     pub copilot_context: Option<copilot::CopilotContextProvenance>,
+    /// Per-request evidence for reconciling Copilot OTel with native CLI usage.
+    /// Stored only in the Copilot source cache.
+    #[serde(skip)]
+    pub copilot_request: Option<copilot::CopilotRequestEvidence>,
     /// Gemini headless stats without proof that their tokens came from one API request.
     /// Stored separately in the Gemini source cache.
     #[serde(skip)]
@@ -575,6 +581,7 @@ impl UnifiedMessage {
             is_turn_start: false,
             model_attribution_conflicted: false,
             copilot_context: None,
+            copilot_request: None,
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
             codex_response_id: None,
@@ -620,13 +627,13 @@ impl UnifiedMessage {
             billing_provider: self.billing_identity.id(),
             upstream_hint: Some(&self.provider_id),
             service_tier: self.service_tier.as_deref(),
-            // A Grok turn row aggregates every call of the turn, so
-            // per-request full-request tier boundaries cannot be inferred
-            // from its token sums (#1410). Every Capy row sums a whole
+            // Grok and Code AF turns can combine multiple calls, so
+            // request-level pricing tiers cannot be inferred
+            // from their token sums (#1410). Every Capy row sums a whole
             // hour or day bucket of a thread's requests, so the same holds.
             // Devin Cloud rows are likewise UTC-day/session/model aggregates.
             multi_call_aggregate: self.gemini_stats_aggregate
-                || (self.client == "grok" && self.message_count > 1)
+                || (matches!(self.client.as_str(), "grok" | "codeaf") && self.message_count > 1)
                 || self.client == "capy"
                 || self.client == "devin-cloud"
                 || self.client == "factory-cloud",

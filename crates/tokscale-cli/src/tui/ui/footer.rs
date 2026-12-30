@@ -1,3 +1,4 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
@@ -155,24 +156,10 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Total tokens
     let stats = (app.current_tab == Tab::Stats).then(|| app.stats.scope(&app.data));
-    let project_scope = (app.current_tab == Tab::Projects && app.is_project_search_filtered())
-        .then(|| {
-            let filtered = app.get_filtered_projects();
-            let count = filtered.len();
-            let (tokens, cost) =
-                filtered
-                    .into_iter()
-                    .fold((0u64, 0.0f64), |(tokens, cost), (_, project)| {
-                        (
-                            tokens.saturating_add(project.tokens.total()),
-                            cost + project.cost,
-                        )
-                    });
-            (count, tokens, cost)
-        });
+    let subtotal = footer_subtotal(app);
     let (total_tokens, total_cost) = if let Some(scope) = stats.as_ref() {
         (scope.tokens.total(), scope.cost)
-    } else if let Some((_, tokens, cost)) = project_scope {
+    } else if let Some((_, tokens, cost)) = subtotal {
         (tokens, cost)
     } else {
         (app.data.total_tokens, app.data.total_cost)
@@ -205,16 +192,25 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // Current list count
     if !is_very_narrow {
-        let count_label =
-            current_count_label_with_project_count(app, project_scope.map(|(count, _, _)| count));
+        let count_label = match subtotal {
+            Some((count, _, _)) if app.current_tab == Tab::Projects => {
+                crate::tui::i18n::format_filtered_count(
+                    lang,
+                    count,
+                    app.data.projects.len(),
+                    MessageKey::CountProjects,
+                )
+            }
+            Some((count, _, _)) => format_count(lang, count, MessageKey::CountDays),
+            None => current_count_label(app),
+        };
         right_spans.push(Span::styled(
             count_label,
             Style::default().fg(app.theme.muted),
         ));
     }
 
-    if stats.is_none() && project_scope.is_none() && !is_very_narrow && app.data.undated_tokens > 0
-    {
+    if stats.is_none() && subtotal.is_none() && !is_very_narrow && app.data.undated_tokens > 0 {
         let annotation = Span::styled(
             format!(
                 " ({} {})",
@@ -235,22 +231,40 @@ fn render_main_row(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(right_para, chunks[1]);
 }
 
-#[cfg(test)]
-fn current_count_label(app: &App) -> String {
-    current_count_label_with_project_count(app, None)
+fn footer_subtotal(app: &App) -> Option<(usize, u64, f64)> {
+    let mut count = 0;
+    let mut tokens = 0u64;
+    let mut cost = 0.0;
+    let mut add = |row_tokens: u64, row_cost: f64| {
+        count += 1;
+        tokens = tokens.saturating_add(row_tokens);
+        cost += row_cost;
+    };
+
+    match app.current_tab {
+        Tab::Models if app.is_model_trend_active() => {
+            for day in app.get_sorted_model_trend_rows() {
+                add(day.tokens.total(), day.cost);
+            }
+        }
+        Tab::Monthly if app.is_monthly_detail_active() => {
+            for day in app.get_sorted_monthly_detail_days() {
+                add(day.tokens.total(), day.cost);
+            }
+        }
+        Tab::Projects if app.is_project_search_filtered() => {
+            for (_, project) in app.get_filtered_projects() {
+                add(project.tokens.total(), project.cost);
+            }
+        }
+        _ => return None,
+    }
+    Some((count, tokens, cost))
 }
 
-fn current_count_label_with_project_count(
-    app: &App,
-    filtered_projects_count: Option<usize>,
-) -> String {
+fn current_count_label(app: &App) -> String {
     let lang = app.settings.tui_language;
     match app.current_tab {
-        Tab::Models if app.is_model_trend_active() => format_count(
-            lang,
-            app.get_sorted_model_trend_rows().len(),
-            MessageKey::CountDays,
-        ),
         Tab::Overview | Tab::Models => {
             format_count(lang, app.data.models.len(), MessageKey::CountModels)
         }
@@ -258,27 +272,75 @@ fn current_count_label_with_project_count(
         Tab::Daily => format_count(lang, app.data.daily.len(), MessageKey::CountDays),
         Tab::Hourly => format_count(lang, app.data.hourly.len(), MessageKey::CountHours),
         Tab::Minutely => format_count(lang, app.data.minutely.len(), MessageKey::CountMinutes),
-        Tab::Monthly if app.is_monthly_detail_active() => format_count(
-            lang,
-            app.get_sorted_monthly_detail_days().len(),
-            MessageKey::CountDays,
-        ),
         Tab::Monthly => format_count(lang, app.data.monthly.len(), MessageKey::CountMonths),
         Tab::Sessions => format_count(lang, app.active_sessions().len(), MessageKey::CountSessions),
-        Tab::Projects if app.is_project_search_filtered() => {
-            crate::tui::i18n::format_filtered_count(
-                lang,
-                filtered_projects_count.unwrap_or_else(|| app.get_filtered_projects().len()),
-                app.data.projects.len(),
-                MessageKey::CountProjects,
-            )
-        }
         Tab::Projects => format_count(lang, app.data.projects.len(), MessageKey::CountProjects),
         Tab::Stats | Tab::Usage => String::new(),
     }
 }
 
-fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
+/// The key a help label names, e.g. `esc` or `R`. Anything else in the row
+/// (separators, navigation arrows) is not a shortcut.
+fn shortcut_key(name: &str) -> Option<KeyEvent> {
+    let mut chars = name.chars();
+    let code = match (name, chars.next(), chars.next()) {
+        ("enter" | "↵", _, _) => KeyCode::Enter,
+        ("esc", _, _) => KeyCode::Esc,
+        (_, Some(c), None) if "/%Rbcdegijkpqrstvw".contains(c) => KeyCode::Char(c),
+        _ => return None,
+    };
+    let modifiers = if name == "R" {
+        KeyModifiers::SHIFT
+    } else {
+        KeyModifiers::NONE
+    };
+    Some(KeyEvent::new(code, modifiers))
+}
+
+/// Clickable parts of a help label as `(offset, width, key)`, most specific
+/// first. `[s:sources]` is one button; `v/↵` is one per key.
+fn shortcuts(label: &str) -> Vec<(u16, u16, KeyEvent)> {
+    let width = |text: &str| unicode_width::UnicodeWidthStr::width(text) as u16;
+    let (bracket, body) = match label.strip_prefix('[') {
+        Some(rest) => (1, rest.trim_end_matches(']')),
+        None => (0, label),
+    };
+    let names = body.split_once(':').map_or(body, |(names, _)| names);
+    let names: Vec<&str> = if names == "/" {
+        vec![names]
+    } else {
+        names.split('/').collect()
+    };
+
+    let mut offset = bracket;
+    let mut parts = Vec::new();
+    for name in &names {
+        let Some(key) = shortcut_key(name) else {
+            return Vec::new();
+        };
+        parts.push((offset, width(name), key));
+        offset += width(name) + 1;
+    }
+    // The rest of the label presses its first key, except on the sort label,
+    // whose three keys are three different sorts.
+    if names != ["d", "t", "c"] {
+        parts.push((0, width(label), parts[0].2));
+    }
+    parts
+}
+
+fn register_help_click_areas(app: &mut App, spans: &[Span], area: Rect) {
+    let mut x = area.x;
+    for span in spans {
+        for (offset, width, key) in shortcuts(&span.content) {
+            let rect = Rect::new(x + offset, area.y, width, 1).intersection(area);
+            app.add_click_area(rect, ClickAction::Key(key));
+        }
+        x = x.saturating_add(span.width() as u16);
+    }
+}
+
+fn render_help_row(frame: &mut Frame, app: &mut App, area: Rect) {
     let is_very_narrow = app.is_very_narrow();
     let hint_style = app.theme.hint_key_style();
     let count_style = app.theme.count_style();
@@ -617,10 +679,9 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(app.theme.muted),
         ));
         spans.push(Span::styled(tr(lang, MessageKey::HelpRefresh), hint_style));
-        spans.push(Span::styled(
-            format!("{}e{}", separator, separator),
-            Style::default().fg(app.theme.muted),
-        ));
+        for part in [separator, "e", separator] {
+            spans.push(Span::styled(part, Style::default().fg(app.theme.muted)));
+        }
         spans.push(Span::styled(
             tr(lang, MessageKey::HelpQuit),
             Style::default().fg(app.theme.muted),
@@ -644,6 +705,7 @@ fn render_help_row(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
 
+    register_help_click_areas(app, &spans, area);
     let line = Line::from(spans);
     let paragraph = Paragraph::new(line);
     frame.render_widget(paragraph, area);
@@ -832,6 +894,82 @@ mod tests {
             x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
         }
         text.trim_end().to_string()
+    }
+
+    #[test]
+    fn every_shortcut_label_names_a_key_in_every_language() {
+        use MessageKey::*;
+        let labels = [
+            (HelpBack, vec!["esc"]),
+            (HelpDetails, vec!["enter"]),
+            (HelpToday, vec!["j"]),
+            (HelpProfile, vec!["v"]),
+            (HelpSources, vec!["s"]),
+            (HelpLanguage, vec!["k"]),
+            (HelpRefresh, vec!["r"]),
+            (HelpQuit, vec!["q"]),
+            (HelpRollupOn, vec!["b"]),
+            (HelpRollupOff, vec!["b"]),
+            (HelpSessionDetails, vec!["enter", "i"]),
+            (HelpSearch, vec!["/"]),
+            (HelpSort, vec!["d", "t", "c"]),
+        ];
+        for lang in TuiLanguage::ALL {
+            for (label, names) in &labels {
+                let text = tr(lang, *label);
+                let mut expected: Vec<_> = names
+                    .iter()
+                    .map(|name| shortcut_key(name).unwrap())
+                    .collect();
+                if *label != HelpSort {
+                    expected.push(expected[0]);
+                }
+                let keys: Vec<_> = shortcuts(text).into_iter().map(|part| part.2).collect();
+                assert_eq!(keys, expected, "{lang:?} {text}");
+            }
+        }
+        for text in ["↑↓", "◂▸", "·", " • ", "∙", " ", ""] {
+            assert!(shortcuts(text).is_empty(), "{text:?} is not a shortcut");
+        }
+    }
+
+    #[test]
+    fn help_row_clicks_land_on_the_key_they_press() {
+        for tab in Tab::all() {
+            for width in [50, 100, 126, 220] {
+                let mut app = make_app_on(*tab);
+                app.terminal_width = width;
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 5)).unwrap();
+                terminal
+                    .draw(|frame| render(frame, &mut app, frame.area()))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let mut keys = Vec::new();
+                for area in &app.click_areas {
+                    let ClickAction::Key(key) = &area.action else {
+                        continue;
+                    };
+                    let text: String = (area.rect.left()..area.rect.right())
+                        .map(|x| buffer[(x, area.rect.y)].symbol())
+                        .collect();
+                    let pressed = match key.code {
+                        KeyCode::Char(c) => text.contains(c),
+                        KeyCode::Enter => text.contains("enter") || text.contains('↵'),
+                        KeyCode::Esc => text.contains("esc"),
+                        _ => false,
+                    };
+                    assert!(pressed, "{tab:?} width={width}: {key:?} under {text:?}");
+                    keys.push(key.code);
+                }
+                for c in "dtcskgprq".chars() {
+                    assert!(
+                        keys.contains(&KeyCode::Char(c)),
+                        "{tab:?} width={width}: {c} is not clickable"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1322,6 +1460,82 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn footer_model_trend_totals_only_the_selected_models_days() {
+        use crate::tui::data::{ModelDayUsage, ModelUsage, TokenBreakdown};
+
+        let mut app = make_app_on(Tab::Models);
+        app.data.total_tokens = 950;
+        app.data.total_cost = 9.50;
+        app.data.undated_tokens = 50;
+        app.selected_model_trend = Some("model".into());
+        app.data.models.push(ModelUsage {
+            group_key: "model".into(),
+            model: "model".into(),
+            color_key: "model".into(),
+            provider: "openai".into(),
+            client: "pi".into(),
+            workspace_key: None,
+            workspace_label: None,
+            machine: None,
+            tokens: TokenBreakdown {
+                input: 350,
+                ..Default::default()
+            },
+            cost: 3.50,
+            performance: Default::default(),
+            session_count: 1,
+            daily: [1, 2]
+                .into_iter()
+                .map(|day| ModelDayUsage {
+                    date: chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
+                    tokens: TokenBreakdown {
+                        input: 150,
+                        ..Default::default()
+                    },
+                    cost: 1.50,
+                    messages: 1,
+                    performance: Default::default(),
+                })
+                .collect(),
+        });
+
+        let text = render_footer_text(&mut app, 140);
+        assert!(text.contains("300 tokens"));
+        assert!(text.contains("$3.00 (2 days)"));
+        assert!(!text.contains("undated"));
+    }
+
+    #[test]
+    fn footer_monthly_detail_totals_only_the_selected_months_days() {
+        use crate::tui::data::{DailyUsage, TokenBreakdown};
+
+        let mut app = make_app_on(Tab::Monthly);
+        app.data.total_tokens = 650;
+        app.data.total_cost = 6.50;
+        app.data.undated_tokens = 50;
+        app.selected_monthly_detail_month = Some("2026-12".into());
+        app.data.daily = [(11, 30), (12, 1), (12, 2)]
+            .into_iter()
+            .map(|(month, day)| DailyUsage {
+                date: chrono::NaiveDate::from_ymd_opt(2026, month, day).unwrap(),
+                tokens: TokenBreakdown {
+                    input: 200,
+                    ..Default::default()
+                },
+                cost: 2.00,
+                source_breakdown: Default::default(),
+                message_count: 1,
+                turn_count: 1,
+            })
+            .collect();
+
+        let text = render_footer_text(&mut app, 140);
+        assert!(text.contains("400 tokens"));
+        assert!(text.contains("$4.00 (2 days)"));
+        assert!(!text.contains("undated"));
     }
 
     #[test]

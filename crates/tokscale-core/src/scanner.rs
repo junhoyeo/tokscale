@@ -956,6 +956,10 @@ fn scan_directory_entries(root: &str, pattern: &str) -> Vec<DiscoveredFile> {
                                 .is_some_and(|dir| dir.join("updates.jsonl").is_file()))
                 }
                 "unified.jsonl" => file_name == "unified.jsonl",
+                // The Code AF scan root already includes v3. Ignore nested backups.
+                "usage.jsonl" => {
+                    file_name == "usage.jsonl" && path.parent() == Some(Path::new(root))
+                }
                 "events.jsonl" => file_name == "events.jsonl",
                 // Muse Code: one `session.jsonl` per session directory at any
                 // depth under `muse/sessions/`, including `subagent/<uuid>/`.
@@ -1795,6 +1799,73 @@ pub fn discover_openclaw_agent_dbs(agents_root: &Path) -> Vec<PathBuf> {
 
     dbs.sort_unstable();
     dbs
+}
+
+/// The existing directories that hold Pi Roam's Pis: `<data dir>/pis`.
+///
+/// The home-relative data directories of all platforms are checked, so an
+/// explicit `--home` works for a copied profile; environment overrides apply
+/// only when environment roots are enabled.
+pub fn pi_roam_roots(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let xdg_data = PathRoot::XdgData.resolve_with_env_strategy(home_dir, use_env_roots);
+    let mut data_dirs = vec![
+        PathBuf::from(join_native(home_dir, "Library/Application Support/Pi")),
+        PathBuf::from(join_native(home_dir, "AppData/Local/Pi")),
+        PathBuf::from(join_native(&xdg_data, "pi")),
+    ];
+    if cfg!(target_os = "windows") && use_env_roots {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            data_dirs.push(PathBuf::from(local).join("Pi"));
+        }
+    }
+    dedup_dbs_by_canonical_path(
+        data_dirs
+            .into_iter()
+            .map(|data_dir| data_dir.join("pis"))
+            .filter(|root| root.is_dir()),
+    )
+}
+
+/// Discover every Pi Roam session store: `<root>/<pi>/workers/<session>/store.sqlite`.
+///
+/// `<pi>/server/store.sqlite` holds credentials and must never be listed here,
+/// so a store that a symlink takes out of its place under `workers` is skipped.
+fn discover_pi_roam_stores(home_dir: &str, use_env_roots: bool) -> Vec<PathBuf> {
+    let subdirs = |dir: PathBuf| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+    };
+    let stores = pi_roam_roots(home_dir, use_env_roots)
+        .into_iter()
+        .flat_map(subdirs)
+        .filter(|pi| {
+            pi.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_pi_roam_name)
+        })
+        .filter_map(|pi| Some((std::fs::canonicalize(&pi).ok()?, pi)))
+        .flat_map(|(real_pi, pi)| {
+            subdirs(pi.join("workers")).filter_map(move |session| {
+                let store = session.join(crate::sessions::pi_roam::PI_ROAM_STORE_FILENAME);
+                let in_place = real_pi.join(store.strip_prefix(&pi).ok()?);
+                (store.is_file() && std::fs::canonicalize(&store).ok()? == in_place)
+                    .then_some(store)
+            })
+        });
+    dedup_dbs_by_canonical_path(stores)
+}
+
+/// Pi Roam's own rule for a Pi's name. It leaves out the copies
+/// `pi-roam migrate` keeps beside a Pi (`<pi>.migrating`, `<pi>.pre-reset-<time>`),
+/// which would repeat its sessions.
+fn is_pi_roam_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
 }
 
 /// Discover every OpenCode SQLite database under the opencode data dir.
@@ -3852,6 +3923,12 @@ fn scan_all_clients_with_env_strategy_inner(
             }
         }
         result.openclaw_dbs.sort_unstable();
+    }
+
+    if enabled.contains(&ClientId::Pi) {
+        result
+            .get_mut(ClientId::Pi)
+            .extend(discover_pi_roam_stores(home_dir, use_env_roots));
     }
 
     if enabled.contains(&ClientId::CherryStudio) {
@@ -8644,20 +8721,32 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_all_clients_gemini_jsonl_session() {
+    #[serial]
+    fn test_scan_all_clients_gemini_cli_home_prefers_official_layout() {
+        let mut env = EnvGuard::capture(&["GEMINI_CLI_HOME", "TOKSCALE_EXTRA_DIRS"]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
         let dir = TempDir::new().unwrap();
-        let home = dir.path();
-        let gemini_path = home.join(".gemini/tmp/123/chats");
-        fs::create_dir_all(&gemini_path).unwrap();
-        File::create(gemini_path.join("session-abc.jsonl")).unwrap();
+        let home = dir.path().join("home");
+        let profile = dir.path().join("profile");
+        env.set("GEMINI_CLI_HOME", &profile);
+        let scan = || {
+            scan_all_clients_with_env_strategy(
+                home.to_str().unwrap(),
+                &["gemini".to_string()],
+                true,
+            )
+        };
 
-        let result = scan_all_clients_with_env_strategy(
-            home.to_str().unwrap(),
-            &["gemini".to_string()],
-            false,
+        let legacy = profile.join("tmp/123/chats/session-abc.jsonl");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        File::create(&legacy).unwrap();
+        assert_eq!(scan().get(ClientId::Gemini), &[legacy]);
+
+        setup_mock_gemini_dir(&profile);
+        assert_eq!(
+            scan().get(ClientId::Gemini),
+            &[profile.join(".gemini/tmp/123/chats/session-abc.json")]
         );
-        assert_eq!(result.get(ClientId::Gemini).len(), 1);
-        assert!(result.get(ClientId::Gemini)[0].ends_with("session-abc.jsonl"));
     }
 
     #[test]

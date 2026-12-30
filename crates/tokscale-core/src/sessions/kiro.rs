@@ -1094,20 +1094,26 @@ fn collect_kiro_snapshot_text(
     }
 }
 
-fn find_kiro_snapshot_model_id(value: &Value) -> Option<String> {
-    static KIRO_INTERNAL_MODELS: &[&str] = &["agent", "auto", "qdev"];
+fn concrete_kiro_model(model: &str) -> Option<&str> {
+    let model = model.trim();
+    (!model.is_empty()
+        && !["agent", "auto", "qdev"]
+            .iter()
+            .any(|id| model.eq_ignore_ascii_case(id)))
+    .then_some(model)
+}
 
+fn direct_kiro_model(value: &Value) -> Option<&str> {
+    ["model_id", "modelId", "model"]
+        .into_iter()
+        .find_map(|key| concrete_kiro_model(value.get(key)?.as_str()?))
+}
+
+fn find_kiro_snapshot_model_id(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
-            for key in ["model_id", "modelId", "model"] {
-                if let Some(model) = map.get(key).and_then(|v| v.as_str()) {
-                    let model = model.trim();
-                    if !model.is_empty()
-                        && !KIRO_INTERNAL_MODELS.contains(&model.to_lowercase().as_str())
-                    {
-                        return Some(model.to_string());
-                    }
-                }
+            if let Some(model) = direct_kiro_model(value) {
+                return Some(model.to_owned());
             }
 
             for key in [
@@ -1178,7 +1184,22 @@ fn parse_kiro_global_storage_file(path: &Path) -> Vec<UnifiedMessage> {
         Some(ws) => format!("{}/{}", ws, file_stem),
         None => file_stem.to_string(),
     };
-    let model_id = find_kiro_snapshot_model_id(&value).unwrap_or_else(|| "auto".to_string());
+    // Execution-linked snapshots can contain earlier turns from other models.
+    // Only promote an explicit top-level ID or the .chat envelope's metadata.
+    let execution_id = value.get("executionId").and_then(Value::as_str);
+    let model_id = if execution_id.is_some() {
+        direct_kiro_model(&value)
+            .or_else(|| {
+                if !is_kiro_chat_path(path) {
+                    return None;
+                }
+                concrete_kiro_model(value.pointer("/metadata/modelId")?.as_str()?)
+            })
+            .map(str::to_owned)
+    } else {
+        find_kiro_snapshot_model_id(&value)
+    }
+    .unwrap_or_else(|| UNKNOWN_MODEL.to_owned());
 
     let mut counts = KiroSnapshotTextCounts::default();
     collect_kiro_snapshot_text(&value, &mut counts, None);
@@ -1199,7 +1220,7 @@ fn parse_kiro_global_storage_file(path: &Path) -> Vec<UnifiedMessage> {
     // this snapshot when its execution is counted. `try_parse_kiro_execution_file`
     // already returned above for files that have `actions`, so this only tags
     // action-less chat/validation artifacts.
-    let dedup_key = match value.get("executionId").and_then(|id| id.as_str()) {
+    let dedup_key = match execution_id {
         Some(execution_id) => format!("{}:globalstorage:exec:{}", session_id, execution_id),
         None => format!("{}:globalstorage", session_id),
     };
@@ -1483,20 +1504,31 @@ fn try_parse_kiro_workspace_session(
 pub(crate) fn suppress_snapshots_covered_by_executions(
     messages: Vec<UnifiedMessage>,
 ) -> Vec<UnifiedMessage> {
-    let mut executed_sessions: std::collections::HashSet<(
-        Option<crate::sessions::SharedStr>,
-        String,
-    )> = std::collections::HashSet::new();
-    let mut executed_ids: std::collections::HashSet<(Option<crate::sessions::SharedStr>, String)> =
-        std::collections::HashSet::new();
-    let mut executed_session_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut executed_sessions = HashSet::new();
+    let mut executed_ids = HashSet::new();
+    let mut executed_session_ids = HashSet::new();
+    let mut chat_models = HashMap::new();
     for message in &messages {
-        let Some(execution_id) = message
-            .dedup_key
-            .as_deref()
-            .and_then(|key| key.strip_prefix("execution:"))
-        else {
+        let Some(key) = message.dedup_key.as_deref() else {
+            continue;
+        };
+        // None is sticky: disagreeing snapshots cannot identify the execution.
+        if let Some((_, id)) = key.split_once(":globalstorage:exec:") {
+            if !id.trim().is_empty()
+                && message.workspace_key.is_some()
+                && concrete_kiro_model(&message.model_id).is_some()
+            {
+                chat_models
+                    .entry((message.workspace_key.clone(), id.to_owned()))
+                    .and_modify(|prior: &mut Option<super::SharedStr>| {
+                        if prior.as_ref() != Some(&message.model_id) {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(message.model_id.clone()));
+            }
+        }
+        let Some(execution_id) = key.strip_prefix("execution:") else {
             continue;
         };
         executed_sessions.insert((
@@ -1512,6 +1544,30 @@ pub(crate) fn suppress_snapshots_covered_by_executions(
 
     messages
         .into_iter()
+        .map(|mut message| {
+            let Some(id) = message
+                .dedup_key
+                .as_deref()
+                .and_then(|key| key.strip_prefix("execution:"))
+            else {
+                return message;
+            };
+            if concrete_kiro_model(&message.model_id).is_some() {
+                return message;
+            }
+            if let Some(Some(model)) =
+                chat_models.get(&(message.workspace_key.clone(), id.to_owned()))
+            {
+                message.model_id = model.clone();
+                message.pricing_model_id = None;
+                if !message.has_authoritative_cost() {
+                    message.cost = 0.0;
+                    message.cost_source = super::CostSource::Unknown;
+                    message.estimate_status = super::EstimateStatus::Unpriced;
+                }
+            }
+            message
+        })
         .filter(|message| {
             let Some(key) = message.dedup_key.as_deref() else {
                 return true;
@@ -3152,6 +3208,98 @@ not valid json at all
                 "abc080c47e826767f65b27677d791c66/006924fffc3bc58648f10379cdfd77a6:globalstorage:exec:3067e447-2cda-47c9-a476-536a72d92f31"
             )
         );
+    }
+
+    #[test]
+    fn kiro_chat_metadata_supplies_model_without_counting_snapshot_twice() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir
+            .path()
+            .join("Kiro/User/globalStorage/kiro.kiroagent/workspace-a");
+        fs::create_dir_all(ws.join("executions")).unwrap();
+        let chat = ws.join("opaque.chat");
+        let execution = ws.join("executions/e1");
+        fs::write(
+            &chat,
+            r#"{
+            "executionId":"e1", "chat":[{"role":"bot","content":"ok"}],
+            "metadata":{"modelProvider":"qdev","modelId":" fixture-model "}
+        }"#,
+        )
+        .unwrap();
+        fs::write(
+            &execution,
+            r#"{
+            "executionId":"e1", "status":"succeed",
+            "actions":[{"actionType":"say","output":"a longer reply"}]
+        }"#,
+        )
+        .unwrap();
+        let mut messages = parse_kiro_file(&execution);
+        assert_eq!(messages[0].model_id, "auto");
+        let counts = messages[0].tokens.clone();
+        messages.extend(parse_kiro_file(&chat));
+        assert_eq!(messages[1].model_id, "fixture-model");
+        let kept = suppress_snapshots_covered_by_executions(messages);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].model_id, "fixture-model");
+        assert_eq!(kept[0].tokens, counts);
+    }
+
+    #[test]
+    fn kiro_execution_ignores_nested_and_non_chat_metadata() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir
+            .path()
+            .join("Kiro/User/globalStorage/kiro.kiroagent/workspace-a");
+        fs::create_dir_all(&ws).unwrap();
+        for (file, meta) in [("nested.chat", "qdev"), ("validation.json", "unrelated")] {
+            let snapshot = ws.join(file);
+            let data = serde_json::json!({
+                "executionId": "e1",
+                "chat": [{"role":"bot","content":"ok","modelId":"past-model"}],
+                "metadata": {"modelId": meta}
+            });
+            fs::write(&snapshot, data.to_string()).unwrap();
+            assert_eq!(parse_kiro_file(&snapshot)[0].model_id, "auto");
+        }
+    }
+
+    #[test]
+    fn kiro_execution_model_requires_unambiguous_workspace_evidence() {
+        let chat = |model: &str, ws| {
+            let mut m = make_globalstorage_message("chat", "chat:globalstorage:exec:e1", Some(ws));
+            m.model_id = model.into();
+            m
+        };
+        let execution = make_globalstorage_message("s", "execution:e1", Some("w"));
+        let kept = suppress_snapshots_covered_by_executions(vec![
+            execution.clone(),
+            chat("opus", "w"),
+            chat("sonnet", "w"),
+            chat("opus", "w"),
+        ]);
+        assert_eq!(kept[0].model_id, "auto");
+        let kept = suppress_snapshots_covered_by_executions(vec![
+            execution.clone(),
+            chat("opus", "elsewhere"),
+            chat(" auto ", "w"),
+            chat("QDEV", "w"),
+            chat(" ", "w"),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].model_id, "auto");
+        let mut reported = execution.clone();
+        reported.cost = 0.25;
+        reported.mark_provider_reported_cost();
+        let kept = suppress_snapshots_covered_by_executions(vec![chat("opus", "w"), reported]);
+        assert_eq!(kept[0].model_id, "opus");
+        assert!(kept[0].has_authoritative_cost());
+        assert_eq!(kept[0].cost, 0.25);
+        let mut explicit = execution;
+        explicit.model_id = "sonnet".into();
+        let kept = suppress_snapshots_covered_by_executions(vec![explicit, chat("opus", "w")]);
+        assert_eq!(kept[0].model_id, "sonnet");
     }
 
     #[test]

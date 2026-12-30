@@ -8,6 +8,12 @@ const nextConfig: NextConfig = {
   // additional .next/standalone directory alongside the normal output.
   output: "standalone",
 
+  // The Wrapped card renderer loads a native Skia binding and bundled artwork.
+  serverExternalPackages: ["@napi-rs/canvas"],
+  outputFileTracingIncludes: {
+    "/u/*/wrapped/2026/card": ["./src/lib/wrapped/assets/*", "./public/assets/hero-logo.svg"],
+  },
+
   // Enable styled-components SSR
   compiler: {
     styledComponents: true,
@@ -30,7 +36,7 @@ const nextConfig: NextConfig = {
   },
 
   // Company pages moved under /capital; keep any shared /companies links working.
-  // Removed Capital pages (the 13F pages) send old links to the nearest page that still exists.
+  // Removed Capital pages send old links to the nearest page that still exists.
   redirects: async () => [
     { source: "/companies/:slug", destination: "/capital/companies/:slug", permanent: true },
     ...CAPITAL_REDIRECTS,

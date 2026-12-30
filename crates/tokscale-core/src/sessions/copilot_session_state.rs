@@ -5,19 +5,316 @@
 //! event. When an older session log lacks per-request usage records, cumulative
 //! `session.shutdown` deltas serve as a fallback.
 
+use super::copilot::CopilotRequestEvidence;
 use super::copilot_desktop::{collect_shutdown_usage, shutdown_deltas, ShutdownUsage};
 use super::utils::{parse_timestamp_str, read_bounded_jsonl_bytes, BoundedJsonlRead};
 use super::{normalize_workspace_key, workspace_label_from_key, SharedStr, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
 use crate::TokenBreakdown;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const NANO_AIU_PER_USD: f64 = 1e11;
 const MAX_COPILOT_SESSION_STATE_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TIMESTAMP_JITTER_MS: i64 = 20;
+
+/// OTel exports can start or stop mid-session. Only use session-wide priority
+/// for legacy aggregates, which cannot be reconciled against individual calls.
+#[derive(Default)]
+pub(crate) struct OtelCoverage {
+    sessions: HashMap<SharedStr, OtelSessionCoverage>,
+}
+
+#[derive(Default)]
+struct OtelSessionCoverage {
+    has_requests: bool,
+    aggregate_spans: Vec<(i64, i64)>,
+    // True only when a native row claimed this ID, not merely when OTel supplied it.
+    ids: HashMap<SharedStr, bool>,
+    completions: HashMap<(SharedStr, i64, i64), CompletionGroup>,
+}
+
+#[derive(Default)]
+struct CompletionGroup {
+    otel: Vec<(i64, Option<SharedStr>)>,
+    native: Vec<(i64, usize, bool)>,
+}
+
+impl OtelCoverage {
+    pub(crate) fn new(otel_rows: &[UnifiedMessage]) -> Self {
+        let mut coverage = Self::default();
+        for message in otel_rows.iter().filter(|m| m.client == "copilot") {
+            let session = coverage
+                .sessions
+                .entry(message.session_id.clone())
+                .or_default();
+            let Some(request) = &message.copilot_request else {
+                // A different trace in this session may still have per-request
+                // telemetry. Keep the aggregate's precedence inside its span;
+                // without bounds, retain the legacy session-wide fallback.
+                let span = match message.duration_ms {
+                    Some(ms) if ms > 0 => (
+                        message.timestamp.saturating_sub(MAX_TIMESTAMP_JITTER_MS),
+                        message
+                            .timestamp
+                            .saturating_add(ms)
+                            .saturating_add(MAX_TIMESTAMP_JITTER_MS),
+                    ),
+                    _ => (i64::MIN, i64::MAX),
+                };
+                session.aggregate_spans.push(span);
+                continue;
+            };
+            session.has_requests = true;
+            if let Some(id) = &request.id {
+                session.ids.insert(id.clone(), false);
+            }
+            if let Some(timestamp) = request.completed_at {
+                let tokens = &message.tokens;
+                let input = tokens.input.saturating_add(tokens.cache_read);
+                session
+                    .completions
+                    .entry((message.model_id.clone(), input, tokens.output))
+                    .or_default()
+                    .otel
+                    .push((timestamp, request.id.clone()));
+            }
+        }
+        for session in coverage.sessions.values_mut() {
+            // Prefix maxima keep containment checks logarithmic even for nested spans.
+            session.aggregate_spans.sort_unstable();
+            let mut latest_end = i64::MIN;
+            for (_, end) in &mut session.aggregate_spans {
+                latest_end = latest_end.max(*end);
+                *end = latest_end;
+            }
+            for group in session.completions.values_mut() {
+                group.otel.sort_unstable_by_key(|call| call.0);
+            }
+        }
+        coverage
+    }
+
+    pub(crate) fn contains_session(&self, session_id: &str) -> bool {
+        self.sessions.contains_key(session_id)
+    }
+
+    pub(crate) fn visit_native<'a>(
+        mut self,
+        files: &'a [PathBuf],
+        store: Option<&'a Path>,
+        desktop_sessions: &HashSet<SharedStr>,
+        mut emit: impl FnMut(&Path, CopilotUsage),
+    ) -> crate::SourceReadSummary {
+        let mut reads = crate::SourceReadSummary::default();
+        let mut timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
+        let mut pending = Vec::new();
+        let mut visit =
+            |path: &'a Path, usage: CopilotUsage| {
+                let message = &usage.message;
+                let Some(session) = self.sessions.get_mut(&message.session_id) else {
+                    return emit(path, usage);
+                };
+                let Some(request) = &message.copilot_request else {
+                    return;
+                };
+                if !session.has_requests {
+                    return;
+                }
+                if let Some(reserved) = request.id.as_ref().and_then(|id| session.ids.get_mut(id)) {
+                    *reserved = true;
+                    return;
+                }
+                let Some(timestamp) = request.completed_at else {
+                    if session.aggregate_spans.is_empty() {
+                        emit(path, usage);
+                    }
+                    return;
+                };
+                let n = session
+                    .aggregate_spans
+                    .partition_point(|&(start, _)| start <= timestamp);
+                if n > 0 && timestamp <= session.aggregate_spans[n - 1].1 {
+                    return;
+                }
+                // Undo each lane's normalization before comparing raw counters.
+                let input = message
+                    .tokens
+                    .input
+                    .saturating_add(message.tokens.cache_read)
+                    .saturating_add(message.tokens.cache_write);
+                let output = message
+                    .tokens
+                    .output
+                    .saturating_add(usage.duplicated_output);
+                let key = (message.model_id.clone(), input, output);
+                if let Some(group) = session.completions.get_mut(&key) {
+                    let lower = timestamp.saturating_sub(MAX_TIMESTAMP_JITTER_MS);
+                    let start = group.otel.partition_point(|call| call.0 < lower);
+                    if group.otel.get(start).is_some_and(|call| {
+                        call.0 <= timestamp.saturating_add(MAX_TIMESTAMP_JITTER_MS)
+                    }) {
+                        // Reserve exact IDs across all files before matching by time.
+                        group
+                            .native
+                            .push((timestamp, pending.len(), request.id.is_some()));
+                        pending.push(Some((path, usage)));
+                        return;
+                    }
+                }
+                emit(path, usage);
+            };
+        for path in files {
+            let (rows, read_ok) = parse_copilot_session_state_with_coverage(path);
+            reads.discovered += 1;
+            reads.unreadable += usize::from(!read_ok);
+            for usage in rows {
+                let message = &usage.message;
+                if desktop_sessions.contains(&message.session_id) {
+                    continue;
+                }
+                // Even a file copy covered by OTel must suppress its store copy.
+                timestamps
+                    .entry(message.session_id.clone())
+                    .or_default()
+                    .push(message.timestamp);
+                visit(path, usage);
+            }
+        }
+        if let Some(path) = store {
+            let index = SessionStateTurnIndex::new(timestamps);
+            let (rows, read_ok) =
+                super::copilot_session_store::parse_copilot_session_store_with_coverage(path);
+            reads.discovered += 1;
+            reads.unreadable += usize::from(!read_ok);
+            for usage in rows {
+                let message = &usage.message;
+                if !desktop_sessions.contains(&message.session_id)
+                    && !index.overlaps(&message.session_id, message.timestamp)
+                {
+                    visit(path, usage);
+                }
+            }
+        }
+        for session in self.sessions.into_values() {
+            for group in session.completions.into_values() {
+                if !group.native.is_empty() {
+                    group.reconcile(&session.ids, &mut pending);
+                }
+            }
+        }
+        for (path, usage) in pending.into_iter().flatten() {
+            emit(path, usage);
+        }
+        reads
+    }
+}
+
+// An unmatched service ID can only pair with an anonymous call on the other
+// side. Anonymous calls can also pair with each other. Each pair contains
+// exactly one native row (the index into `pending`).
+#[derive(Default)]
+struct Candidates {
+    anonymous: Vec<(i64, Option<usize>)>,
+    identified: Vec<(i64, Option<usize>)>,
+    reserved: Vec<usize>,
+}
+
+impl Candidates {
+    // Sweep backwards to find how late each ID can be served. In the forward
+    // sweep we may serve it earlier, but cannot give away its last slot.
+    fn prepare(&mut self) {
+        self.anonymous.sort_by_key(|call| std::cmp::Reverse(call.0));
+        self.identified
+            .sort_by_key(|call| std::cmp::Reverse(call.0));
+        let mut slots = self.anonymous.iter().enumerate().peekable();
+        for &(time, _) in &self.identified {
+            while slots
+                .peek()
+                .is_some_and(|(_, call)| call.0 > time.saturating_add(MAX_TIMESTAMP_JITTER_MS))
+            {
+                slots.next();
+            }
+            if let Some((index, _)) =
+                slots.next_if(|(_, call)| call.0 >= time.saturating_sub(MAX_TIMESTAMP_JITTER_MS))
+            {
+                self.reserved.push(index + 1);
+            }
+        }
+    }
+
+    fn needs_id(&self, other: &Self) -> bool {
+        let Some(&(time, _)) = self.anonymous.last() else {
+            return false;
+        };
+        self.reserved.last() == Some(&self.anonymous.len())
+            || other
+                .anonymous
+                .last()
+                .is_none_or(|call| time < call.0.saturating_sub(MAX_TIMESTAMP_JITTER_MS))
+    }
+
+    fn match_id(&mut self) -> Option<usize> {
+        let (time, native) = self.anonymous.pop()?;
+        while let Some(&(candidate, other)) = self.identified.last() {
+            if candidate > time.saturating_add(MAX_TIMESTAMP_JITTER_MS) {
+                break;
+            }
+            self.identified.pop();
+            if candidate >= time.saturating_sub(MAX_TIMESTAMP_JITTER_MS) {
+                self.reserved.pop();
+                return native.or(other);
+            }
+        }
+        None
+    }
+}
+
+impl CompletionGroup {
+    fn reconcile(
+        self,
+        ids: &HashMap<SharedStr, bool>,
+        pending: &mut [Option<(&Path, CopilotUsage)>],
+    ) {
+        let mut otel = Candidates::default();
+        let mut native = Candidates::default();
+        for (time, id) in self.otel {
+            match id {
+                None => otel.anonymous.push((time, None)),
+                Some(id) if !ids[&id] => native.identified.push((time, None)),
+                _ => {}
+            }
+        }
+        for (time, index, identified) in self.native {
+            let call = (time, Some(index));
+            if identified {
+                otel.identified.push(call);
+            } else {
+                native.anonymous.push(call);
+            }
+        }
+        otel.prepare();
+        native.prepare();
+        // Match the oldest compatible pair, not the nearest. A later call may
+        // have no choice but the later completion, even within the same 20 ms.
+        while !otel.anonymous.is_empty() || !native.anonymous.is_empty() {
+            let matched = if otel.needs_id(&native) {
+                otel.match_id()
+            } else if native.needs_id(&otel) {
+                native.match_id()
+            } else {
+                otel.anonymous.pop();
+                native.anonymous.pop().unwrap().1
+            };
+            if let Some(index) = matched {
+                pending[index] = None;
+            }
+        }
+    }
+}
 
 /// File-recorded turns take precedence over copies in the session-store DB.
 /// Freeze the file timestamps before filtering DB rows so distinct store rows
@@ -37,15 +334,14 @@ impl SessionStateTurnIndex {
     }
 
     pub(crate) fn overlaps(&self, session_id: &str, timestamp: i64) -> bool {
-        const MAX_TIMESTAMP_JITTER_MS: u64 = 20;
         let Some(timestamps) = self.timestamps.get(session_id) else {
             return false;
         };
-        let lower_bound = timestamp.saturating_sub(MAX_TIMESTAMP_JITTER_MS as i64);
+        let lower_bound = timestamp.saturating_sub(MAX_TIMESTAMP_JITTER_MS);
         let candidate = timestamps.partition_point(|value| *value < lower_bound);
         timestamps
             .get(candidate)
-            .is_some_and(|value| value.abs_diff(timestamp) <= MAX_TIMESTAMP_JITTER_MS)
+            .is_some_and(|value| *value <= timestamp.saturating_add(MAX_TIMESTAMP_JITTER_MS))
     }
 }
 
@@ -323,11 +619,11 @@ fn parse_usage_record(
         return None;
     }
 
-    let timestamp = event
+    let completed_at = event
         .get("timestamp")
         .and_then(Value::as_str)
-        .and_then(parse_timestamp_str)
-        .unwrap_or(fallback_timestamp);
+        .and_then(parse_timestamp_str);
+    let timestamp = completed_at.unwrap_or(fallback_timestamp);
 
     // Copilot's `cost` field is the request multiplier (quota weight), NOT USD.
     // USD is computed exclusively from `totalNanoAiu` when present.
@@ -359,6 +655,15 @@ fn parse_usage_record(
     );
 
     message.duration_ms = usage.get("duration").and_then(Value::as_i64);
+    message.copilot_request = Some(CopilotRequestEvidence {
+        id: usage
+            .get("serviceRequestId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(SharedStr::from),
+        completed_at,
+    });
 
     if total_nano_aiu > 0 {
         message.mark_provider_reported_cost();
@@ -494,6 +799,52 @@ fn read_sidecar_workspace_cwd(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn copilot_matches_parallel_completions_once_in_either_native_order() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("parallel.jsonl");
+        let event = |(ms, id): (i64, Option<&str>)| {
+            serde_json::json!({
+                "type": "session.usage_record",
+                "timestamp": format!("2026-11-01T12:00:00.{ms:03}Z"),
+                "data": {"usage": {"model": "gpt-4.1", "inputTokens": 35, "serviceRequestId": id}}
+            })
+        };
+        let (a, b) = (Some("a"), Some("b"));
+        for (spans, rows, extra) in [
+            ([(0, None), (16, None)], vec![(11, None), (27, None)], 0),
+            (
+                [(0, None), (16, None)],
+                vec![(11, None), (27, None), (28, None)],
+                1,
+            ),
+            // The anonymous row needs the earlier span, even though the later
+            // request has an ID. Conversely, two different IDs cannot pair.
+            ([(5, None), (21, None)], vec![(0, None), (21, a)], 0),
+            ([(0, None), (16, b)], vec![(11, None), (15, a)], 0),
+            ([(0, None), (16, b)], vec![(11, Some("c")), (15, a)], 1),
+        ] {
+            let otel = spans.map(|span| {
+                parse_usage_record(&event(span), "parallel", None, None, 0, 0)
+                    .unwrap()
+                    .message
+            });
+            let mut lines: Vec<_> = rows.into_iter().map(|row| event(row).to_string()).collect();
+            for _ in 0..2 {
+                std::fs::write(&path, lines.join("\n")).unwrap();
+                let mut tokens = 0_i64;
+                OtelCoverage::new(&otel).visit_native(
+                    std::slice::from_ref(&path),
+                    None,
+                    &HashSet::new(),
+                    |_, usage| tokens += usage.message.tokens.total(),
+                );
+                assert_eq!(tokens, 35 * extra, "{lines:?}");
+                lines.reverse();
+            }
+        }
+    }
 
     #[test]
     fn turn_index_sorts_file_timestamps_and_applies_only_cross_lane_jitter() {

@@ -1,6 +1,13 @@
 # Frontend Guidelines
 
-Constraints of `packages/frontend` that are easy to break without noticing. Each one caused slow pages on tokscale.ai before it was fixed. Read the named file before relying on a line here.
+Paths and commands below are relative to `packages/frontend`. Check the referenced code before relying on these constraints.
+
+## Database migrations
+
+- After editing [the schema](./src/lib/db/schema.ts), run `bun run db:generate` (`drizzle-kit generate`). Commit the generated SQL and metadata together. Never assign indices or timestamps by hand in [the migration journal](./src/lib/db/migrations/meta/_journal.json).
+- If two branches claim the same index, regenerate the unmerged migration against the updated base. Do not renumber files. Journal indices must be contiguous and `when` timestamps must strictly increase. Drizzle applies entries newer than the last applied timestamp, so an out-of-order migration can pass on an empty database but be skipped on an existing one.
+- Never edit SQL that has already been applied, even to add comments. A change to the file alone does not rerun it. Put corrections in a new migration and explanatory notes in a separate Markdown file.
+- Point `DATABASE_URL` at a disposable local PostgreSQL database and run `bun run test:migrations` to replay migrations and run the [consistency checks](./scripts/check-migrations.ts).
 
 ## Where the code runs
 

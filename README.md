@@ -68,13 +68,13 @@
 | <img width="48px" src=".github/assets/client-sakana.png" alt="Sakana Fugu" /> | [Sakana Fugu](https://sakana.ai/fugu/) | via Codex — rollouts in `~/.codex/sessions/` and `~/.codex/archived_sessions/` (`model_provider: sakana`) |
 | <img width="48px" src=".github/assets/client-copilot.jpg" alt="Copilot" /> | [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-the-github-copilot-coding-agent-in-cli) | `~/.copilot/session-store.db` (CLI usage events; no OTEL required), `~/.copilot/otel/*.jsonl` (+ `COPILOT_OTEL_FILE_EXPORTER_PATH`), `~/.copilot/data.db` |
 | <img width="48px" src=".github/assets/client-hermes.png" alt="Hermes Agent" /> | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | `$HERMES_HOME/state.db` and `$HERMES_HOME/profiles/*/state.db` (fallback: `~/.hermes/...`) |
-| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `$GEMINI_CLI_HOME/tmp/*/chats/*.json` (fallback: `~/.gemini/tmp/*/chats/*.json`) |
+| <img width="48px" src=".github/assets/client-gemini.png" alt="Gemini" /> | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/*/chats/*.{json,jsonl}` or `$GEMINI_CLI_HOME/.gemini/tmp/*/chats/*.{json,jsonl}` |
 | <img width="48px" src=".github/assets/client-cursor.jpg" alt="Cursor" /> | [Cursor IDE](https://cursor.com/) | Cursor API usage cached at `~/.config/tokscale/cursor-cache/usage*.json` (legacy `usage*.csv` caches are still read; desktop auto-login or cookie paste; not `~/.cursor`) |
 | <img width="48px" src=".github/assets/client-amp.png" alt="Amp" /> | [Amp (AmpCode)](https://ampcode.com/) | `~/.config/tokscale/amp-cache/threads/` (`tokscale amp sync`) |
 | <img width="48px" src=".github/assets/client-codebuff.png" alt="Codebuff" /> | [Codebuff](https://codebuff.com/) | `~/.config/manicode/` (+ `manicode-dev`, `manicode-staging`; override via `CODEBUFF_DATA_DIR`) |
 | <img width="48px" src=".github/assets/client-freebuff.png" alt="Freebuff" /> | [Freebuff](https://github.com/CodebuffAI/freebuff) | shares `~/.config/manicode/` with Codebuff (same runtime); token usage is estimated from the transcript (no local usage; override via `FREEBUFF_DATA_DIR`) |
 | <img width="48px" src=".github/assets/client-droid.png" alt="Droid" /> | [Droid (Factory Droid)](https://factory.ai/) | `~/.factory/sessions/` |
-| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` |
+| <img width="48px" src=".github/assets/client-pi.png" alt="Pi" /> | [Pi](https://github.com/badlogic/pi-mono) | `~/.pi/agent/sessions/` and Pi Roam session stores (macOS: `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`; Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite`; Windows: `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite`) |
 | <img width="48px" src="https://omp.sh/favicon-180x180.png" alt="Oh My Pi" /> | [omp (Oh My Pi)](https://github.com/can1357/oh-my-pi) | `~/.omp/agent/sessions/**/*.jsonl` |
 | <img width="48px" src=".github/assets/client-senpi.png" alt="Senpi" /> | [Senpi (OmO Native)](https://github.com/code-yeongyu/senpi) | `~/.senpi/agent/sessions/` (override via `SENPI_CODING_AGENT_DIR`) and `~/.omo/agent/sessions/` (OmO Native, omo-ai 5.1.0+), plus each project's task children in `.omo/senpi-task/children/`; add other OmO locations with `scanner.extraScanPaths.senpi` |
 | <img width="48px" src="https://github.com/getkimchi.png" alt="Kimchi" /> | [Kimchi Coding](https://kimchi.dev/) | `~/.config/kimchi/harness/sessions/` (override via `KIMCHI_CODING_AGENT_DIR`) |
@@ -114,7 +114,7 @@
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin CLI" /> | [Devin CLI](https://devin.ai/) | `~/.local/share/devin/cli/sessions/*/log.jsonl` (+ `meta.json`) and legacy `sessions.db` (SQLite); Windows: `%APPDATA%\devin\cli\` |
 | <img width="48px" src=".github/assets/client-devin.jpg" alt="Devin Desktop" /> | [Devin Desktop](https://devin.ai/) | ACP stores (`User/acp-messages/*.db` SQLite and legacy `User/acp-events/*.ndjson`): macOS `~/Library/Application Support/{Devin,devin}/User/`; Linux `~/.config/{Devin,devin}/User/`; Windows `%APPDATA%\{Devin,devin}\User\` |
 | <img width="48px" src="https://github.com/augmentcode.png" alt="Augment Code" /> | [Augment Code](https://www.augmentcode.com/) (Auggie CLI) | `~/.augment/sessions/*.json` |
-| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | Re-attributed from other sources via `hf:` model prefix or `synthetic` provider (+ [Octofriend](https://github.com/synthetic-lab/octofriend): `~/.local/share/octofriend/sqlite.db`) |
+| <img width="48px" src=".github/assets/client-synthetic.png" alt="Synthetic" /> | [Synthetic](https://synthetic.new/) | Gateway traffic keeps the original client. [Octofriend](https://github.com/synthetic-lab/octofriend) has a separate SQLite database. |
 | <img width="48px" src="https://github.com/deepseek-ai.png" alt="DeepSeek Harness" /> | [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) | `~/.dsh/sessions/**/session.jsonl.zstd` (or `session.jsonl` when written uncompressed, plus versioned `session.v<N>.jsonl[.zstd]` spellings; override via `DSH_HOME`) |
 | <img width="48px" src="https://github.com/MiniMax-AI.png" alt="MiniMax Code" /> | [MiniMax Code](https://github.com/MiniMax-AI) | `~/.config/tokscale/headless/mcode/*.jsonl` (headless capture of `mcode exec --output-format stream-json`; override via `TOKSCALE_HEADLESS_DIR`), [optional shared runtime history](#minimax-code-runtime-history) |
 | <img width="48px" src=".github/assets/client-fx.png" alt="Fx" /> | [fx](https://github.com/vercel-labs/fx) | `~/.fx/sessions/v2/<sessionId>/log.jsonl` or legacy `~/.fx/sessions/<sessionId>/usage-v2.json` (per-session aggregates) |
@@ -129,6 +129,7 @@
 | <img width="48px" src=".github/assets/client-droid.png" alt="Factory Cloud" /> | [Factory Cloud](https://factory.ai) | `~/.config/tokscale/factory-cloud-cache/usage.json` (`tokscale factory-cloud sync`; BYOK analytics need an Enterprise Manager/Owner key, subscription consumption only a signed-in Droid CLI) |
 | <img width="48px" src="packages/frontend/public/assets/v2/agents/raven.png" alt="Raven" /> | [Raven](https://github.com/EverMind-AI/Raven) | `~/.raven/telemetry/usage-*.jsonl` (`$RAVEN_HOME/telemetry/` when set; usage from `openai_api` HTTP sub-agents is not counted until Raven marks delegated rows) |
 | <img width="48px" src=".github/assets/client-empryo.png" alt="Empryo" /> | [Empryo](https://empryo.com) | Unix: `~/.empryo/usage/usage-<YYYY-MM>.jsonl` (an absolute `$EMPRYO_HOME` replaces `~`). Windows: `%LOCALAPPDATA%\Empryo\usage\usage-<YYYY-MM>.jsonl` (fallback: `%USERPROFILE%\AppData\Local\Empryo\usage\`). |
+| <img width="48px" src=".github/assets/client-codeaf.png" alt="Code AF" /> | [Code AF](https://github.com/Agent-Field/codeaf) | `~/.codeaf/v3/usage.jsonl` (override the root via `$CODEAF_HOME`; Windows: `%USERPROFILE%\.codeaf\v3\usage.jsonl`) |
 
 Get real-time pricing calculations using [🚅 LiteLLM's pricing data](https://github.com/BerriAI/litellm), with support for tiered pricing models and cache token discounts.
 
@@ -149,7 +150,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Quick Start](#quick-start)
   - [Prerequisites](#prerequisites)
   - [Development Setup](#development-setup)
-  - [Building the Native Module](#building-the-native-module)
+  - [Building the Release CLI](#building-the-release-cli)
 - [Usage](#usage)
   - [Basic Commands](#basic-commands)
   - [TUI Features](#tui-features)
@@ -157,6 +158,8 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - [Date Filtering](#date-filtering)
   - [Pricing Lookup](#pricing-lookup)
   - [Social](#social)
+    - [Submitting usage with missing prices](#submitting-usage-with-missing-prices)
+  - [Import historical usage](#import-historical-usage)
   - [Autosubmit](#autosubmit)
   - [Cursor IDE Commands](#cursor-ide-commands)
   - [Antigravity Commands](#antigravity-commands)
@@ -201,7 +204,7 @@ In the age of AI-assisted development, **tokens are the new energy**. They power
   - GitHub-style contribution graph with configurable color themes
   - Real-time filtering and sorting
   - Zero flicker rendering
-- **Multi-platform support** - Track usage across OpenCode, Claude Code, Codex CLI, Prime Agent, Copilot CLI, Cursor IDE, Gemini CLI, Amp, Codebuff, Droid, OpenClaw, Hermes Agent, Pi, Kimchi Coding, Reasonix, Kimi CLI, Kimi Work, Qwen CLI, Roo Code, Kilo, Mux, Kilo CLI, Crush, Goose, Antigravity, Antigravity CLI, Antigravity IDE Extension, Zed, Kiro, Trae, Warp/Oz, Cline, Gajae-Code, Grok Build, Jcode, MiMo Code, Xiaomi MiMo AI, Command Code, Junie, ZCode, OpenCodeReview, CodeBuddy, WorkBuddy, Devin CLI, Devin Desktop, Augment Code, Synthetic, Cherry Studio, LM Studio, Unsloth Studio, Hindsight, fx, Oh My Pi, Muse Code, Aside, Mistral Vibe, Proma, BB, Qoder, Capy, Raven, Empryo, Devin Cloud, and Factory Cloud
+- **Multi-platform support** - Track usage across OpenCode, Claude Code, Codex CLI, Prime Agent, Copilot CLI, Cursor IDE, Gemini CLI, Amp, Codebuff, Droid, OpenClaw, Hermes Agent, Pi, Kimchi Coding, Reasonix, Kimi CLI, Kimi Work, Qwen CLI, Roo Code, Kilo, Mux, Kilo CLI, Crush, Goose, Antigravity, Antigravity CLI, Antigravity IDE Extension, Zed, Kiro, Trae, Warp/Oz, Cline, Gajae-Code, Grok Build, Jcode, MiMo Code, Xiaomi MiMo AI, Command Code, Junie, ZCode, OpenCodeReview, CodeBuddy, WorkBuddy, Devin CLI, Devin Desktop, Augment Code, Synthetic, Cherry Studio, LM Studio, Unsloth Studio, Hindsight, fx, Oh My Pi, Muse Code, Aside, Mistral Vibe, Proma, BB, Qoder, Capy, Raven, Empryo, Devin Cloud, Factory Cloud, and Code AF
 - **Real-time pricing** - Fetches current pricing from LiteLLM with 1-hour disk cache; automatic OpenRouter fallback and Cursor model pricing for newly released models
 - **Detailed breakdowns** - Input, output, cache read/write, and reasoning token tracking
 - **Native Rust core** - All parsing and aggregation done in Rust for 10x faster processing
@@ -239,36 +242,24 @@ On Bun-only environments (including NixOS without Node.js on `PATH`), use `bunx 
 ### Prerequisites
 
 - [Node.js](https://nodejs.org/) or [Bun](https://bun.sh/)
-- (Optional) Rust toolchain for building native module from source
+- Rust toolchain for building the CLI from source
 
 ### Development Setup
 
-For local development or building from source:
+With Rust installed, clone the repository and build the CLI:
 
 ```bash
-# Clone the repository
 git clone https://github.com/junhoyeo/tokscale.git
 cd tokscale
-
-# Install Bun (if not already installed)
-curl -fsSL https://bun.sh/install | bash
-
-# Install dependencies
-bun install
-
-# Run the CLI in development mode
-bun run cli
+cargo build --locked -p tokscale-cli
 ```
 
-> **Note**: `bun run cli` is for local development. When installed via `bunx tokscale`, the command runs directly. The Usage section below shows the installed binary commands.
+### Building the Release CLI
 
-### Building the Native Module
-
-The native Rust module is **required** for CLI operation. It provides ~10x faster processing through parallel file scanning and SIMD JSON parsing:
+From the repository root, build the optimized CLI binary at `target/release/tokscale`:
 
 ```bash
-# Build the native core (run from repository root)
-bun run build:core
+cargo build --release -p tokscale-cli
 ```
 
 > **Note**: Native binaries are pre-built and included when you install via `bunx tokscale@latest`. Building from source is only needed for local development.
@@ -306,6 +297,8 @@ tokscale models --json > report.json   # Save to file
 tokscale sessions --json --today    # Sessions with project, model, tokens, cost and active window
 ```
 
+For OpenCode, `tokscale models --json` reports output and reasoning separately. If `totalOutput` is 1,400 and `totalReasoning` is 600, the two add up to 2,000 tokens. The top-level `totalReasoning` already sums the `reasoning` values in `entries`. Adding those rows again would double-count reasoning.
+
 ### TUI Features
 
 The interactive TUI mode provides:
@@ -331,7 +324,7 @@ The interactive TUI mode provides:
   - `r`: Refresh data; `Shift+R` toggles auto-refresh; `+`/`-` adjusts interval
   - `e`: Export to JSON
   - `q` or `Ctrl+C`: Quit
-- **Mouse Support**: Click tabs, buttons, and filters
+- **Mouse Support**: Click tabs, buttons, filters, scrollbars, or footer shortcuts. Click a sortable column header to sort, then click it again to reverse the order. Click a row to select it or double-click to open details where available.
 - **Themes**: Green, Halloween, Teal, Blue, Pink, Purple, Orange, Monochrome, YlGnBu, Graphite, Lagoon, Dusk, Terminal
 - **Terminal background**: The `terminal` theme (select with `p`, or launch with `tokscale --theme terminal`) draws no background fill for panels, dialogs, empty chart cells, or selection, so your terminal's background and transparency show through. Chart colors are kept. Selection uses bold and underline instead of a fill.
 - **Settings Persistence**: Preferences saved to `~/.config/tokscale/settings.json` (see [Configuration](#configuration))
@@ -480,7 +473,7 @@ tokscale --client synthetic
 tokscale --client opencode,claude --week --json
 ```
 
-Possible values: `opencode`, `claude`, `codex`, `copilot`, `gemini`, `cursor`, `amp`, `codebuff`, `droid`, `openclaw`, `hermes`, `pi`, `prime-agent`, `kimchi`, `kimi`, `qwen`, `roocode`, `kilocode`, `kilo`, `mux`, `crush`, `goose`, `antigravity`, `antigravity-cli`, `antigravity-extension`, `zed`, `kiro`, `trae`, `warp`, `cline`, `gjc`, `grok`, `jcode`, `micode`, `micode-desktop`, `commandcode`, `junie`, `zcode`, `opencodereview`, `codebuddy`, `augment`, `synthetic`, `cherrystudio`, `lmstudio`, `unsloth`, `hindsight`, `muse`, `aside`, `vibe`, `proma`, `bb`, `qoder`, `capy`, `devin-cloud`, `factory-cloud`, `raven`, `vllm`.
+Possible values: `opencode`, `claude`, `codex`, `copilot`, `gemini`, `cursor`, `amp`, `codebuff`, `droid`, `openclaw`, `hermes`, `pi`, `prime-agent`, `kimchi`, `kimi`, `qwen`, `roocode`, `kilocode`, `kilo`, `mux`, `crush`, `goose`, `antigravity`, `antigravity-cli`, `antigravity-extension`, `zed`, `kiro`, `trae`, `warp`, `cline`, `gjc`, `grok`, `jcode`, `micode`, `micode-desktop`, `commandcode`, `junie`, `zcode`, `opencodereview`, `codebuddy`, `augment`, `synthetic`, `cherrystudio`, `lmstudio`, `unsloth`, `hindsight`, `muse`, `aside`, `vibe`, `proma`, `bb`, `qoder`, `capy`, `devin-cloud`, `factory-cloud`, `raven`, `codeaf`, `vllm`.
 
 > **Breaking change (v4.0.0):** The per-client boolean flags (`--opencode`, `--claude`, `--codex`, etc.) have been removed and now error. Use the canonical `--client`/`-c` flag instead — e.g. `tokscale --client opencode,claude`.
 
@@ -634,20 +627,50 @@ tokscale logout
 
 <img alt="CLI Submit" src="./.github/assets/cli-submit.png" />
 
-#### Unpriced usage is excluded from submission
+#### Submitting usage with missing prices
 
-Before anything is submitted, every message must resolve to an authoritative price that covers every token bucket the message populated (input, output, cache read, cache write). Messages that cannot be priced are skipped and reported as `Warning: excluded N unpriced provider/model message(s)` — unknown models never submit invented or guessed spend, and all remaining priced usage still submits normally.
+| Pricing situation | What `tokscale submit` does |
+| --- | --- |
+| A trusted catalog is available, but a message has no provider-reported cost and is missing a model price or required rate | Keeps all tokens and counts each affected message at `$0.00`. Only affected days get `costIsComplete: false`, so the server preserves any higher spend already recorded for those days. |
+| No catalog is available and some usage would need that fallback | Blocks the entire submission with `pricing data is unavailable for submission`. |
+| Every record has an authoritative provider-reported cost | Submits those costs for otherwise eligible records, even without a catalog. |
+| A message needs a cost estimate and you explicitly set every required rate to `0` | Estimates its cost at `$0.00` without making the day's cost incomplete. Zero rates do not override authoritative provider-reported costs. |
 
-The exclusion reasons:
+For example, if a gateway message uses cached input and the cache-read rate is missing, its tokens still count. The CLI warns `Warning: submitting 1 unpriced gateway/my-model message(s) (1,200 tokens) at $0.00` and gives the reason. Other priced messages keep their costs.
 
-- `no authoritative model-to-price mapping` — the model ID is absent from LiteLLM, OpenRouter, models.dev, and your custom overrides.
-- `generic routing label has no authoritative model-to-price mapping` — the ID is a router label (`auto`, `gemini-default`, …) whose underlying model varies per request, so it is refused outright. An explicit entry for the label in `custom-pricing.json` is the supported way to assert a rate you know applies.
-- `pricing does not cover every populated token bucket` — a price row was found, but it is missing a rate (most often cache read or cache creation) that this usage actually populates.
-- `model price match does not establish the requested provider` — a price row was found only by matching the model part of the ID, or by trying a provider prefix, which does not prove your provider bills at that row's rate.
-- `model price match does not exactly name the requested model` — a fuzzy or provider-scoped match was found, but nothing proves the priced key names the model you actually used.
-- `model price lookup is ambiguous across non-equivalent candidates` — several candidate rows matched and they quote different prices.
+Run `tokscale pricing explain --json --no-spinner` to find the raw model ID and billing channel in your logs. In [custom-pricing.json](#custom-pricing-overrides), key global `models` entries by exact model ID. For a single gateway, add a `provider_overrides` entry with the exact channel as `provider_id`, the raw `model_id`, and rates under `pricing`.
 
-To include previously excluded usage, add an exact-match entry to `custom-pricing.json` (see [Custom Pricing Overrides](#custom-pricing-overrides)) — an explicit `0` declares a genuinely free model — then re-run `tokscale submit --dry-run` until no warnings remain. `tokscale pricing <model-id>` shows which entry matched. The file is keyed by the model ID alone — the `model` half of the `provider/model` pair shown in the warning.
+Check the match with `tokscale pricing my-model --billing-provider gateway --source custom --no-spinner`. Run `tokscale submit --dry-run --no-spinner` to confirm the warning is gone, then resubmit to update the daily cost.
+
+### Import historical usage
+
+If you switched computers and lost your session files, you can still preview a clawdboard account export or a `ccusage daily --json` report locally. The examples below show the same Codex usage in two formats. Save either example under the filename shown and run its command.
+
+`clawdboard.json`
+
+```json
+{"dailyAggregates":[{"date":"2026-01-03","source":"codex","modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalCost":"1.00"}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format clawdboard clawdboard.json
+```
+
+`ccusage.json`
+
+```json
+{"daily":[{"date":"2026-01-03","metadata":{"agents":["codex"]},"modelsUsed":["gpt-5.4"],"inputTokens":100,"outputTokens":20,"totalTokens":120,"totalCost":1}]}
+```
+
+```sh
+tokscale --no-spinner --offline import --format ccusage ccusage.json
+```
+
+Each command writes normalized JSON to standard output. In `contributions[0]`, check `date` (`2026-01-03`), `clients[0].client` (`codex`), `totals.tokens` (120) and `totals.cost` ($1.00). Add `--dry-run` for a summary only.
+
+When preparing a submission, Tokscale skips imported records if a local scan finds more than zero tokens for the same date and client. For Factory Cloud, it checks subscription usage (`factory-subscription`) and bring-your-own-key (BYOK) usage separately. Local usage of one kind does not exclude imported usage of the other. The scan cannot detect past submissions whose session files are gone.
+
+To preview the totals after filtering without uploading, rerun the import on your own file with `--submit --dry-run` and without `--offline`. Compare the remaining usage with your leaderboard history. If it is missing from that history, log in with `tokscale login` and rerun without `--dry-run` to upload it as `backfill`.
 
 ### Autosubmit
 
@@ -958,9 +981,11 @@ In the TUI, navigate to the **Usage** tab to see subscription data. Use `[Refres
 | **Devin** | Devin CLI credential or personal access token | Daily/Weekly self-serve quota | Run `devin auth login`, or create a PAT in Settings → Devin API → PATs → Create token and set `DEVIN_API_KEY` or `DEVIN_WINDSURF_API_KEY` |
 | **Cursor** | Desktop `state.vscdb` JWT (or macOS Keychain `cursor-access-token`, or JWT inside a saved `tokscale cursor login` session) | Cursor Models and Other Models plan quotas (one Weekly pool on unified plans) | Sign in to Cursor desktop, or run `tokscale cursor login` |
 | **Factory** | API key or bearer token (`FACTORY_API_KEY` / `FACTORY_BEARER_TOKEN`); a legacy Droid `~/.factory/auth.json` is also detected when no env var is set | Standard/Core 5-hour, Weekly, Monthly rate-limit windows | Create a key in Factory Settings → API keys and set `FACTORY_API_KEY` or `FACTORY_BEARER_TOKEN` |
+| **Flatkey** | API key (`FLATKEY_API_KEY`, or the key saved in OpenCode under the provider id `flatkey`) | Credit balance | Set `FLATKEY_API_KEY`, or run `/connect` in OpenCode with the provider id `flatkey` |
 | **Grok Bot** | Cursor desktop JWT (with macOS Keychain refresh when available) | Weekly personal quota | Sign in to Cursor desktop; shown when a personal quota is available |
 | **Grok** | OAuth (`~/.grok/auth.json`) | Included credits (weekly or monthly), subscription plan | Run `grok login` |
 | **Kimi** | OAuth (`~/.kimi/credentials/kimi-code.json`) | Session, Weekly quotas | Run `kimi` to log in |
+| **LiteLLM** | Proxy virtual key (not the master key) | Key and team budgets | Set `LITELLM_PROXY_API_KEY` and `LITELLM_PROXY_API_BASE`, or `LITELLM_API_KEY` and `LITELLM_API_BASE`. Use HTTPS except for explicit loopback URLs such as `http://localhost:4000`. |
 | **MiniMax** | API key (env var) | Prompt quotas per model | Set `MINIMAX_API_KEY` or `MINIMAX_API_TOKEN` (set `MINIMAX_API_REGION=cn` for `api.minimaxi.com`) |
 | **MiniMax Token Plan** | API key (env var) | Interval + weekly remaining-percent quotas (per region: CN minimaxi.com + Global minimax.io) | Set `MINIMAX_TOKEN_PLAN_CN_KEY` and/or `MINIMAX_TOKEN_PLAN_GLOBAL_KEY` |
 | **OpenCode Go** | OpenCode v2 session (read-only `$XDG_DATA_HOME/opencode/opencode.db`, default `~/.local/share/opencode/opencode.db`), then `$XDG_DATA_HOME/opencode/auth.json` (default `~/.local/share/opencode/auth.json`) or an environment key | Rolling, Weekly, Monthly quotas | Run `/connect` in OpenCode, or set `OPENCODE_API_KEY` |
@@ -1068,7 +1093,7 @@ Tokscale stores settings in `settings.json` in its config directory. By default 
 | `autoRefreshMs` | number | `60000` | Auto-refresh interval (30000-3600000ms) |
 | `nativeTimeoutMs` | number | `300000` | Maximum time for native subprocess processing (5000-3600000ms) |
 | `defaultClients` | string[] | `[]` | Client filter applied when no `--client/-c` flag is passed. Accepts the same ids as `--client` (e.g. `["opencode", "claude", "synthetic"]`). Unknown ids are silently dropped. CLI flags always override this list completely — no merging. |
-| `usage.disabledProviders` | string[] | `[]` | Subscription-usage providers to skip before credential discovery or network access. Valid ids (case-insensitive; surrounding whitespace ignored): `claude`, `codex`, `zai`, `amp`, `antigravity`, `copilot`, `cursor`, `devin`, `factory`, `grok-bot`, `grok`, `kimi`, `minimax`, `minimax-token-plan`, `warp`, `sakana`, `opencode-go`, and `openrouter`. Legacy `grok-build`, `grok_build`, and `Grok Build` aliases also select `grok`. Unknown ids are ignored. Disabled providers are also hidden from cached TUI cards and diagnostics. Changes apply to the next `tokscale usage` run or TUI launch/refresh. |
+| `usage.disabledProviders` | string[] | `[]` | Subscription-usage providers to skip before credential discovery or network access. Valid ids (case-insensitive; surrounding whitespace ignored): `claude`, `codex`, `zai`, `amp`, `antigravity`, `copilot`, `cursor`, `devin`, `factory`, `flatkey`, `grok-bot`, `grok`, `kimi`, `litellm`, `minimax`, `minimax-token-plan`, `warp`, `sakana`, `opencode-go`, and `openrouter`. Legacy `grok-build`, `grok_build`, and `Grok Build` aliases also select `grok`. Unknown ids are ignored. Disabled providers are also hidden from cached TUI cards and diagnostics. Changes apply to the next `tokscale usage` run or TUI launch/refresh. |
 | `light.writeCache` | boolean | `false` | When true, `tokscale --light` overwrites the TUI cache atomically after rendering. CLI flags `--write-cache` / `--no-write-cache` override per-invocation. |
 | `minutelyTabEnabled` | boolean | `false` | Show the per-minute Minutely tab in the TUI and aggregate per-minute usage during data loading. Default-off because minute-granularity is a niche/diagnostic view for most users and the per-minute bucketing has a non-trivial cost on large datasets. |
 | `autosubmit` | object | disabled | Saved `tokscale autosubmit` state: interval, client/date filters, scheduler backend, last run time, and last error. Prefer `tokscale autosubmit enable/status/disable` over editing this object by hand. |
@@ -1277,16 +1302,16 @@ The frontend provides a GitHub-style contribution graph visualization:
 - **Interactive tooltips**: Hover for detailed daily breakdowns
 - **Day breakdown panel**: Click to see per-source and per-model details
 - **Year filtering**: Navigate between years
-- **Source filtering**: Filter by platform (OpenCode, Claude, Codex, MiniMax Code, Copilot, Cursor, Gemini, Amp, Codebuff, Droid, OpenClaw, Hermes Agent, Pi, Prime Agent, Kimi, Qwen, Roo Code, Kilo, Mux, Kilo CLI, Crush, Goose, Antigravity, Antigravity CLI, Antigravity IDE Extension, Zed, Kiro, Trae, Warp, Cline, Gajae-Code, Grok Build, Jcode, MiMo Code, Xiaomi MiMo AI, Command Code, Junie, ZCode, OpenCodeReview, CodeBuddy, WorkBuddy, Devin CLI, Devin Desktop, Augment Code, Synthetic, Cherry Studio, LM Studio, Unsloth, Hindsight, Muse Code, Aside, Mistral Vibe, Proma, BB, Qoder, Capy, Raven, Empryo, Devin Cloud, Factory Cloud)
+- **Source filtering**: Filter by platform (OpenCode, Claude, Codex, MiniMax Code, Copilot, Cursor, Gemini, Amp, Codebuff, Droid, OpenClaw, Hermes Agent, Pi, Prime Agent, Kimi, Qwen, Roo Code, Kilo, Mux, Kilo CLI, Crush, Goose, Antigravity, Antigravity CLI, Antigravity IDE Extension, Zed, Kiro, Trae, Warp, Cline, Gajae-Code, Grok Build, Jcode, MiMo Code, Xiaomi MiMo AI, Command Code, Junie, ZCode, OpenCodeReview, CodeBuddy, WorkBuddy, Devin CLI, Devin Desktop, Augment Code, Synthetic, Cherry Studio, LM Studio, Unsloth, Hindsight, Muse Code, Aside, Mistral Vibe, Proma, BB, Qoder, Capy, Raven, Empryo, Devin Cloud, Factory Cloud, Code AF)
 - **Stats panel**: Total cost, tokens, active days, streaks
 - **FOUC prevention**: Theme applied before React hydrates (no flash)
 
 ### Running the Frontend
 
 ```bash
-cd packages/frontend
+# From the repository root
 bun install
-bun run dev
+bun run dev:frontend
 ```
 
 Open [http://localhost:3000](http://localhost:3000) to access the social platform.
@@ -1367,7 +1392,13 @@ You can also use a shields.io-style badge for a more compact display:
 
 ### Hiding Clients or Models
 
-Settings > Hidden clients and models stops naming chosen clients (for example a local LM Studio setup) or models on your public profile, model pages, explore rankings and filtered leaderboard searches. Totals and ranks still include them. In the profile's model table, their combined usage appears as one unnamed "Hidden by owner" row. Your submitted data is not changed.
+In [Settings > Visibility](https://tokscale.ai/settings?section=visibility), switch off the clients or models you want to hide and click **Save visibility**. Tokscale omits their names from public profiles, model pages, explore rankings and filtered leaderboard searches. The profile's model table combines their usage in a single "Hidden by owner" row. Your submitted data, totals and rank stay the same.
+
+### MCP Server Visibility
+
+The CLI submits configured MCP server names, which appear on your public profile and in the public API by default. In [Settings > Visibility](https://tokscale.ai/settings?section=visibility), switch off specific names or turn off **Show MCP server names publicly** to hide all current and future names. Click **Save visibility**. You can hide all names before your first submission.
+
+Individual choices ignore capitalization and persist if a server disappears and returns. Hiding all names preserves those choices. These controls affect public display only. Tokscale still collects and stores the names for analysis, and the settings do not redact local exports.
 
 ### Data Validation
 
@@ -1429,17 +1460,10 @@ cargo --version
 
 ### How to Run
 
-After following the [Development Setup](#development-setup), you can:
+After the debug build, run `./target/debug/tokscale` from the repository root to open the TUI, or print a report:
 
 ```bash
-# Build native module (optional but recommended)
-bun run build:core
-
-# Run in development mode (launches TUI)
-cd packages/cli && bun src/index.ts
-
-# Or use legacy CLI mode
-cd packages/cli && bun src/index.ts --light
+./target/debug/tokscale models --light --no-spinner
 ```
 
 <details>
@@ -1512,46 +1536,15 @@ Because one reusable image must emit the runtime `APP_URL` in page metadata and 
 <details>
 <summary>Advanced Development</summary>
 
-### Project Scripts
+### Build and Test
 
-| Script | Description |
-|--------|-------------|
-| `bun run cli` | Run CLI in development mode (TUI with Bun) |
-| `bun run build:core` | Build native Rust module (release) |
-| `bun run build:cli` | Build CLI TypeScript to dist/ |
-| `bun run build` | Build both core and CLI |
-| `bun run dev:frontend` | Run frontend development server |
+Run these commands from the repository root. Install dependencies with `bun install` before using the Bun scripts. See the [contributing guide](CONTRIBUTING.md#development-setup) for setup and other checks.
 
-**Package-specific scripts** (from within package directories):
-- `packages/cli`: `bun run dev`, `bun run tui`
-- `packages/core`: `bun run build:debug`, `bun run test`, `bun run bench`
-
-**Note**: This project uses **Bun** as the package manager for development.
-
-### Testing
-
-```bash
-# Test native module (Rust)
-cd packages/core
-bun run test:rust      # Cargo tests
-bun run test           # Node.js integration tests
-bun run test:all       # Both
-```
-
-### Native Module Development
-
-```bash
-cd packages/core
-
-# Build in debug mode (faster compilation)
-bun run build:debug
-
-# Build in release mode (optimized)
-bun run build
-
-# Run Rust benchmarks
-bun run bench
-```
+- Run Rust workspace tests: `cargo test --workspace --all-features`
+  On macOS, `--all-features` builds `apple-fm` and requires Xcode 26 or later.
+- Compile the TypeScript launcher to `packages/cli/dist/`: `bun run build:cli`
+- Start the frontend development server: `bun run dev:frontend`
+- Run frontend tests: `bun run --cwd packages/frontend test`
 
 ### Graph Command Options
 
@@ -1611,14 +1604,12 @@ The native module also provides ~45% memory reduction through:
 - Zero-copy string handling
 - Efficient parallel aggregation with map-reduce
 
-#### Running Benchmarks
+#### Measure Processing Time
+
+After the debug build, run this from the repository root. `--benchmark` reports processing time for a single run and does not run the full benchmark suite.
 
 ```bash
-# Generate synthetic data
-cd packages/benchmarks && bun run generate
-
-# Run Rust benchmarks
-cd packages/core && bun run bench
+./target/debug/tokscale models --light --benchmark --no-spinner
 ```
 
 </details>
@@ -1671,6 +1662,7 @@ AI coding tools store their session data in cross-platform locations. Most tools
 | Cursor | API sync | API sync | Data fetched from Cursor API and cached as `usage*.json` (legacy `usage*.csv` caches are still read); desktop auto-login reads auth only from `state.vscdb`; local `~/.cursor` session data is not parsed |
 | Droid | `~/.factory/` | `%USERPROFILE%\.factory\` | Same path on all platforms |
 | Pi | `~/.pi/` | `%USERPROFILE%\.pi\` | Same path on all platforms |
+| Pi Roam | `~/Library/Application Support/Pi/pis/*/workers/*/store.sqlite`; Linux: `$XDG_DATA_HOME/pi/pis/*/workers/*/store.sqlite` | `%LOCALAPPDATA%\Pi\pis\*\workers\*\store.sqlite` | Counts toward the `pi` client |
 | Oh My Pi | `~/.omp/` | `%USERPROFILE%\.omp\` | Same path on all platforms ([Oh My Pi](https://github.com/can1357/oh-my-pi)) |
 | Kimchi Coding | `~/.config/kimchi/harness/sessions/` | `%USERPROFILE%\.config\kimchi\harness\sessions\` | Configurable via `KIMCHI_CODING_AGENT_DIR` env var; Pi-compatible JSONL sessions |
 | Kimi CLI | `~/.kimi/` | `%USERPROFILE%\.kimi\` | Same path on all platforms |
@@ -1705,7 +1697,7 @@ AI coding tools store their session data in cross-platform locations. Most tools
 | Devin CLI | `~/.local/share/devin/cli/sessions/*/log.jsonl` (+ `meta.json`) and legacy `~/.local/share/devin/cli/sessions.db` | `%APPDATA%\devin\cli\sessions\*\log.jsonl` (+ `meta.json`) and legacy `%APPDATA%\devin\cli\sessions.db` (or `%USERPROFILE%\.local\share\devin\cli\`) | Reads authoritative local per-session JSONL logs and legacy SQLite usage databases |
 | Devin Desktop | Linux: `~/.config/{Devin,devin}/User/{acp-messages,acp-events}/` (or `$XDG_CONFIG_HOME`); macOS: `~/Library/Application Support/{Devin,devin}/User/{acp-messages,acp-events}/` | `%APPDATA%\{Devin,devin}\User\{acp-messages,acp-events}\` | Parses per-session SQLite `acp-messages/*.db` and legacy `acp-events/*.ndjson` ACP usage stores; CLI `sessions.db` and `sessions/*/meta.json` resolve matching session titles when present |
 | Augment Code | `~/.augment/sessions/` | `%USERPROFILE%\.augment\sessions\` | Parses Auggie CLI session JSON snapshots (`*.json`); join key is top-level `sessionId` |
-| Synthetic | Re-attributed from other sources | Re-attributed from other sources | Detects `hf:` model prefix + `synthetic` provider |
+| Synthetic | Original client’s session files + `~/.local/share/octofriend/sqlite.db` | Original client’s session files + `%USERPROFILE%\.local\share\octofriend\sqlite.db` | Gateway traffic keeps its original client. Octofriend records use `client=synthetic`. |
 | Cherry Studio | V2: `$XDG_CONFIG_HOME/CherryStudio/Data/Agents/.claude/projects/` (default `~/.config/CherryStudio/Data/Agents/.claude/projects/`; macOS: `~/Library/Application Support/CherryStudio/Data/Agents/.claude/projects/`); V1: `$XDG_CONFIG_HOME/CherryStudio/.claude/projects/` (default `~/.config/CherryStudio/.claude/projects/`; macOS: `~/Library/Application Support/CherryStudio/.claude/projects/`); chat ledger: `$XDG_CONFIG_HOME/CherryStudio/Data/cherrystudio.sqlite` (default `~/.config/CherryStudio/Data/cherrystudio.sqlite`; macOS: `~/Library/Application Support/CherryStudio/Data/cherrystudio.sqlite`) | V2: `%APPDATA%\CherryStudio\Data\Agents\.claude\projects\`; V1: `%APPDATA%\CherryStudio\.claude\projects\`; chat ledger: `%APPDATA%\CherryStudio\Data\cherrystudio.sqlite` | Agent / Claude Code mode transcripts; V2 wins for same-name sessions and V1 keeps untransferred history. The chat ledger supplies the chat and assistant invocations recorded in `ai_usage_record`; its Agent-mode rows stay with the transcripts so the two ledgers never double count |
 | Unsloth Studio | `$UNSLOTH_STUDIO_HOME/studio.db` (fallback: `~/.unsloth/studio/studio.db`) | `%UNSLOTH_STUDIO_HOME%\studio.db` (fallback: `%USERPROFILE%\.unsloth\studio\studio.db`) | Reads exact inference counters from internal assistant metadata and the content-free authenticated API usage table; never selects prompts or responses; excludes training metrics |
 | Hindsight | `$HINDSIGHT_HOME/usage/` (fallback: `~/.hindsight/usage/`) | `%HINDSIGHT_HOME%\usage\` (fallback: `%USERPROFILE%\.hindsight\usage\`) | API sync via `tokscale hindsight sync`; Hindsight writes no local session logs of its own, so data is synced from the LLM trace API into an append-only JSONL cache |
@@ -1719,6 +1711,7 @@ AI coding tools store their session data in cross-platform locations. Most tools
 | Devin Cloud | `~/.config/tokscale/devin-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/devin-cloud-cache/`) | `%APPDATA%\tokscale\devin-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\devin-cloud-cache\`) | API sync via `tokscale devin-cloud login` and `tokscale devin-cloud sync` (reports refresh it automatically). Enter the key at the hidden prompt or set `DEVIN_API_KEY` before login. Devin Cloud sessions leave no local token record; Tokscale queries Devin's documented Analytics API with a service-user key that has the `Use Local Analytics API` permission and imports rows grouped by UTC day, session, and model. Exact token rows are available only when the team's billing strategy exposes them (`DOLLARS`/granular token billing); ACU or credit rows are cached but not converted into tokens. Cloud rows are ignored for a session already represented by authoritative Devin CLI/Desktop logs. Use `tokscale devin-cloud login --user <email>` in a multi-member team to count only your own usage. |
 | Factory Cloud | `~/.config/tokscale/factory-cloud-cache/usage.json` (or `$TOKSCALE_CONFIG_DIR/factory-cloud-cache/`) | `%APPDATA%\tokscale\factory-cloud-cache\usage.json` (or `%TOKSCALE_CONFIG_DIR%\factory-cloud-cache\`) | Synced by `tokscale factory-cloud sync` from two independent sources. With an Enterprise Manager/Owner Analytics key (`tokscale factory-cloud login`), daily per-model BYOK token rows come from the Analytics API. With a signed-in Droid CLI, daily subscription consumption is read from Factory's agent-effectiveness usage endpoint using the user session decrypted from `~/.factory/auth.v2.file` or `~/.factory/auth.v2.loginkeychain` — Droid's two credential backends, keyed by a file alongside the blob or by the macOS login keychain — no Enterprise access needed. Subscription rows are reported in Factory's metered billable-token unit (cache reads count at their discounted billing weight, so totals are smaller than raw model tokens) under the synthetic `factory-subscription` model, never hit pricing lookups, and cover every machine including cloud-hosted Factory computers; in organizations with multiple active users they are org-wide. Rows are UTC day aggregates rather than sessions, and both kinds overlap usage already counted through `droid` — count only one of them. Factory Cloud rows appear in local reports and the TUI but are excluded from default submissions; pass `--client factory-cloud` to `tokscale submit` explicitly to submit them |
 | Empryo | `~/.empryo/usage/` | `%USERPROFILE%\.empryo\usage\` | Reads Empryo's own append-only `usage-<YYYY-MM>.jsonl` ledger, which records every model request — main turns, subagent runs, and internal lanes such as the session namer — with its model, provider, token buckets, duration and the cost Empryo recorded. The ledger's `input` is a cache-inclusive prompt total, so cached tokens are split out instead of counted twice. Session transcripts under `~/.empryo/sessions/` are not parsed: they record usage without a model identity |
+| Code AF | `~/.codeaf/v3/usage.jsonl` | `%USERPROFILE%\.codeaf\v3\usage.jsonl` | Reads Code AF's append-only, counts-only usage log, which records one row per model turn with its provider, model and token buckets (`$CODEAF_HOME` relocates the directory). Unbilled marker rows are skipped |
 | MiniMax Code | `~/.config/tokscale/headless/mcode/` | `%APPDATA%\tokscale\headless\mcode\` | Override the headless root with `TOKSCALE_HEADLESS_DIR`. Add [shared runtime history](#minimax-code-runtime-history) explicitly with `scanner.extraScanPaths.mcode` |
 
 > **Devin Desktop agent support**: Local usage parsing works for ACP-connected agents (e.g. Cascade/Windsurf, claude-code, opencode) that emit token `usage_update` events in `User/acp-messages/*.db` or legacy `User/acp-events/*.ndjson` stores. The default **devin-cloud** agent only emits ACU-only events without local token counts, so use `tokscale devin-cloud login` + `tokscale devin-cloud sync` to import exact token rows when the Devin team's Analytics API exposes them.
@@ -1742,7 +1735,7 @@ By default, some AI coding assistants automatically delete old session files. To
 | Platform | Default | Config File | Setting to Disable | Source |
 |----------|---------|-------------|-------------------|--------|
 | Claude Code | **⚠️ 30 days** | `~/.claude/settings.json` | `"cleanupPeriodDays": 9999999999` | [Docs](https://docs.anthropic.com/en/docs/claude-code/settings) |
-| Gemini CLI | Disabled | `$GEMINI_CLI_HOME/settings.json` (fallback: `~/.gemini/settings.json`) | `"general.sessionRetention.enabled": false` | [Docs](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md) |
+| Gemini CLI v0.74.1 | Cleanup enabled (30 days) | `~/.gemini/settings.json` or `$GEMINI_CLI_HOME/.gemini/settings.json` | `{"general":{"sessionRetention":{"enabled":false}}}` | [Docs](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/docs/cli/session-management.md#L152-L186) |
 | Codex CLI | Disabled | N/A | No cleanup feature | [#6015](https://github.com/openai/codex/issues/6015) |
 | OpenCode | Disabled | N/A | No cleanup feature | [#4980](https://github.com/sst/opencode/issues/4980) |
 
@@ -1761,9 +1754,10 @@ Add to `~/.claude/settings.json`:
 
 ### Gemini CLI
 
-**Default**: Cleanup disabled (sessions persist forever)
+Without an explicit setting, Gemini CLI v0.74.1 [automatically deletes sessions older than 30 days](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settingsSchema.ts#L393-L419). Removing a `general.sessionRetention` override can [restore these defaults](https://github.com/google-gemini/gemini-cli/blob/b562fd5bb55fe49ecd85f68a8d96c9e14d81f2a0/packages/cli/src/config/settings.ts#L266-L298).
 
-If you've enabled cleanup and want to disable it, remove or set `enabled: false` in `$GEMINI_CLI_HOME/settings.json` (fallback: `~/.gemini/settings.json`):
+To keep local history for Tokscale, edit the settings file listed above. Set `general.sessionRetention.enabled` explicitly to `false`, preserving all other settings.
+
 ```json
 {
   "general": {
@@ -1774,17 +1768,7 @@ If you've enabled cleanup and want to disable it, remove or set `enabled: false`
 }
 ```
 
-Or set an extremely long retention period:
-```json
-{
-  "general": {
-    "sessionRetention": {
-      "enabled": true,
-      "maxAge": "9999999d"
-    }
-  }
-}
-```
+Keeping more session history uses more local disk space.
 
 ### Codex CLI
 
@@ -1915,7 +1899,7 @@ Location: `~/.copilot/session-store.db` (CLI usage events; no OTEL required), `~
 
 When `COPILOT_HOME` is set, Tokscale looks for the Copilot stores, session-state and OTEL files under that directory instead of `~/.copilot`. An explicit `--home` ignores `COPILOT_HOME`; `COPILOT_OTEL_FILE_EXPORTER_PATH` is a separate input for scans that use environment paths.
 
-Copilot CLI usage is read from `session-store.db` by default. File-exported OpenTelemetry JSONL is still supported and wins per session when both exist. Enable OTEL before running Copilot:
+Copilot CLI usage is read from `session-store.db` by default. When file-exported OpenTelemetry JSONL overlaps native CLI request records, Tokscale prefers the matching OTEL record and keeps requests missing from the export. Enable OTEL before running Copilot:
 
 ```bash
 export COPILOT_OTEL_ENABLED=true
@@ -1950,9 +1934,12 @@ Tokscale treats `chat` spans as the source of truth for token accounting and ign
 
 ### Gemini CLI
 
-Location: `$GEMINI_CLI_HOME/tmp/{projectHash}/chats/*.json` (fallback: `~/.gemini/tmp/{projectHash}/chats/*.json`)
+Location: `~/.gemini/tmp/{projectHash}/chats/*.{json,jsonl}`
 
-Session files containing message arrays:
+With `GEMINI_CLI_HOME` set, Tokscale scans `$GEMINI_CLI_HOME/.gemini/tmp` and falls back to `$GEMINI_CLI_HOME/tmp` only if the first directory is missing.
+
+JSONL recordings store session metadata on the first line and messages on subsequent lines. JSON files use a `messages` array, as shown below.
+
 ```json
 {
   "sessionId": "xxx",
@@ -2008,6 +1995,8 @@ Augment Code / Auggie CLI writes one JSON snapshot per chat session. Tokscale re
 
 Location: `~/.openclaw/agents/<agentId>/agent/openclaw-agent.sqlite` (current OpenClaw) plus `~/.openclaw/agents/<agentId>/sessions/*.jsonl*` (legacy transcripts, published archives, and doctor backups such as `*.jsonl.pre-doctor-*.bak`; also scans legacy paths: `~/.clawdbot/`, `~/.moltbot/`, `~/.moldbot/`)
 
+The Sessions tab and `tokscale sessions --json` show saved titles from SQLite session entries or the legacy `sessions.json` index when the stored session ID matches the usage.
+
 Current OpenClaw (2026.x) stores live transcripts in a per-agent SQLite database. Tokscale opens every agent database read-only (safe in WAL mode while the gateway is running), reads the `transcript_events` table, counts assistant events that carry a `usage` block (except OpenClaw's own transcript-bookkeeping rows such as `delivery-mirror`, which are not model output), and falls back to the `session_windows` model/provider when an event does not name its own. For turns OpenClaw ran through the Codex app-server harness, the transcript only mirrors the final assistant message with the last model response's usage, so Tokscale also reads the Codex rollouts OpenClaw keeps under `~/.openclaw/agents/<agentId>/agent/codex-home/sessions/` (its default per-agent `CODEX_HOME`), attributes every response in them to `openclaw` under the OpenClaw session they were mirrored into, and drops the transcript's mirror row for each turn the rollout holds (a mirror row for a turn the rollout lacks, because the rollout was cut short or the turn ran after it was read, is kept). Rollouts OpenClaw creates in a shared user Codex home (`appServer.homeScope: "user"`, or a supervision branch) carry `originator: "openclaw"` and are attributed the same way instead of to the Codex client. A thread the Codex client already counts (one OpenClaw resumed from the user's own Codex home through supervision) keeps its usage under `codex` and the mirror rows of its turns are dropped, so nothing is counted twice; a mirror row whose rollout cannot be found anywhere is kept as is. Copies of a transcript that `/fork` writes under a new session id, and legacy JSONL that `openclaw doctor --fix` imported into SQLite, count once. Legacy JSONL the doctor found unreferenced is never imported; it moves to `session-sqlite-import-archive/archive-tier.<sessionId>.jsonl.imported-<ts>` and is read from there under its original session id.
 
 Legacy installs wrote one JSONL file per session (indexed by `sessions.json`), and `openclaw doctor --fix` imports them into SQLite while leaving the originals in place. Every assistant event is keyed by its own event id, timestamp and token counts across both stores, so a migrated transcript that still exists as JSONL is counted once.
@@ -2062,6 +2051,8 @@ Pi also bills work that is not an assistant reply: `/compact` writes a `compacti
 Tokscale accepts any `kind` in native standalone [UsageEntry](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md#usageentry) records. Standalone usage also counts for Prime Agent without entering assistant completion matching.
 
 Copied usage records retain their deduplication identity without colliding with assistant messages. Kimchi keeps session-scoped identities. After an upgrade, Tokscale invalidates the parser cache and reads the sessions again.
+
+Pi Roam, Pi's multi-agent app, writes no JSONL. Each of its sessions has a SQLite store at `pis/<pi>/workers/<session>/store.sqlite` in its data directory (macOS: `~/Library/Application Support/Pi/`; Linux: `$XDG_DATA_HOME/pi/`, default `~/.local/share/pi/`; Windows: `%LOCALAPPDATA%\Pi\`), and Tokscale counts those stores toward the same `pi` client. Each subagent is its own session linked to the one that started it, and a forked conversation adds only its own replies. Compactions, prompt cache refreshes, and tools called from inside another tool are not counted, because Pi Roam adds them only to per-conversation totals without request times. Tokscale never opens `pis/<pi>/server/store.sqlite`, which holds credentials beside the session names and folders, so these sessions show no title or workspace. A Pi started with `--dir` outside the data directory is not found.
 
 ### Senpi (OmO Native)
 
@@ -2220,9 +2211,11 @@ Messages dedup by `<session id>:<message id>` (with a deterministic fallback) so
 
 ### Synthetic (synthetic.new)
 
-Synthetic usage is detected via post-processing of existing agent session files. Messages are re-attributed to `synthetic` when they use `hf:` model IDs or synthetic providers (`synthetic`, `glhf`, `octofriend`).
+Tokscale detects Synthetic gateway traffic by model ID (for example, the `hf:` prefix) or provider (`synthetic`, `synthetic.new`, `glhf`, or `octofriend`). `client` identifies the tool that logged the message. `provider` identifies the service named in the log, which may be the gateway. When Synthetic is included in the scan, Tokscale normalizes gateway model IDs for pricing and fills in `synthetic` only if `provider` is empty or `unknown`.
 
-Tokscale also checks Octofriend SQLite at `~/.local/share/octofriend/sqlite.db` and parses token-bearing records when available.
+`--client synthetic` matches both gateway traffic and records with `client=synthetic`. Tokscale reads the latter directly from Octofriend’s `~/.local/share/octofriend/sqlite.db` when token counts are available.
+
+For example, a Pi assistant message with `model=hf:deepseek-ai/DeepSeek-V3-0324`, `provider=synthetic`, 100 input tokens and 5 output tokens appears as `client=pi` and `provider=synthetic`. `--client pi` matches the tool and `--client synthetic` matches the gateway. Each filter counts 105 tokens, and `--client pi,synthetic` counts the same message once (105 tokens).
 
 ### MiMo Code
 
@@ -2318,11 +2311,11 @@ Tokscale can reconcile an older local export of wiped session transcripts back i
 
 Contributions are welcome! Please follow these steps:
 
-1. Fork the repository
+1. Fork the repository, clone your fork, and enter the repository root
 2. Create a feature branch (`git checkout -b feature/amazing-feature`)
 3. Make your changes
-4. Run tests (`cd packages/core && bun run test:all`)
-5. Commit your changes (`git commit -m 'Add amazing feature'`)
+4. Run tests (`cargo test --workspace --all-features`)
+5. Stage your changes and commit (`git commit -m 'feat(cli): add a model filter'`)
 6. Push to the branch (`git push origin feature/amazing-feature`)
 7. Open a Pull Request
 
