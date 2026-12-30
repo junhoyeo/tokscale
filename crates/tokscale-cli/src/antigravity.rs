@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod insiders;
+
 use crate::process_liveness::pid_is_alive;
 use anyhow::{Context, Result};
 use fs2::FileExt;
@@ -224,7 +227,13 @@ fn antigravity_status_hint(
 fn antigravity_data_roots() -> Result<Vec<PathBuf>> {
     let gemini_dir = home_dir()?.join(".gemini");
     let mut roots = Vec::new();
-    for name in ["antigravity-ide", "antigravity", "antigravity-backup"] {
+    for name in [
+        "antigravity-ide",
+        "antigravity",
+        "antigravity-backup",
+        #[cfg(target_os = "macos")]
+        "antigravity-insiders",
+    ] {
         let root = gemini_dir.join(name);
         if !roots.contains(&root) {
             roots.push(root);
@@ -1418,6 +1427,9 @@ pub fn detect_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    insiders::discover(&mut connections);
+
     connections.sort_by(|left, right| {
         right
             .pid
@@ -1668,13 +1680,12 @@ fn process_executable_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
+fn valid_csrf_token(token: &str) -> bool {
+    token.len() >= 32 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+}
+
 fn extract_csrf_token(command: &str) -> Option<String> {
-    let token = extract_flag_value(command, "--csrf_token")?;
-    if token.len() >= 32 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
-        Some(token)
-    } else {
-        None
-    }
+    extract_flag_value(command, "--csrf_token").filter(|token| valid_csrf_token(token))
 }
 
 /// Reads a CSRF token from a candidate process environment on Linux.
@@ -1692,10 +1703,8 @@ fn process_env_csrf_token(pid: u32) -> Option<String> {
             .split(|byte| *byte == 0)
             .filter_map(|entry| std::str::from_utf8(entry).ok())
             .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_string));
-        if let Some(token) = token {
-            if token.len() >= 32 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
-                return Some(token);
-            }
+        if let Some(token) = token.filter(|token| valid_csrf_token(token)) {
+            return Some(token);
         }
     }
     None
@@ -1869,7 +1878,12 @@ fn probe_heartbeat(pid: u32, port: u16, csrf_token: &str) -> bool {
     for transport in transports {
         let answered = match transport {
             RpcTransport::Https => probe_https_heartbeat(port, csrf_token),
-            RpcTransport::PlainHttp => probe_plain_http_heartbeat(port, csrf_token),
+            RpcTransport::PlainHttp => {
+                probe_plain_http_heartbeat(port, csrf_token)
+                    && probe_endpoint_identity(|method| {
+                        identity_probe_request(port, csrf_token, method)
+                    })
+            }
         };
         if answered {
             remember_rpc_transport(pid, port, transport);
@@ -1951,11 +1965,7 @@ fn probe_plain_http_heartbeat(port: u16, csrf_token: &str) -> bool {
         .take(MAX_IDENTITY_PROBE_BYTES as u64)
         .read_to_string(&mut buffer);
 
-    if !heartbeat_response_looks_well_formed(&buffer) {
-        return false;
-    }
-
-    probe_endpoint_identity(port, csrf_token)
+    heartbeat_response_looks_well_formed(&buffer)
 }
 
 fn heartbeat_value_looks_well_formed(value: &Value) -> bool {
@@ -1971,12 +1981,12 @@ fn heartbeat_response_looks_well_formed(body: &str) -> bool {
     serde_json::from_str::<Value>(slice).is_ok()
 }
 
-fn probe_endpoint_identity(port: u16, csrf_token: &str) -> bool {
+fn probe_endpoint_identity(request: impl Fn(&str) -> Option<String>) -> bool {
     for method in [
         "GetCascadeTrajectoryGeneratorMetadata",
         "GetAllCascadeTrajectories",
     ] {
-        if let Some(body) = identity_probe_request(port, csrf_token, method) {
+        if let Some(body) = request(method) {
             if response_contains_antigravity_marker(&body) {
                 return true;
             }
@@ -2889,6 +2899,8 @@ fn antigravity_https_client() -> &'static reqwest::Client {
             // unary Connect POST over loopback with nothing to multiplex.
             .http1_only()
             .danger_accept_invalid_certs(true)
+            // A loopback RPC must never forward the CSRF header to a redirect target.
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(DEFAULT_RPC_TIMEOUT)
             .build()
