@@ -413,6 +413,8 @@ impl CustomPricing {
         if content.len() as u64 > MAX_CUSTOM_PRICING_FILE_BYTES {
             return Self::invalid(path, "$", "file_too_large", "file exceeds 16 MiB".into());
         }
+        // Editors on Windows can save JSON with a UTF-8 BOM, which serde_json rejects.
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let raw: RawCustomPricingFile = match serde_json::from_str(content) {
             Ok(raw) => raw,
             Err(err) => {
@@ -691,6 +693,27 @@ mod tests {
         let loaded = CustomPricing::load_from_path(&temp.path().join("missing.json"));
 
         assert!(loaded.lookup("anything").is_none());
+    }
+
+    #[test]
+    fn loads_file_saved_with_a_utf8_bom() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("custom-pricing.json");
+        fs::write(
+            &path,
+            concat!(
+                "\u{feff}",
+                r#"{"models":{"my-model":{"input_cost_per_million_tokens":2.0}}}"#,
+            ),
+        )
+        .unwrap();
+
+        let loaded = CustomPricing::load_from_path(&path);
+        assert!(loaded.diagnostics().is_empty());
+        assert_eq!(
+            loaded.lookup("my-model").unwrap().input_cost_per_token,
+            Some(0.000002)
+        );
     }
 
     #[test]
