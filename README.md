@@ -726,7 +726,7 @@ The server is read-only, needs its own access token, and accepts only loopback, 
 
 Cursor IDE support uses Cursor's account usage and billing APIs. Tokscale caches usage at `~/.config/tokscale/cursor-cache/usage.json` (or `${TOKSCALE_CONFIG_DIR}/cursor-cache/` when overridden) for the active account and `usage.account-<sha256-of-exact-account-id>.json` for each other account, with verified ownership metadata. Unmarked legacy JSON/CSV caches are preserved in `cursor-cache/archive/` before sync or an account change; see the migration details below. Tokscale does not parse local Cursor Agent CLI state under `~/.cursor`, and it does not treat the desktop SQLite DB as a usage ledger.
 
-When the Cursor desktop app is installed and signed in, reports, submit, and wrapped can import `cursorAuth/accessToken` from `state.vscdb` when no Cursor login is saved yet. Wrapped only does this when Cursor is included in the requested clients. Reports skip syncing while the usage cache is fresh. Whenever a sync runs, including explicit `tokscale cursor sync`, it refreshes the desktop token when available and can switch the active account to that desktop login. A saved login remains usable when no desktop session is available.
+When the Cursor desktop app is installed and signed in, reports, submit, and wrapped can import `cursorAuth/accessToken` from `state.vscdb` when no Cursor login is saved yet. Wrapped only does this when Cursor is included in the requested clients. Reports skip syncing while the usage cache is fresh. When sync detects a different desktop session, it validates the replacement before switching accounts or overwriting a saved login. If the desktop session expires, is rejected, or cannot be verified, sync keeps the saved login.
 
 Setup (desktop auto-login):
 
@@ -815,6 +815,8 @@ Incomplete explicit backfills store the requested bounds in `cursorBillingV2.pen
 `tokscale cursor sync` exits nonzero on a failed or incomplete sync, including with `--json`. In the JSON result, `synced` means at least one cache was written and `rows` counts events in the updated caches. Check `error` for accounts or date ranges that still need attention.
 
 Until the report includes V2 rows, Tokscale can still refresh legacy usage when V2 is unavailable, a V2 request fails, or V2 returns no rows or only pending overlaps. An inspected empty V2 window records coverage but does not replace legacy usage. Once reportable V2 rows exist, regular sync no longer refreshes the legacy feed while the reportable cache is nonempty. If V2 then fails before any window completes, the existing cache and coverage are kept without a legacy fallback. Billing V2 does not guarantee complete coverage across both feeds.
+
+Cursor answers `availability=missing_team_id` when it has no billing team to read. Tokscale then reads the account's plan information and team list, and if the account has no billing team, the warning says that this is why the Billing V2 rows are missing. Usage keeps coming from the legacy endpoint, the sync still exits nonzero, and the requested backfill stays pending.
 
 ### Antigravity Commands
 

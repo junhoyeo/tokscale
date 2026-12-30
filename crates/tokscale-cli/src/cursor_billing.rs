@@ -32,7 +32,11 @@ use tokscale_core::sessions::cursor::{
     parse_cursor_usage_event_timestamp as event_timestamp,
 };
 
+#[path = "cursor_billing_account.rs"]
+mod account;
+
 const ENDPOINT: &str = "https://cursor.com/api/dashboard/v2/query-billing-items";
+const MISSING_TEAM: &str = "missing_team_id";
 const CACHE_KEY: &str = "cursorBillingV2";
 /// Default first-sync lookback and per-request paging chunk.
 const WINDOW: DateDuration = DateDuration::days(7);
@@ -86,7 +90,7 @@ fn json_type(value: Option<&Value>) -> &'static str {
 // and header values can contain account data even when the page is invalid.
 fn page_shape(value: &Value) -> String {
     format!(
-        "root={}, data={}, pagination={}, pagination.hasMore={}, pagination.nextCursor={}, error={}, message={}",
+        "root={}, data={}, pagination={}, pagination.hasMore={}, pagination.nextCursor={}, error={}, message={}, availability={}, keys={}",
         json_type(Some(value)),
         json_type(value.get("data")),
         json_type(value.get("pagination")),
@@ -94,7 +98,48 @@ fn page_shape(value: &Value) -> String {
         json_type(value.pointer("/pagination/nextCursor")),
         json_type(value.get("error")),
         json_type(value.get("message")),
+        json_type(value.get("availability")),
+        object_keys(value),
     )
+}
+
+/// Top-level key names with their JSON types, e.g. `data:array,pagination:object`.
+///
+/// A provider-controlled key can identify an account even if it looks like a
+/// plain identifier. Report only known field names and the types of other fields.
+fn object_keys(value: &Value) -> String {
+    const MAX_KEYS: usize = 24;
+    const KNOWN_KEYS: &[&str] = &[
+        "data",
+        "pagination",
+        "error",
+        "message",
+        "availability",
+        "billingItems",
+        "nextPage",
+    ];
+
+    let Some(map) = value.as_object() else {
+        return json_type(Some(value)).to_owned();
+    };
+    if map.is_empty() {
+        return "none".to_owned();
+    }
+    let mut rendered: Vec<String> = map
+        .iter()
+        .take(MAX_KEYS)
+        .map(|(key, value)| {
+            if KNOWN_KEYS.contains(&key.as_str()) {
+                format!("{key}:{}", json_type(Some(value)))
+            } else {
+                format!("other:{}", json_type(Some(value)))
+            }
+        })
+        .collect();
+    if map.len() > MAX_KEYS {
+        rendered.push(format!("+{}", map.len() - MAX_KEYS));
+    }
+    rendered.join(",")
 }
 
 fn response_media_type(headers: &reqwest::header::HeaderMap) -> &'static str {
@@ -162,6 +207,8 @@ struct BillingMeta {
     pending_backfill: Option<PendingBackfill>,
     /// Event timestamps whose disjoint correction windows still need a full walk.
     pending_corrections_ms: BTreeSet<i64>,
+    /// This round found no billing team to read. Not persisted.
+    no_billing_team: bool,
 }
 
 // Pending overlap and coverage alone do not replace a reportable legacy ledger.
@@ -264,7 +311,25 @@ pub(super) async fn sync_account(
         }
     };
 
+    meta.no_billing_team = billing.no_billing_team;
     if !pending_only && billing.events.events.is_empty() && billing.completed_windows.is_empty() {
+        // A walk that answered for every window but served none is not the same
+        // as a walk that returned nothing: the provider answered, the answer was
+        // "no rows for this range". Route it through the failure path so the
+        // warning and the explicit retry target survive instead of being
+        // dropped, and so an established ledger keeps its cached usage.
+        if let Some(reason) = billing.walk_error {
+            return finish_failed_billing_sync(
+                &reason,
+                existing,
+                fetch.billing_since,
+                end,
+                meta,
+                legacy_fetch,
+                &cached,
+            )
+            .await;
+        }
         return if has_v2_progress {
             // No new windows committed: drop stale operational text, but keep a
             // structured unfinished manual backfill hint when history still gaps.
@@ -463,7 +528,13 @@ fn resolve_last_warning(
     walk_warning: Option<String>,
     meta: &BillingMeta,
 ) -> Option<String> {
-    let progress = meta.pending_backfill.as_ref().and_then(|pending| {
+    // The range stays pending without a billing team, but advising a rerun
+    // would send the user after rows that cannot arrive.
+    let backfill = meta
+        .pending_backfill
+        .as_ref()
+        .filter(|_| !meta.no_billing_team);
+    let progress = backfill.and_then(|pending| {
         let remaining = pending_backfill_remaining(pending, &meta.history);
         let since = DateTime::from_timestamp_millis(pending.from_ms)?.date_naive();
         (!remaining.is_empty()).then(|| {
@@ -493,6 +564,8 @@ struct FetchedBilling {
     pending_corrections_ms: BTreeSet<i64>,
     /// Set when a later window failed after earlier windows completed.
     walk_error: Option<String>,
+    /// The account has no billing team, so rerunning the backfill cannot help.
+    no_billing_team: bool,
 }
 
 fn billing_endpoint() -> String {
@@ -545,6 +618,9 @@ async fn fetch_billing(
         "Cursor Billing V2 request window exceeds seven days"
     );
     let mut walk_error = None;
+    let mut unserved = Vec::new();
+    let mut account = None::<account::AccountContext>;
+    let mut only_missing_team = true;
     for (start, window_end) in windows {
         let elapsed = started.elapsed();
         if elapsed >= budget {
@@ -593,6 +669,26 @@ async fn fetch_billing(
         });
         match walk {
             Ok(WindowWalk::Unavailable) => return Ok(None),
+            Ok(WindowWalk::NotServed(state)) => {
+                if state != MISSING_TEAM {
+                    only_missing_team = false;
+                } else if account.is_none() {
+                    account =
+                        Some(account::fetch(&client, &headers, &endpoint, started, budget).await);
+                }
+                // The window is not covered and its rows are discarded. This
+                // is a provider answer about the range, not about the account:
+                // other windows have been observed to page normally while one
+                // returns an envelope. Skip this window, leave it pending, and
+                // keep walking so one unserved range cannot block the rest.
+                let reason = format!(
+                    "Cursor Billing V2 served no rows for {}..{} (availability={state})",
+                    start.to_rfc3339_opts(SecondsFormat::Millis, true),
+                    window_end.to_rfc3339_opts(SecondsFormat::Millis, true),
+                );
+                unserved.push(reason);
+                continue;
+            }
             Ok(WindowWalk::Complete) => {
                 billing.alternate_owner = window_billing
                     .alternate_owner
@@ -612,17 +708,94 @@ async fn fetch_billing(
             }
         }
     }
+    // An unserved window is reported, not fatal: the other windows may have
+    // completed, and the unserved ones stay pending for a later retry.
+    let mut no_billing_team = false;
+    if walk_error.is_none() {
+        let no_team_warning = account
+            .as_ref()
+            .filter(|_| only_missing_team && completed_windows.is_empty())
+            .and_then(account::AccountContext::no_billing_team_warning);
+        no_billing_team = no_team_warning.is_some();
+        walk_error = no_team_warning.or_else(|| {
+            let facts = account.as_ref().map(account::AccountContext::describe);
+            summarize_unserved(&unserved, facts.as_deref())
+        });
+    }
     Ok(Some(FetchedBilling {
         events: billing,
         completed_windows,
         pending_corrections_ms,
         walk_error,
+        no_billing_team,
     }))
+}
+
+/// One warning line for every window Cursor answered with an envelope. The
+/// ranges are bounded and derived from our own request, so they carry no
+/// account data; the provider's state word and plan name are clamped.
+fn summarize_unserved(unserved: &[String], account: Option<&str>) -> Option<String> {
+    const MAX_REPORTED: usize = 3;
+    let mut reported = unserved
+        .iter()
+        .take(MAX_REPORTED)
+        .cloned()
+        .collect::<Vec<_>>();
+    if unserved.len() > MAX_REPORTED {
+        reported.push(format!(
+            "and {} more window(s)",
+            unserved.len() - MAX_REPORTED
+        ));
+    }
+    (!reported.is_empty()).then(|| {
+        format!(
+            "Cursor Billing V2 did not serve {} window(s){}; still pending: {}",
+            unserved.len(),
+            account.map_or_else(String::new, |account| format!(" ({account})")),
+            reported.join("; ")
+        )
+    })
 }
 
 enum WindowWalk {
     Complete,
     Unavailable,
+    /// Cursor answered with an `availability` envelope instead of rows for the
+    /// window it was asked about. Coverage is unknown, so nothing may be
+    /// committed for that window; the walk continues to the other windows.
+    NotServed(String),
+}
+
+/// Cursor's `query-billing-items` answers some requests with a body that has
+/// neither `data` nor `pagination`: an `availability`-only envelope (observed
+/// values include `missing_team_id`), or a bare `{}`. Both are successful HTTP
+/// responses that carry no rows and no pagination, so neither is an invalid
+/// page to be repaired and neither is an empty window to be marked covered.
+///
+/// Any extra field (including an error) must go through normal page parsing.
+fn unserved_state(value: &Value) -> Option<String> {
+    let map = value.as_object()?;
+    if map.is_empty() {
+        return Some("empty-object".to_owned());
+    }
+    if map.len() != 1 {
+        return None;
+    }
+    // The state word is provider-controlled text, so it is clamped to a short
+    // identifier before it can reach a warning line.
+    value
+        .get("availability")
+        .and_then(Value::as_str)
+        .map(|state| {
+            if state.len() <= 48
+                && state.starts_with(|c: char| c.is_ascii_alphabetic())
+                && state.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                state.to_owned()
+            } else {
+                "unrecognised".to_owned()
+            }
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -707,6 +880,15 @@ async fn fetch_billing_window(
                 })?;
         *remaining_bytes -= body.len();
         *pages += 1;
+        // An availability envelope is a successful answer that carries no rows
+        // and no pagination, so it must be recognised before the page parser
+        // runs. Rows already collected for this window are dropped by the
+        // caller, and the window is left uncovered rather than marked empty.
+        if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+            if let Some(state) = unserved_state(&value) {
+                return Ok(WindowWalk::NotServed(state));
+            }
+        }
         let Page {
             data, pagination, ..
         } = serde_json::from_slice(&body).map_err(|_| {
@@ -1303,6 +1485,7 @@ fn read_billing_meta(existing: Option<&str>) -> BillingMeta {
             .filter_map(Value::as_i64)
             .filter(|&ms| ms > 0 && DateTime::from_timestamp_millis(ms).is_some())
             .collect(),
+        no_billing_team: false,
     }
 }
 
@@ -1878,6 +2061,8 @@ mod tests {
             br#"{"data":null,"data":[],"pagination":{"hasMore":false}}"#,
             br#"{"data":[null],"pagination":{"hasMore":false}}"#,
             br#"{"data":[{"product":"cursor"}],"pagination":{"hasMore":false}}"#,
+            br#"{"availability":"missing_team_id","error":"upstream failure"}"#,
+            br#"{"availability":"missing_team_id","unexpected":true}"#,
         ];
         for body in malformed {
             let (_url, _requests, _guard) = serve_billing_pages(vec![(200, body.to_vec())]);
@@ -1891,6 +2076,481 @@ mod tests {
             ));
             assert!(result.is_err(), "must reject malformed page: {result:?}");
         }
+        Ok(())
+    }
+
+    /// Cursor answers some requests with an `availability`-only envelope. It is
+    /// a success that carries no rows and no pagination, so it must neither be
+    /// reported as an invalid page nor be marked as an empty covered window.
+    #[test]
+    fn availability_envelope_is_not_an_invalid_page_and_not_coverage() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        // One server per case: each fixture serves exactly the pages it is given,
+        // and a cold first walk requests more than one window.
+        for (state, body) in [
+            (
+                "missing_team_id",
+                json!({"availability": "missing_team_id"}),
+            ),
+            (
+                "some_other_state",
+                json!({"availability": "some_other_state"}),
+            ),
+            ("empty-object", json!({})),
+        ] {
+            let encoded = serde_json::to_vec(&body)?;
+            let (_url, _requests, _guard) = serve_billing_pages(vec![(200, encoded)]);
+            let fetched = runtime
+                .block_on(fetch_billing(
+                    "user_test::token",
+                    &[],
+                    end,
+                    None,
+                    &BillingMeta::default(),
+                    Duration::from_secs(1),
+                ))?
+                .expect("an envelope is a provider answer, not an outage");
+            assert!(
+                fetched.completed_windows.is_empty(),
+                "an envelope must not complete a window"
+            );
+            assert!(fetched.events.events.is_empty());
+            let warning = fetched.walk_error.expect("the window must be reported");
+            assert!(
+                warning.contains(&format!("availability={state}")),
+                "{warning}"
+            );
+            assert!(
+                !warning.contains("Invalid Cursor Billing V2 page"),
+                "an availability envelope is not a malformed page: {warning}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A provider-controlled state word is clamped before it reaches a warning,
+    /// so an arbitrary string in that field cannot be echoed.
+    #[test]
+    fn availability_state_is_clamped_before_it_is_reported() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let body = serde_json::to_vec(&json!({
+            "availability": "user_abc@example.com is not a team",
+        }))?;
+        let (_url, _requests, _guard) = serve_billing_pages(vec![(200, body)]);
+        let fetched = runtime
+            .block_on(fetch_billing(
+                "user_test::token",
+                &[],
+                end,
+                None,
+                &BillingMeta::default(),
+                Duration::from_secs(1),
+            ))?
+            .expect("v2 answered");
+        let warning = fetched.walk_error.expect("the window must be reported");
+        assert!(warning.contains("availability=unrecognised"), "{warning}");
+        assert!(!warning.contains("example.com"), "{warning}");
+        Ok(())
+    }
+
+    /// A page that carries `data` is a page even when it also carries an
+    /// `availability` field, so rows can never be dropped by the envelope path.
+    #[test]
+    fn a_page_with_data_is_never_treated_as_an_availability_envelope() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let item = event("a", "session", AT - 1_000, 7);
+        let body = serde_json::to_vec(&json!({
+            "availability": "missing_team_id",
+            "data": [item],
+            "pagination": {"hasMore": false},
+        }))?;
+        let (_url, _requests, _guard) = serve_billing_pages(vec![(200, body)]);
+        let fetched = runtime
+            .block_on(fetch_billing(
+                "user_test::token",
+                &[],
+                end,
+                None,
+                &BillingMeta::default(),
+                Duration::from_secs(5),
+            ))?
+            .expect("v2 available");
+        assert_eq!(fetched.events.events.len(), 1);
+        assert_eq!(fetched.completed_windows.len(), 1);
+        Ok(())
+    }
+
+    /// An envelope on one window must not abort the walk: other windows have
+    /// been observed to page normally, so the rest of the range still gets read
+    /// and only the unserved window stays pending.
+    #[test]
+    fn an_unserved_window_does_not_block_the_remaining_windows() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let older = event("older", "session", AT - 10 * 86_400_000, 5);
+        let pages = vec![
+            (200, billing_page(vec![older], false, None)),
+            (
+                200,
+                serde_json::to_vec(&json!({"availability": "missing_team_id"}))?,
+            ),
+        ];
+        let (_url, requests, _guard) = serve_billing_pages(pages);
+        let fetched = runtime
+            .block_on(fetch_billing(
+                "user_test::token",
+                &[],
+                end,
+                Some(end - DateDuration::days(14)),
+                &BillingMeta::default(),
+                Duration::from_secs(10),
+            ))?
+            .expect("the first window completed, so the walk is not unavailable");
+        // The served window is committed and the unserved one is not.
+        assert_eq!(fetched.completed_windows.len(), 1);
+        assert_eq!(fetched.events.events.len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let walk_error = fetched.walk_error.expect("the unserved window must warn");
+        assert!(
+            walk_error.contains("availability=missing_team_id"),
+            "{walk_error}"
+        );
+        assert!(walk_error.contains("still pending"), "{walk_error}");
+        Ok(())
+    }
+
+    fn walk_two_windows(pages: Vec<(u16, Vec<u8>)>) -> Result<(FetchedBilling, Vec<String>)> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        let (_url, requests, _guard) = serve_billing_pages(pages);
+        let fetched = runtime
+            .block_on(fetch_billing(
+                "user_test::token",
+                &[],
+                end,
+                Some(end - DateDuration::days(14)),
+                &BillingMeta::default(),
+                Duration::from_secs(10),
+            ))?
+            .context("Billing V2 answered")?;
+        let requests = requests.lock().unwrap().clone();
+        Ok((fetched, requests))
+    }
+
+    fn missing_team() -> Vec<u8> {
+        br#"{"availability":"missing_team_id"}"#.to_vec()
+    }
+
+    fn json_body(value: Value) -> Vec<u8> {
+        value.to_string().into_bytes()
+    }
+
+    const NO_TEAM_REASON: &str = "Cursor Billing V2 rows are missing because this account has no billing team for Billing V2 to read";
+
+    #[test]
+    fn account_without_a_billing_team_is_told_why_rows_are_missing() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let (_url, requests, _guard) = serve_billing_pages(vec![
+            (200, missing_team()),
+            (200, json_body(json!({"planInfo": {"planName": "Ultra"}}))),
+            (200, json_body(json!({}))),
+            (200, missing_team()),
+        ]);
+        LEGACY_JSON_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(
+                json!({
+                    "usageEventsDisplay": [legacy_row("legacy-1", AT - 10_000, "default", 11)],
+                    "totalUsageEventsCount": 1
+                })
+                .to_string(),
+            );
+        });
+        let cached = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: None,
+                billing_since: Some(end - DateDuration::days(14)),
+            },
+            Some(Duration::from_secs(10)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+
+        assert_eq!(
+            sync_warning_from_cache(&cached),
+            Some(format!(
+                "{NO_TEAM_REASON} (unified billing no, plan Ultra, billing teams 0); kept legacy usage"
+            ))
+        );
+        assert_eq!(cached_usage_events(Some(&cached)).len(), 1);
+        assert!(read_billing_meta(Some(&cached)).pending_backfill.is_some());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[1].starts_with("POST /api/dashboard/get-plan-info "));
+        assert!(requests[2].starts_with("POST /api/dashboard/teams "));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_team_on_an_account_with_a_team_does_not_claim_there_is_none() -> Result<()> {
+        let (fetched, _requests) = walk_two_windows(vec![
+            (200, missing_team()),
+            (200, json_body(json!({"isMerged": true, "planInfo": {}}))),
+            (200, json_body(json!({"teams": [{"id": 4242}]}))),
+            (200, missing_team()),
+        ])?;
+
+        assert!(!fetched.no_billing_team);
+        let warning = fetched.walk_error.context("the windows must warn")?;
+        assert!(
+            warning.contains("unified billing yes, plan unknown, billing teams 1"),
+            "{warning}"
+        );
+        assert!(!warning.contains(NO_TEAM_REASON), "{warning}");
+        assert!(!warning.contains("4242"), "{warning}");
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_account_facts_are_reported_as_unknown() -> Result<()> {
+        let (fetched, _requests) = walk_two_windows(vec![
+            (200, missing_team()),
+            (500, json_body(json!({}))),
+            (200, b"<html>".to_vec()),
+            (200, missing_team()),
+        ])?;
+
+        assert!(!fetched.no_billing_team);
+        let warning = fetched.walk_error.context("the windows must warn")?;
+        assert!(
+            warning.contains("unified billing unknown, plan unknown, billing teams unknown"),
+            "{warning}"
+        );
+        assert!(!warning.contains(NO_TEAM_REASON), "{warning}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_different_unserved_state_is_not_blamed_on_the_missing_team() -> Result<()> {
+        let (fetched, _requests) = walk_two_windows(vec![
+            (200, missing_team()),
+            (200, json_body(json!({"planInfo": {}}))),
+            (200, json_body(json!({}))),
+            (200, json_body(json!({"availability": "disabled"}))),
+        ])?;
+
+        assert!(!fetched.no_billing_team);
+        let warning = fetched.walk_error.context("the windows must warn")?;
+        assert!(warning.contains("availability=disabled"), "{warning}");
+        assert!(!warning.contains(NO_TEAM_REASON), "{warning}");
+        Ok(())
+    }
+
+    #[test]
+    fn page_shape_reports_only_known_names_and_no_values() {
+        let page = json!({
+            "billingItems": [{"secret": "private-account-data"}],
+            "nextPage": "private-cursor",
+            "availability": "missing_team_id",
+            "account-scoped field": "private-email@example.com",
+            "user_ABC123": 42,
+        });
+        let shape = page_shape(&page);
+        assert!(shape.contains("billingItems:array"), "{shape}");
+        assert!(shape.contains("nextPage:string"), "{shape}");
+        assert!(shape.contains("availability:string"), "{shape}");
+        assert!(shape.contains("other:string"), "{shape}");
+        assert!(shape.contains("other:number"), "{shape}");
+        for value in [
+            "private-account-data",
+            "private-cursor",
+            "private-email",
+            "missing_team_id",
+            "account-scoped field",
+            "user_ABC123",
+        ] {
+            assert!(!shape.contains(value), "{value} leaked into {shape}");
+        }
+    }
+
+    #[test]
+    fn page_shape_bounds_the_key_list() {
+        let mut map = serde_json::Map::new();
+        for index in 0..40 {
+            map.insert(format!("key{index}"), json!(index));
+        }
+        let shape = page_shape(&Value::Object(map));
+        assert!(shape.contains("+16"), "{shape}");
+        assert_eq!(shape.matches(':').count(), 24, "{shape}");
+    }
+
+    /// The reported case: a cookie login works, the legacy cache refreshes, and
+    /// Billing V2 answers an availability envelope on page 1 of the backfill.
+    /// The legacy rows must survive, the backfill must stay pending, and the
+    /// warning must name the provider's state rather than call the page invalid.
+    #[test]
+    fn availability_envelope_keeps_legacy_usage_and_leaves_backfill_pending() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let legacy = json!({
+            "usageEventsDisplay": [
+                legacy_row("legacy-1", AT - 10_000, "default", 11),
+                legacy_row("legacy-2", AT - 20_000, "default", 12),
+            ],
+            "totalUsageEventsCount": 2
+        })
+        .to_string();
+        let envelope = serde_json::to_vec(&json!({"availability": "missing_team_id"}))?;
+        // The backfill walks oldest-first. One window is served as an empty page
+        // (a real, covered zero) and the next is answered with an envelope, so
+        // the walk has a completed window to keep and an unserved one to report.
+        let (_url, _requests, _guard) = serve_billing_pages(vec![
+            (200, billing_page(Vec::new(), false, None)),
+            (200, envelope),
+        ]);
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(legacy.clone()));
+        let since = end - DateDuration::days(8);
+        let cached = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: None,
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(10)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+
+        // Legacy usage is preserved, not replaced or emptied.
+        assert_eq!(cached_usage_events(Some(&cached)).len(), 2);
+        let meta = read_billing_meta(Some(&cached));
+        assert!(
+            meta.pending_backfill.is_some(),
+            "the backfill must stay pending: {meta:?}"
+        );
+        assert!(meta.history.checked_from_ms.is_some());
+        let warning = sync_warning_from_cache(&cached).expect("a warning must be recorded");
+        assert!(
+            warning.contains("availability=missing_team_id"),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("Invalid Cursor Billing V2 page"),
+            "{warning}"
+        );
+        Ok(())
+    }
+
+    /// When *every* window answers an envelope there is no completed window and
+    /// no row, which used to take the no-progress branch and silently drop both
+    /// the provider diagnostic and the requested retry target. It must be
+    /// reported as an incomplete sync instead of a successful no-op.
+    #[test]
+    fn all_windows_unserved_is_reported_not_a_successful_no_op() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        let envelope = serde_json::to_vec(&json!({"availability": "missing_team_id"}))?;
+        let since = end - DateDuration::days(8);
+        // Two windows, both unserved, with the account reads after the first.
+        let (_url, _requests, _guard) = serve_billing_pages(vec![
+            (200, envelope.clone()),
+            (200, b"{}".to_vec()),
+            (200, b"{}".to_vec()),
+            (200, envelope),
+        ]);
+        LEGACY_JSON_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(
+                json!({
+                    "usageEventsDisplay": [legacy_row("legacy-1", AT - 10_000, "default", 11)],
+                    "totalUsageEventsCount": 1
+                })
+                .to_string(),
+            );
+        });
+        let cached = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: None,
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(10)),
+            true,
+        ))?;
+        LEGACY_JSON_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+
+        // Legacy rows survive and the request to retry the range is recorded.
+        assert_eq!(cached_usage_events(Some(&cached)).len(), 1);
+        let meta = read_billing_meta(Some(&cached));
+        assert!(
+            meta.pending_backfill.is_some(),
+            "an all-unserved walk must keep its retry target: {meta:?}"
+        );
+        let warning = sync_warning_from_cache(&cached).expect("the diagnostic must survive");
+        assert!(warning.starts_with(NO_TEAM_REASON), "{warning}");
+        Ok(())
+    }
+
+    /// The same all-unserved walk on an established Billing V2 ledger must keep
+    /// the cached rows and still report the diagnostic rather than clearing it.
+    #[test]
+    fn all_windows_unserved_keeps_an_established_ledger_and_warns() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let end = DateTime::from_timestamp_millis(AT).unwrap();
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(end));
+        // Seed a cache that already holds a completed Billing V2 row and coverage.
+        let seeded = event("seeded", "session", AT - 3 * 86_400_000, 9);
+        let mut billing = BillingEvents::default();
+        collect_event(
+            &mut billing,
+            &seeded,
+            Some("session"),
+            AT - 7 * 86_400_000,
+            AT,
+        )?;
+        let mut meta = BillingMeta::default();
+        meta.history.checked_from_ms = Some(AT - 7 * 86_400_000);
+        meta.history.checked_to_ms = Some(AT);
+        let established = merge_billing(Vec::new(), billing, meta)?;
+        assert_eq!(cached_usage_events(Some(&established)).len(), 1);
+
+        let envelope = serde_json::to_vec(&json!({"availability": "missing_team_id"}))?;
+        // The walk requests a forward window plus a correction window for the
+        // newest cached event, so serve one envelope per requested window.
+        let (_url, _requests, _guard) = serve_billing_pages(vec![
+            (200, envelope.clone()),
+            (200, b"{}".to_vec()),
+            (200, b"{}".to_vec()),
+            (200, envelope),
+        ]);
+        let since = end - DateDuration::days(2);
+        let cached = runtime.block_on(sync_account(
+            CursorUsageFetch {
+                session_token: "user_test::token".to_owned(),
+                existing_cache: Some(established),
+                billing_since: Some(since),
+            },
+            Some(Duration::from_secs(10)),
+            true,
+        ))?;
+        SYNC_END_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+
+        assert_eq!(
+            cached_usage_events(Some(&cached)).len(),
+            1,
+            "the established ledger must survive an all-unserved walk"
+        );
+        let warning = sync_warning_from_cache(&cached).expect("the diagnostic must survive");
+        assert!(warning.starts_with(NO_TEAM_REASON), "{warning}");
         Ok(())
     }
 
