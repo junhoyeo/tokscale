@@ -10,8 +10,10 @@ use crossterm::event::{self, Event as Input, KeyEvent, KeyEventKind, MouseEvent,
 pub enum Event {
     Key(KeyEvent),
     /// A mouse event and when it arrived. A slow frame can delay handling, and
-    /// that delay must not count toward the double-click interval.
-    Mouse(MouseEvent, Instant),
+    /// that delay must not count toward the double-click interval. `None` when
+    /// the input queue filled and the event waited unread in the terminal
+    /// buffer, where its arrival time is no longer known.
+    Mouse(MouseEvent, Option<Instant>),
     Resize(u16, u16),
     FocusGained,
 }
@@ -23,14 +25,20 @@ pub struct EventHandler {
     next_tick: Instant,
 }
 
-fn input_event(event: Input) -> Option<Event> {
+enum PollResult {
+    Timeout,
+    Ignored,
+    Event(Event),
+}
+
+fn input_event(event: Input, reliable_timestamp: bool) -> Option<Event> {
     match event {
         Input::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
             Some(Event::Key(key))
         }
         // Mouse capture reports every movement, but no view handles hover.
         Input::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
-            Some(Event::Mouse(mouse, Instant::now()))
+            Some(Event::Mouse(mouse, reliable_timestamp.then(Instant::now)))
         }
         Input::Resize(w, h) => Some(Event::Resize(w, h)),
         Input::FocusGained => Some(Event::FocusGained),
@@ -38,11 +46,68 @@ fn input_event(event: Input) -> Option<Event> {
     }
 }
 
-fn poll_input(timeout: Duration) -> io::Result<Option<Event>> {
-    if event::poll(timeout)? {
-        Ok(input_event(event::read()?))
-    } else {
-        Ok(None)
+fn poll_input(timeout: Duration, reliable_timestamp: bool) -> io::Result<PollResult> {
+    if !event::poll(timeout)? {
+        return Ok(PollResult::Timeout);
+    }
+    Ok(match input_event(event::read()?, reliable_timestamp) {
+        Some(event) => PollResult::Event(event),
+        None => PollResult::Ignored,
+    })
+}
+
+fn send_event(
+    tx: &mpsc::SyncSender<io::Result<Event>>,
+    event: Event,
+    backpressured: &mut bool,
+) -> bool {
+    match tx.try_send(Ok(event)) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(event)) => {
+            *backpressured = true;
+            tx.send(event).is_ok()
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+fn run_reader_loop(
+    tx: &mpsc::SyncSender<io::Result<Event>>,
+    stopped: &AtomicBool,
+    tick_rate: Duration,
+    pending_keys: Vec<KeyEvent>,
+    mut poll: impl FnMut(Duration, bool) -> io::Result<PollResult>,
+) {
+    let mut backpressured = false;
+    // The probe can have more keys than fit in the channel. Send them
+    // from the reader, in order, before reading any live input.
+    for key in pending_keys {
+        if !send_event(tx, Event::Key(key), &mut backpressured) {
+            return;
+        }
+    }
+    while !stopped.load(Ordering::Relaxed) {
+        let (timeout, reliable_timestamp) = if backpressured {
+            (Duration::ZERO, false)
+        } else {
+            (tick_rate, true)
+        };
+        let event = match poll(timeout, reliable_timestamp) {
+            Ok(PollResult::Timeout) => {
+                backpressured = false;
+                continue;
+            }
+            Ok(PollResult::Ignored) => continue,
+            Ok(PollResult::Event(event)) => event,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                let _ = tx.send(Err(err));
+                break;
+            }
+        };
+        if !send_event(tx, event, &mut backpressured) {
+            break;
+        }
     }
 }
 
@@ -54,27 +119,7 @@ impl EventHandler {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         thread::spawn(move || {
-            // The probe can have more keys than fit in the channel. Send them
-            // from the reader, in order, before reading any live input.
-            for key in pending_keys {
-                if tx.send(Ok(Event::Key(key))).is_err() {
-                    return;
-                }
-            }
-            while !stopped.load(Ordering::Relaxed) {
-                let event = match poll_input(tick_rate) {
-                    Ok(None) => continue,
-                    Ok(Some(event)) => event,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        let _ = tx.send(Err(err));
-                        break;
-                    }
-                };
-                if tx.send(Ok(event)).is_err() {
-                    break;
-                }
-            }
+            run_reader_loop(&tx, &stopped, tick_rate, pending_keys, poll_input);
         });
 
         Self {
@@ -164,14 +209,21 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             })
         };
-        assert!(input_event(mouse(MouseEventKind::Moved)).is_none());
-        assert!(input_event(Input::FocusLost).is_none());
+        assert!(input_event(mouse(MouseEventKind::Moved), true).is_none());
+        assert!(input_event(Input::FocusLost, true).is_none());
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Drag(MouseButton::Left),
             MouseEventKind::ScrollUp,
         ] {
-            assert!(matches!(input_event(mouse(kind)), Some(Event::Mouse(m, _)) if m.kind == kind));
+            assert!(matches!(
+                input_event(mouse(kind), true),
+                Some(Event::Mouse(m, Some(_))) if m.kind == kind
+            ));
+            assert!(matches!(
+                input_event(mouse(kind), false),
+                Some(Event::Mouse(m, None)) if m.kind == kind
+            ));
         }
     }
 
@@ -184,8 +236,105 @@ mod tests {
                 kind,
             ))
         };
-        assert!(input_event(key(KeyEventKind::Press)).is_some());
-        assert!(input_event(key(KeyEventKind::Repeat)).is_some());
-        assert!(input_event(key(KeyEventKind::Release)).is_none());
+        assert!(input_event(key(KeyEventKind::Press), true).is_some());
+        assert!(input_event(key(KeyEventKind::Repeat), true).is_some());
+        assert!(input_event(key(KeyEventKind::Release), true).is_none());
+    }
+
+    #[test]
+    fn backpressured_backlog_drops_click_timestamps_until_buffer_drains() {
+        use std::collections::VecDeque;
+
+        let click = |row| {
+            Input::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let moved = Input::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 4,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let (tx, rx) = mpsc::sync_channel(2);
+        let (filled_tx, filled_rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+
+        // Two events fill the capacity-2 channel, the third blocks the reader
+        // on `send`, and everything already queued behind it (including an
+        // ignored motion event and two clicks) must be delivered without
+        // timestamps until a zero-timeout poll observes an empty input buffer.
+        let mut scripted: VecDeque<Option<Input>> = VecDeque::from([
+            Some(click(1)), // slot 1 (reliable)
+            Some(click(2)), // slot 2 (reliable)
+            Some(click(3)), // blocks on full channel (still read before blocking)
+            Some(moved),    // ignored event must NOT clear backpressure
+            Some(click(4)), // queued while blocked -> None timestamp
+            Some(click(5)), // queued while blocked -> None timestamp
+            None,           // buffer drained -> clears backpressure
+            Some(click(6)), // fresh live click -> Some timestamp
+        ]);
+        let mut calls = 0usize;
+
+        let handle = thread::spawn(move || {
+            run_reader_loop(
+                &tx,
+                &stopped,
+                Duration::from_millis(50),
+                Vec::new(),
+                |timeout, reliable| {
+                    calls += 1;
+                    if calls == 3 {
+                        // Slots 1 and 2 are already in the channel; signal before
+                        // returning the 3rd event so the test waits until `send` blocks.
+                        let _ = filled_tx.send(());
+                    }
+                    if matches!(calls, 4..=7) {
+                        assert_eq!(timeout, Duration::ZERO);
+                        assert!(!reliable);
+                    }
+                    match scripted.pop_front() {
+                        Some(Some(input)) => Ok(match input_event(input, reliable) {
+                            Some(ev) => PollResult::Event(ev),
+                            None => PollResult::Ignored,
+                        }),
+                        Some(None) => Ok(PollResult::Timeout),
+                        None => {
+                            stopped.store(true, Ordering::Relaxed);
+                            Ok(PollResult::Timeout)
+                        }
+                    }
+                },
+            );
+        });
+
+        filled_rx.recv().unwrap();
+        // Give the reader thread a moment to hit `try_send -> Full` and block.
+        thread::sleep(Duration::from_millis(20));
+
+        let received: Vec<(u16, bool)> = (0..6)
+            .map(|_| match rx.recv().unwrap().unwrap() {
+                Event::Mouse(mouse, ts) => (mouse.row, ts.is_some()),
+                _ => panic!("expected mouse event"),
+            })
+            .collect();
+        handle.join().unwrap();
+
+        assert_eq!(
+            received,
+            vec![
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, false),
+                (5, false),
+                (6, true),
+            ]
+        );
     }
 }

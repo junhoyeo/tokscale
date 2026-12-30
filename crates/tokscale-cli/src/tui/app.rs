@@ -1535,7 +1535,7 @@ impl App {
         }
     }
 
-    fn handle_click_action(&mut self, action: ClickAction, at: Instant) {
+    fn handle_click_action(&mut self, action: ClickAction, at: Option<Instant>) {
         match action {
             ClickAction::Tab(tab) => self.navigate_to_tab(tab),
             ClickAction::DailyRow(key) => self.click_daily_row(&key, at),
@@ -1956,11 +1956,12 @@ impl App {
 
     #[cfg(test)]
     pub fn handle_mouse_event(&mut self, event: MouseEvent) {
-        self.handle_mouse_event_at(event, Instant::now());
+        self.handle_mouse_event_at(event, Some(Instant::now()));
     }
 
-    /// Handle a mouse event that arrived at `at`.
-    pub fn handle_mouse_event_at(&mut self, event: MouseEvent, at: Instant) {
+    /// Handle a mouse event that arrived at `at`, or `None` if backpressure
+    /// made its arrival time unreliable for double-click detection.
+    pub fn handle_mouse_event_at(&mut self, event: MouseEvent, at: Option<Instant>) {
         if self.dialog_stack.is_active() {
             self.dialog_stack.handle_mouse(event);
             self.consume_confirmed_codex_account_action();
@@ -2085,10 +2086,13 @@ impl App {
     }
 
     /// Select a clicked row. A second click opens its details, as Enter does.
-    fn click_row(&mut self, index: usize, now: Instant) {
+    fn click_row(&mut self, index: usize, now: Option<Instant>) {
         self.selected_index = index;
         self.clamp_selection();
         let previous = self.last_row_click.take();
+        let Some(now) = now else {
+            return;
+        };
         if previous.is_some_and(|(row, first)| {
             row == index && now.duration_since(first) <= DOUBLE_CLICK_INTERVAL
         }) {
@@ -2204,7 +2208,7 @@ impl App {
         self.restore_hourly_viewport(&viewport);
     }
 
-    fn click_hourly_row(&mut self, key: &HourlyRowKey, now: Instant) {
+    fn click_hourly_row(&mut self, key: &HourlyRowKey, now: Option<Instant>) {
         let Some(index) = self
             .get_hourly_rows()
             .iter()
@@ -2214,6 +2218,9 @@ impl App {
         };
         self.selected_index = index;
         let previous = self.last_hour_click.take();
+        let Some(now) = now else {
+            return;
+        };
         if key.source.is_none() {
             if previous.is_some_and(|(hour, first)| {
                 hour == key.hour && now.duration_since(first) <= DOUBLE_CLICK_INTERVAL
@@ -2750,7 +2757,7 @@ impl App {
         }
     }
 
-    fn click_daily_row(&mut self, key: &DailySelection, now: Instant) {
+    fn click_daily_row(&mut self, key: &DailySelection, now: Option<Instant>) {
         let previous = self.last_day_click.take();
         let Some(index) = self
             .daily_rows()
@@ -2761,6 +2768,9 @@ impl App {
         };
         let date = key.date;
         self.selected_index = index;
+        let Some(now) = now else {
+            return;
+        };
         if key.model.is_none() {
             if previous.is_some_and(|(first, time)| {
                 date == first && now.duration_since(time) <= DOUBLE_CLICK_INTERVAL
@@ -4959,11 +4969,11 @@ mod tests {
         )];
         let now = Instant::now();
         let day = app.daily_selection().unwrap();
-        app.click_daily_row(&day, now);
+        app.click_daily_row(&day, Some(now));
         assert!(app.expanded_day.is_none());
-        app.click_daily_row(&day, now + Duration::from_millis(100));
+        app.click_daily_row(&day, Some(now + Duration::from_millis(100)));
         let (day, detail) = app.daily_rows()[1];
-        app.click_daily_row(&DailySelection::new(day.date, detail), now);
+        app.click_daily_row(&DailySelection::new(day.date, detail), Some(now));
         assert_eq!(app.daily_rows()[1].1.unwrap().model, "alpha");
         app.update_data(UsageData {
             daily: vec![daily_usage(
@@ -5628,7 +5638,7 @@ mod tests {
             "{rendered}"
         );
 
-        app.handle_click_action(ClickAction::OpenRepository, Instant::now());
+        app.handle_click_action(ClickAction::OpenRepository, Some(Instant::now()));
         assert_eq!(app.status_message.as_deref(), Some(REPOSITORY_URL));
     }
 
@@ -5766,7 +5776,7 @@ mod tests {
         app.handle_key_event(key(KeyCode::Char('d')));
         app.save_pending_sort();
         app.switch_tab(Tab::Hourly);
-        app.handle_click_action(ClickAction::Sort(SortField::Tokens), Instant::now());
+        app.handle_click_action(ClickAction::Sort(SortField::Tokens), Some(Instant::now()));
         app.save_pending_sort();
         let config = TuiConfig {
             initial_tab: Some(Tab::Daily),
