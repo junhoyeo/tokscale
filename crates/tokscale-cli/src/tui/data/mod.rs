@@ -2878,6 +2878,42 @@ mod tests {
     }
 
     #[test]
+    fn codeaf_roles_split_agent_usage_and_roll_up_to_one_conversation() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("usage.jsonl");
+        fs::write(
+            &log,
+            r#"
+{"at":"2026-12-04T12:56:45Z","model":"m","session":"a","in":10}
+{"at":"2026-12-04T12:56:46Z","model":"m","session":"b","root":"a","role":"worker","in":20,"calls":2}
+"#,
+        )
+        .unwrap();
+        let messages = tokscale_core::sessions::codeaf::parse_codeaf_file(&log);
+        let usage = DataLoader::new(None)
+            .aggregate_messages(messages, &GroupBy::Model)
+            .unwrap();
+
+        assert_eq!(usage.agents.len(), 2);
+        assert!(usage.agents.iter().all(|a| a.clients == "codeaf"));
+        assert!(usage
+            .agents
+            .iter()
+            .any(|a| a.agent == "Code AF" && a.tokens.input == 10));
+        assert!(usage
+            .agents
+            .iter()
+            .any(|a| a.agent == "Code AF Worker" && a.tokens.input == 20 && a.message_count == 2));
+        assert_eq!(usage.sessions.len(), 2);
+        assert_eq!(usage.sessions_rolled.len(), 1);
+        let root = &usage.sessions_rolled[0];
+        assert_eq!(root.session_id, "a");
+        assert_eq!(root.subagent_count, 1);
+        assert_eq!(root.tokens.input, 30);
+        assert_eq!(root.message_count, 3);
+    }
+
+    #[test]
     fn test_aggregate_messages_builds_agent_usage() {
         let loader = DataLoader::new(None);
         let messages = vec![

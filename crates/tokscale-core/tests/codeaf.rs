@@ -76,6 +76,7 @@ async fn codeaf_v3_log_is_discovered_and_parsed() {
         "unbilled marker and nested copies are skipped"
     );
     assert!(codeaf.iter().all(|m| m.dedup_key.as_deref().is_some()));
+    assert!(codeaf.iter().all(|m| m.agent.as_deref() == Some("Code AF")));
     assert_eq!(codeaf[0].tokens.input, 12319);
     assert_eq!(codeaf[1].tokens.cache_read, 900);
 }
