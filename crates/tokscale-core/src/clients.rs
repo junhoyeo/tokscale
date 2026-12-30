@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathRoot {
     Home,
+    GeminiHome,
     ReasonixHome,
     EmpryoConfig,
     XdgData,
@@ -99,6 +100,22 @@ impl PathRoot {
     pub fn resolve_with_env_strategy(&self, home_dir: &str, use_env_roots: bool) -> String {
         match self {
             PathRoot::Home => home_dir.to_string(),
+            PathRoot::GeminiHome => {
+                let Some(home) = std::env::var("GEMINI_CLI_HOME")
+                    .ok()
+                    .filter(|value| use_env_roots && !value.trim().is_empty())
+                else {
+                    return join_home(home_dir, ".gemini");
+                };
+
+                // Older Tokscale versions treated the override as .gemini itself.
+                let root = std::path::Path::new(&home);
+                let gemini = root.join(".gemini");
+                if !gemini.join("tmp").is_dir() && root.join("tmp").is_dir() {
+                    return home;
+                }
+                gemini.to_string_lossy().into_owned()
+            }
             PathRoot::ReasonixHome => {
                 if use_env_roots {
                     if let Some(state_home) =
@@ -442,7 +459,7 @@ define_clients!(
             fallback_relative: ".claude",
         },
         relative: "projects",
-        pattern: "*.jsonl",
+        pattern: "*.jsonl|*.jsonl.zst",
         headless: false,
         parse_local: true,
         submit_default: true
@@ -479,10 +496,7 @@ define_clients!(
     Gemini = 4 => {
         id: "gemini",
         display: "Gemini CLI",
-        logo: Some("https://tokscale.ai/assets/logos/gemini.png"),root: PathRoot::EnvVar {
-            var: "GEMINI_CLI_HOME",
-            fallback_relative: ".gemini",
-        },
+        logo: Some("https://tokscale.ai/assets/logos/gemini.png"),root: PathRoot::GeminiHome,
         relative: "tmp",
         pattern: "*.json|*.jsonl",
         headless: false,
@@ -615,8 +629,11 @@ define_clients!(
     Copilot = 17 => {
         id: "copilot",
         display: "Copilot CLI",
-        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-copilot.jpg"),root: PathRoot::Home,
-        relative: ".copilot/otel",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-copilot.jpg"),root: PathRoot::EnvVar {
+            var: "COPILOT_HOME",
+            fallback_relative: ".copilot",
+        },
+        relative: "otel",
         pattern: "*.jsonl",
         headless: false,
         parse_local: true,
@@ -986,9 +1003,8 @@ define_clients!(
     },
     // MiniMax Code exposes authoritative per-call usage through
     // `mcode exec --output-format stream-json`. Tokscale captures those
-    // streams under its own headless root instead of scanning MiniMax Code's
-    // shared Desktop/Runtime session store, where the originating surface is
-    // not distinguishable.
+    // streams by default. Shared Desktop/CLI history is opt-in through a
+    // v2/sessions extra root because it lacks a marker for the originating surface.
     Mcode = 47 => {
         id: "mcode",
         display: "MiniMax Code",
@@ -1004,14 +1020,15 @@ define_clients!(
     // aggregates per-request token usage into one snapshot per session under
     // `~/.fx/sessions/<sessionId>/usage-v2.json`; the sibling `session.json`
     // (`workspace_root`) and the shared `sessions/index.json` (session title)
-    // give the parser real workspace/session attribution.
+    // give the parser real workspace/session attribution. New fx stores
+    // cumulative usage in `v2/<sessionId>/log.jsonl` instead.
     Fx = 48 => {
         id: "fx",
         display: "Fx",
         logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-fx.png"),
         root: PathRoot::Home,
         relative: ".fx/sessions",
-        pattern: "usage-v2.json",
+        pattern: "fx-usage",
         headless: false,
         parse_local: true,
         submit_default: true
@@ -1276,6 +1293,23 @@ define_clients!(
         // already logs locally, so a default submit would double-count.
         // Include explicitly with --client factory-cloud to submit them.
         submit_default: false
+    },
+    // Code AF appends one counts-only record per model turn to a single
+    // append-only log under `v3` of its data directory; `CODEAF_HOME`
+    // relocates that directory. The resolved scan root includes v3.
+    Codeaf = 66 => {
+        id: "codeaf",
+        display: "Code AF",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-codeaf.png"),
+        root: PathRoot::EnvVar {
+            var: "CODEAF_HOME",
+            fallback_relative: ".codeaf",
+        },
+        relative: "v3",
+        pattern: "usage.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 

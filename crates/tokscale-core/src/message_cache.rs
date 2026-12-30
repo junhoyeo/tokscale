@@ -8,8 +8,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::hash::{Hash, Hasher};
+#[cfg(test)]
+use std::io::BufReader;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
@@ -71,8 +75,17 @@ const LEGACY_CLAUDE_CACHE_FORMAT_VERSION_V12: u32 = 12;
 // Billing fields change CachedSourceEntry's positional layout. Copilot's
 // released v12 envelope must reparse rather than decode it as the new layout.
 // Copilot is dispatched by namespace before the other envelope versions.
-const COPILOT_CACHE_FORMAT_VERSION: u32 = 16;
+const COPILOT_CACHE_FORMAT_VERSION: u32 = 21;
 const HINDSIGHT_CACHE_FORMAT_VERSION: u32 = 17;
+// Store confirmed response IDs outside the shared message layout. This
+// preserves unrelated clients' shards, especially retained Claude history.
+const CODEX_CACHE_FORMAT_VERSION: u32 = 18;
+const GROK_CACHE_FORMAT_VERSION: u32 = 19;
+const _: () = assert!(CODEX_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
+// Store the append checkpoint only on Droid shards.
+const DROID_CACHE_FORMAT_VERSION: u32 = 20;
+const _: () = assert!(DROID_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
+const _: () = assert!(DROID_CACHE_FORMAT_VERSION != CODEX_CACHE_FORMAT_VERSION);
 // Gemini appends the headless request scope beside each entry's messages.
 const GEMINI_CACHE_FORMAT_VERSION: u32 = 15;
 const _: () = assert!(GEMINI_CACHE_FORMAT_VERSION > CACHE_FORMAT_VERSION);
@@ -160,6 +173,28 @@ fn cache_dir() -> Option<PathBuf> {
 
 fn cache_shard_dir() -> Option<PathBuf> {
     Some(cache_dir()?.join(CACHE_SHARD_DIRNAME))
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_source_shard(
+    identity: CacheIdentity,
+    path: &Path,
+    messages: Vec<UnifiedMessage>,
+) {
+    let entry = CachedSourceEntry::new(
+        identity,
+        path,
+        SourceFingerprint::from_path(path).unwrap(),
+        messages,
+        Vec::new(),
+        None,
+    );
+    let shard = shard_path(
+        &cache_shard_dir().unwrap(),
+        &CacheKey::new(identity, path).shard(),
+    );
+    std::fs::create_dir_all(shard.parent().unwrap()).unwrap();
+    write_shard_with_limit(&shard, identity, &[entry], MAX_CACHE_SHARD_BYTES).unwrap();
 }
 
 fn cache_lock_path() -> Option<PathBuf> {
@@ -327,6 +362,10 @@ pub(crate) enum FingerprintStatus {
 }
 
 impl SourceFingerprint {
+    pub(crate) fn modified_ms(&self) -> i64 {
+        (self.modified_ns / 1_000_000) as i64
+    }
+
     pub(crate) fn from_path(path: &Path) -> Option<Self> {
         Self::from_path_with_related(path, std::iter::empty())
     }
@@ -391,7 +430,7 @@ impl SourceFingerprint {
     ) -> Option<Self> {
         let mut related = Vec::new();
 
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(stem) = crate::sessions::claudecode::transcript_stem(path) {
             let meta_filename = format!("{}.meta.json", stem);
             related.push((".meta.json".to_string(), path.with_file_name(meta_filename)));
         }
@@ -400,13 +439,9 @@ impl SourceFingerprint {
         {
             related.push(("cc-mirror/variant.json".to_string(), variant_path));
         }
-        for (index, parent_path) in
-            crate::sessions::claudecode::parent_session_paths_for_cache(path)
-                .into_iter()
-                .enumerate()
-        {
-            related.push((format!("parent-session-{index}.jsonl"), parent_path));
-        }
+        related.extend(claude_parent_paths_for_fingerprint(
+            crate::sessions::claudecode::parent_session_paths_for_cache(path),
+        ));
 
         Self::from_path_with_related(path, related)
     }
@@ -481,7 +516,9 @@ impl SourceFingerprint {
         cached: Option<&Self>,
     ) -> Option<FingerprintStatus> {
         if !crate::sessions::utils::is_zst_path(path) {
-            return Self::check_path(path, cached);
+            // A growing rollout needs both the old prefix and the new digest.
+            // Defer hashing until we know the checkpoint boundary.
+            return Self::check_path_samples_only(path, cached);
         }
 
         if let Some(cached) = cached {
@@ -496,10 +533,7 @@ impl SourceFingerprint {
         Self::from_codex_path(path).map(FingerprintStatus::Changed)
     }
 
-    /// Check a non-Codex source without rebuilding its write-only whole-file
-    /// hash when metadata or samples changed. Codex uses `check_path` because
-    /// its incremental resume state compares the full content hash; generic
-    /// parsers only need the bounded samples for invalidation.
+    /// Check the source without computing a whole-file hash on a miss.
     pub(crate) fn check_path_samples_only(
         path: &Path,
         cached: Option<&Self>,
@@ -842,7 +876,7 @@ impl SourceFingerprint {
     ) -> Option<FingerprintStatus> {
         let mut related = Vec::new();
 
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(stem) = crate::sessions::claudecode::transcript_stem(path) {
             let meta_filename = format!("{}.meta.json", stem);
             related.push((".meta.json".to_string(), path.with_file_name(meta_filename)));
         }
@@ -858,13 +892,9 @@ impl SourceFingerprint {
             .filter(|_| primary_matches == Some(true))
             .map(cached_claude_parent_paths)
             .unwrap_or_else(|| {
-                crate::sessions::claudecode::parent_session_paths_for_cache(path)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, parent_path)| {
-                        (format!("parent-session-{index}.jsonl"), parent_path)
-                    })
-                    .collect()
+                claude_parent_paths_for_fingerprint(
+                    crate::sessions::claudecode::parent_session_paths_for_cache(path),
+                )
             });
         related.extend(parent_paths);
 
@@ -931,11 +961,48 @@ impl SourceFingerprint {
         Self::check_path_with_related_mode(path, related_paths, cached, mode)
     }
 
+    fn droid_transcript(&self) -> Option<&RelatedFileFingerprint> {
+        self.related_files
+            .iter()
+            .find(|file| file.suffix == "session.jsonl" && file.exists)
+    }
+
+    pub(crate) fn droid_transcript_size(&self) -> Option<u64> {
+        self.droid_transcript().map(|file| file.size)
+    }
+
+    /// Check the old samples at their original offsets. New tail sample
+    /// positions shift on append and cannot be compared directly. Droid logs
+    /// normally append; this detects sampled rewrites, not arbitrary edits
+    /// between sample positions.
+    pub(crate) fn droid_transcript_prefix_matches(&self, current: &Self) -> Option<bool> {
+        let Some((previous, current)) = self.droid_transcript().zip(current.droid_transcript())
+        else {
+            return Some(false);
+        };
+        if previous == current {
+            return Some(true);
+        }
+        if previous.path != current.path || previous.size > current.size {
+            return Some(false);
+        }
+        let samples = compute_sample_hashes(&current.path.to_path_buf(), previous.size)?;
+        Some(samples == previous.sample_hashes)
+    }
+
     pub(crate) fn check_droid_path_samples_only(
         path: &Path,
         cached: Option<&Self>,
     ) -> Option<FingerprintStatus> {
-        Self::check_droid_path_with_mode(path, cached, ContentHashMode::SamplesOnly)
+        let status = Self::check_droid_path_with_mode(path, cached, ContentHashMode::SamplesOnly)?;
+        if cached.and_then(Self::droid_transcript_size).is_some()
+            && matches!(&status, FingerprintStatus::Changed(current) if current.droid_transcript_size().is_none())
+        {
+            // The settings still exist, but the previously observed sidecar
+            // is absent. Preserve the prior allocation until it reappears.
+            return None;
+        }
+        Some(status)
     }
 
     fn check_droid_path_with_mode(
@@ -998,6 +1065,18 @@ impl SourceFingerprint {
         };
         let related_paths = std::iter::once(("config.json".to_string(), config));
         Self::check_path_with_related_mode(path, related_paths, cached, mode)
+    }
+
+    pub(crate) fn check_mcode_path(
+        path: &Path,
+        cached: Option<&Self>,
+    ) -> Option<FingerprintStatus> {
+        use crate::sessions::mcode::runtime;
+        if !runtime::is_manifest(path) {
+            return Self::check_path_samples_only(path, cached);
+        }
+        let related = runtime::related_files(path)?;
+        Self::check_path_with_related_mode(path, related, cached, ContentHashMode::SamplesOnly)
     }
 
     fn check_path_with_related<I>(
@@ -1142,11 +1221,32 @@ fn fx_related_paths(path: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn cached_claude_parent_paths(cached: &SourceFingerprint) -> Vec<(String, PathBuf)> {
-    cached
-        .related_files
-        .iter()
-        .filter(|related| related.suffix.starts_with("parent-session-"))
-        .map(|related| (related.suffix.clone(), related.path.to_path_buf()))
+    claude_parent_paths_for_fingerprint(
+        cached
+            .related_files
+            .iter()
+            .filter(|related| {
+                related.suffix.starts_with("parent-session-") && related.suffix.ends_with(".jsonl")
+            })
+            .map(|related| related.path.to_path_buf()),
+    )
+}
+
+fn claude_parent_paths_for_fingerprint(
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> Vec<(String, PathBuf)> {
+    // Include an archive even when it is missing so compressing a parent
+    // invalidates a child's cached attribution without a parser-version bump.
+    paths
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, plain)| {
+            let archive = plain.with_extension("jsonl.zst");
+            [
+                (format!("parent-session-{index}.jsonl"), plain),
+                (format!("parent-session-{index}.jsonl.zst"), archive),
+            ]
+        })
         .collect()
 }
 
@@ -1279,6 +1379,7 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: Default::default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1297,6 +1398,8 @@ impl From<LegacyCodexStateV14> for CodexParseState {
             forked_child_replay_session_id: state.forked_child_replay_session_id,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
+            headless_hint_model: None,
+            headless_hint_provider: None,
             session_workspace_key: state.session_workspace_key,
             session_workspace_label: state.session_workspace_label,
             forked_child_waiting_for_turn_context: state.forked_child_waiting_for_turn_context,
@@ -1423,6 +1526,7 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: Default::default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             has_entered_review_mode: false,
             has_own_turn_context: true,
@@ -1441,6 +1545,8 @@ impl From<LegacyCodexStateV15> for CodexParseState {
             forked_child_replay_session_id: state.forked_child_replay_session_id,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
+            headless_hint_model: None,
+            headless_hint_provider: None,
             session_workspace_key: state.session_workspace_key,
             session_workspace_label: state.session_workspace_label,
             forked_child_waiting_for_turn_context: state.forked_child_waiting_for_turn_context,
@@ -1569,6 +1675,11 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             has_own_activity: state.has_own_activity,
             has_supported_usage: state.has_supported_usage,
             saw_own_usage_event: false,
+            pending_usage_fields: state
+                .pending_usage_record
+                .as_ref()
+                .map(|record| record.legacy_usage_fields())
+                .unwrap_or_default(),
             has_own_synthetic_activity: state.has_own_synthetic_activity,
             current_model: state.current_model,
             thread_service_tier: state.thread_service_tier,
@@ -1585,6 +1696,8 @@ impl From<LegacyCodexStateV19> for CodexParseState {
             forked_child_replay_session_id: state.forked_child_replay_session_id,
             session_provider: state.session_provider,
             session_agent: state.session_agent,
+            headless_hint_model: None,
+            headless_hint_provider: None,
             session_workspace_key: state.session_workspace_key,
             session_workspace_label: state.session_workspace_label,
             forked_child_waiting_for_turn_context: state.forked_child_waiting_for_turn_context,
@@ -1857,7 +1970,17 @@ impl CacheIdentity {
         }
     }
 
+    pub(crate) const fn zed_observed() -> Self {
+        Self {
+            namespace: "zed-observed",
+            parser_version: 1,
+        }
+    }
+
     fn current_for_namespace(namespace: &str) -> Option<Self> {
+        if namespace == Self::zed_observed().namespace {
+            return Some(Self::zed_observed());
+        }
         if namespace == "synthetic" {
             return Some(Self::synthetic());
         }
@@ -1892,6 +2015,7 @@ pub fn parser_generation() -> u64 {
     parser_generation_for_versions(
         ClientId::ALL.iter().copied().map(parser_version),
         CLAUDE_RETAINED_PARSE_GENERATION,
+        Some(CacheIdentity::zed_observed().parser_version),
     )
 }
 
@@ -1900,6 +2024,7 @@ pub fn parser_generation() -> u64 {
 fn parser_generation_for_versions(
     versions: impl IntoIterator<Item = u32>,
     claude_retained_generation: u32,
+    zed_observed_generation: Option<u32>,
 ) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -1930,6 +2055,13 @@ fn parser_generation_for_versions(
     // pre-fold split rows until an unrelated parser bump.
     acc ^= 1;
     acc = acc.wrapping_mul(FNV_PRIME);
+    // Zed local reports gain observed usage without changing the source parser.
+    if let Some(generation) = zed_observed_generation {
+        for byte in generation.to_le_bytes() {
+            acc ^= u64::from(byte);
+            acc = acc.wrapping_mul(FNV_PRIME);
+        }
+    }
     acc
 }
 
@@ -1980,7 +2112,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         name: "antigravity generation database",
         base: crate::sessions::antigravity_cli::ANTIGRAVITY_DB_PARSER_BASE_VERSION,
         members: &[
-            (ClientId::AntigravityCli, 0),
+            // CLI v4 includes isolated Orca homes and reconciles copied generations.
+            (ClientId::AntigravityCli, 1),
             (ClientId::AntigravityExtension, 0),
         ],
     },
@@ -2070,7 +2203,7 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
         name: "opencode schema",
         base: crate::sessions::opencode_schema::OPENCODE_SCHEMA_PARSER_BASE_VERSION,
         members: &[
-            // +2 for OpenCode's independent history. v1 -> v2: the parser
+            // +3 for OpenCode's independent history. v1 -> v2: the parser
             // now prefers `session_v2` metadata over the legacy `session`
             // join for workspace and title; a database that carries both
             // tables is byte-identical before and after, so only the bump
@@ -2080,7 +2213,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // stem; the source bytes and fingerprint do not change, so
             // invalidate cached v2 rows to make same-named files in
             // different sessions survive (#1198).
-            (ClientId::OpenCode, 2),
+            // v3 -> v4: invalidate warm aggregates for Orca-managed account discovery.
+            (ClientId::OpenCode, 3),
             // +2 for MiMo Code's independent history. v1 retained MiMo's
             // embedded `cost` value but did not preserve its
             // provider-reported provenance; reparse cached rows so strict
@@ -2156,7 +2290,9 @@ fn parser_version(client: ClientId) -> u32 {
         return version;
     }
     match client {
-        ClientId::Aside => 1,
+        // v1->v2 (#1769): Aside migrated sessions from messages.jsonl into
+        // bayside.sqlite; bump so warm TUI aggregate caches rescan.
+        ClientId::Aside => 2,
         // v1->v2 (#1285): compressed OpenClaw archives were scanned as plain
         // JSONL and cached as empty. Their bytes do not change when decoding is
         // fixed, so only the parser version can retire those entries.
@@ -2189,7 +2325,8 @@ fn parser_version(client: ClientId) -> u32 {
         // transcript events now carry billing identity only from time-bound
         // message/model-change evidence.
         // v8->v9: include identity/zstd SQL transcript archives.
-        ClientId::OpenClaw => 9,
+        // v9->v10: invalidate TUI aggregates built before OpenClaw reported titles.
+        ClientId::OpenClaw => 10,
         // These clients accumulated parser-only invalidations under the old
         // global schema. Their independent counters start from those histories
         // so future changes have an obvious local version to increment.
@@ -2244,7 +2381,9 @@ fn parser_version(client: ClientId) -> u32 {
         // The parse state gained `has_entered_review_mode` and
         // `has_own_turn_context`. A finished review never rewrites its parent,
         // so a warm v19 entry would keep reporting it without the parser running.
-        ClientId::Codex => 20,
+        // v20->v21: preserve exact token_count response evidence across scans.
+        // v21->v22: apply recorded model/provider hints in headless captures.
+        ClientId::Codex => 22,
         // v4->v5: jcode's assistant-message timestamp is now back-calculated
         // to the turn start (timestamp - tool_duration_ms) instead of using
         // the recorded (end-anchored) timestamp directly. Follow-up to #890.
@@ -2274,7 +2413,11 @@ fn parser_version(client: ClientId) -> u32 {
         // v12->v13: attribute OTEL usage to workspaces.
         // v13->v14: record whether OTEL has the input counts needed for cache hit rate.
         // v14->v15: recover cache hit rates from complete duplicate OTEL snapshots.
-        ClientId::Copilot => 15,
+        // v15->v16: subtract inclusive reasoning_tokens from output_tokens in
+        // Copilot session-store.db and session-state events so reasoning tokens are
+        // not double-counted.
+        // v17->v18: recover VS Code Chat token counts stored in result.usage.
+        ClientId::Copilot => 18,
         // Devin CLI v1 could stop at a malformed chat_message. v2->v3:
         // message timestamp is now back-calculated to the turn start
         // (created_at - total_time_ms) instead of the recorded (end-anchored)
@@ -2342,7 +2485,11 @@ fn parser_version(client: ClientId) -> u32 {
         // so cached Unknown costs cannot be token-priced a second time.
         // v4 also reads credits from the structured messages.jsonl turn summary.
         // v5 retains structured turns billed in credits even without text.
-        ClientId::Kiro => 5,
+        // v6 uses the context window reported by structured turn summaries.
+        // v7 refreshes structured turns whose context samples match the request count.
+        // v8 invalidates TUI aggregates built before SQLite snapshot context recovery.
+        // v9 reads the concrete model from IDE chat metadata before execution dedup.
+        ClientId::Kiro => 9,
         // Kimi v2 checks token buckets without an overflowing sum. v2->v3:
         // symbolic usage-record models now resolve from the latest llm.request.
         // v3->v4: non-positive wire timestamps (kimi-cli `timestamp`,
@@ -2398,7 +2545,8 @@ fn parser_version(client: ClientId) -> u32 {
         // change shape; cached aggregates from before the split must miss.
         // v3->v4: parser-owned key markers distinguish logged evidence from a
         // residual start-day share and from user-controlled date-like suffixes.
-        ClientId::Hermes => 4,
+        // v4->v5: keep priced and unpriced SQLite usage separate.
+        ClientId::Hermes => 5,
         // v1->v2: Unsloth Studio now reads the responding model and provider
         // route from scalar responseDetails fields. Reparse cached rows so
         // local usage stays authoritatively free, metered providers receive
@@ -2422,7 +2570,12 @@ fn parser_version(client: ClientId) -> u32 {
         // v8->v9: unified inference durations are now measured and anchored
         // at request start, while overlap selection retains the source clock.
         // v9->v10: turn updates cap inclusive cache and reasoning subsets.
-        ClientId::Grok => 10,
+        // v10->v11: unified.jsonl metadata lookup now also reads sibling
+        // agent-host/sessions/<id>/{meta.json,grok-session-model}, and
+        // usage.json tracks sibling updates.jsonl to skip legacy companions.
+        // v11->v12: retain each agent-host snapshot's observation clock separately
+        // from the rows' event timestamps, including on a warm scan.
+        ClientId::Grok => 12,
         // Droid's cumulative session totals now anchor on the settings file's
         // mtime (floored at providerLockTimestamp) instead of the lock
         // timestamp alone, so a long-running session stops reporting every
@@ -2466,7 +2619,10 @@ fn parser_version(client: ClientId) -> u32 {
         // timeline, so cached v8 entries for those sessions are rebuilt.
         // v9->v10: reply counts follow their transcript timestamps rather
         // than the first record per model, fixing date-filtered counts.
-        ClientId::Droid => 10,
+        // v10->v11: bounded oversized transcript samples and cumulative
+        // deltas preserve dated allocations as an oversized session grows.
+        // Keep v10 entries that could still read the whole transcript.
+        ClientId::Droid => 11,
         // v1->v2: `compaction/summary` events carry the provider-reported cost
         // of DSH's summarize call and used to fall through unread, so v1
         // entries undercount every session that compacted (#1152). DSH has not
@@ -2510,7 +2666,12 @@ fn parser_version(client: ClientId) -> u32 {
         // byte-identical before and after, so only this bump discards the v1
         // rows still holding a provider-reported zero.
         // v2->v3: preserve prefixed raw model identities for custom pricing.
-        ClientId::Fx => 3,
+        // v3->v4: tolerate explicit JSON `null` in fx token counters so cached
+        // empty parses from fx 0.0.21+ native v2 logs are reparsed.
+        // v4->v5: attribute native usage to its `model_call` records instead of
+        // `fx-unknown`, count cached and reasoning tokens once in both formats,
+        // and leave usage a fork copied to its source session.
+        ClientId::Fx => 5,
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
@@ -2549,12 +2710,13 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Trae => 1,
         ClientId::Warp => 1,
         ClientId::Gjc => 1,
-        ClientId::CommandCode => 1,
+        // Refresh derived reports that counted the cache buckets twice.
+        ClientId::CommandCode => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
         ClientId::Augment => 2,
         // v1->v2: reads the 1-hour cache-write bucket into `cache_write_1h`.
         ClientId::CherryStudio => 2,
-        ClientId::Mcode => 1,
+        ClientId::Mcode => 2,
         ClientId::LmStudio => 1,
         // v1->v2: split cache-inclusive Hindsight input before pricing. Unchanged
         // monthly ledgers must not replay the old double-counted buckets.
@@ -2575,7 +2737,11 @@ fn parser_version(client: ClientId) -> u32 {
         // v3->v4: the current generation's folded `tokenUsage` snapshot seeds
         // the journal envelope, so sessions whose retained segments carry no
         // `set_envelope` keep the usage folded before them.
-        ClientId::Vibe => 4,
+        // v4->v5: unified session rows are dated by `start_time` instead of
+        // `end_time`, so a resume can no longer relocate the session's
+        // cumulative usage onto the resume day. Warm v4 entries keep the
+        // moving `end_time` stamp until their sources change.
+        ClientId::Vibe => 5,
         // v1->v2: cumulative total differencing and fork deduplication.
         // v2->v3: dedup keys name the provider session and turn, so a row
         // mirrored from a Claude transcript or Codex rollout can yield to it.
@@ -2587,6 +2753,7 @@ fn parser_version(client: ClientId) -> u32 {
         // carried midnight hour does not suppress its residual daily row.
         ClientId::Capy => 2,
         ClientId::FactoryCloud => 1,
+        ClientId::Codeaf => 1,
         // v2 retains calls with an explicit zero cost and no token counts.
         // v2->v3: delegated sub-agent rows that repeat another record are
         // skipped, and rows written before `schema_version` are counted.
@@ -2645,15 +2812,19 @@ impl CacheKey {
         }
     }
 
-    fn shard(&self) -> CacheShardKey {
+    fn shard_index(&self) -> usize {
         let mut hasher = Sha256::new();
         hasher.update(self.namespace.as_bytes());
         hasher.update([0]);
         self.path.update_digest(&mut hasher);
         let digest = hasher.finalize();
+        usize::from(digest[0]) % CACHE_SHARD_COUNT
+    }
+
+    fn shard(&self) -> CacheShardKey {
         CacheShardKey {
             namespace: self.namespace.clone(),
-            index: usize::from(digest[0]) % CACHE_SHARD_COUNT,
+            index: self.shard_index(),
         }
     }
 }
@@ -2729,6 +2900,9 @@ pub(crate) struct CachedSourceEntry {
     /// retained history, does not change.
     #[serde(skip)]
     pub claude_checkpoint: Option<crate::sessions::claudecode::ClaudeCheckpoint>,
+    /// Serialized separately in the Droid namespace envelope.
+    #[serde(skip)]
+    pub droid_checkpoint: Option<crate::sessions::droid::DroidCheckpoint>,
 }
 
 /// TokenBreakdown wire layout used by cache formats 4 through 8, before
@@ -2859,7 +3033,10 @@ impl From<LegacyUnifiedMessageV7> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -2954,7 +3131,10 @@ impl From<LegacyUnifiedMessageV8> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3047,7 +3227,10 @@ impl From<LegacyUnifiedMessageV9> for UnifiedMessage {
             session_title: message.session_title.map(crate::sessions::SharedStr::from),
             parent_session_id: None,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3123,6 +3306,7 @@ impl From<LegacyCachedSourceEntryV7> for CachedSourceEntry {
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3158,6 +3342,7 @@ impl From<LegacyCachedSourceEntryV8> for CachedSourceEntry {
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3215,7 +3400,10 @@ impl From<LegacyUnifiedMessageV10> for UnifiedMessage {
             is_turn_start: message.is_turn_start,
             model_attribution_conflicted: message.model_attribution_conflicted,
             copilot_context: None,
+            copilot_request: None,
             claude_entry_uuid: Default::default(),
+            codex_response_id: None,
+            grok_snapshot_updated_at: None,
             gemini_stats_aggregate: false,
             cache_hit_rate_incomplete: false,
             machine_label: None,
@@ -3284,6 +3472,7 @@ impl<C: Into<CodexIncrementalCache>> From<LegacyCachedSourceEntryV10<C>> for Cac
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3348,6 +3537,7 @@ impl From<LegacyCachedSourceEntryV9> for CachedSourceEntry {
             opencode_incremental: entry.opencode_incremental,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3382,6 +3572,7 @@ impl From<LegacyCachedSourceEntryV4> for CachedSourceEntry {
             opencode_incremental: None,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3416,6 +3607,7 @@ impl From<LegacyCachedSourceEntryV5> for CachedSourceEntry {
             opencode_incremental: None,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3467,6 +3659,7 @@ impl From<LegacyCachedSourceEntryV6> for CachedSourceEntry {
             opencode_incremental: None,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 0,
         }
     }
@@ -3493,6 +3686,7 @@ impl CachedSourceEntry {
             opencode_incremental: None,
             micode_metadata: None,
             claude_checkpoint: None,
+            droid_checkpoint: None,
             billing_identity_generation: 1,
         }
     }
@@ -3520,6 +3714,14 @@ impl CachedSourceEntry {
         self.micode_metadata.as_ref().is_some_and(|metadata| {
             metadata.len() == self.messages.len() && metadata.iter().all(|row| row.is_valid())
         })
+    }
+
+    pub(crate) fn with_droid_checkpoint(
+        mut self,
+        checkpoint: crate::sessions::droid::DroidCheckpoint,
+    ) -> Self {
+        self.droid_checkpoint = Some(checkpoint);
+        self
     }
 
     /// Attach the mark a later OpenCode scan resumes from.
@@ -3571,6 +3773,7 @@ impl CachedSourceEntry {
             billing_identity_generation: self.billing_identity_generation,
             micode_metadata: self.micode_metadata.take(),
             claude_checkpoint: self.claude_checkpoint.take(),
+            droid_checkpoint: self.droid_checkpoint.take(),
         }
     }
 
@@ -3806,30 +4009,231 @@ struct CachedShardEnvelope {
     payload: Vec<u8>,
 }
 
+#[derive(Deserialize)]
+struct CachedShardEnvelopeRef<'a> {
+    format_version: u32,
+    parser_namespace: &'a str,
+    parser_version: u32,
+    payload: &'a [u8],
+}
+
 #[derive(Debug, Clone)]
 enum DeletionReason {
     Invalidated(SourceFingerprint),
     Missing,
 }
 
-/// The mutable half of [`SourceMessageCache`].
-///
-/// It lives behind one mutex because the parse lanes hold the cache by shared
-/// reference from inside `rayon` closures, and both of the memory properties
-/// this type is responsible for need to mutate through that shared reference:
-/// a namespace's shards are read on first use, and an entry's message payload
-/// is handed to its one consumer instead of being cloned out from under a copy
-/// the cache keeps forever. Every critical section is a hash lookup plus a
-/// couple of `mem::take`s, except the once-per-namespace shard read.
+const CACHE_BUCKET_COUNT: usize = 64;
+
+fn bucket_index(key: &CacheKey) -> usize {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) & (CACHE_BUCKET_COUNT - 1)
+}
+
+fn namespace_slot(namespace: &str) -> Option<usize> {
+    if namespace == "synthetic" {
+        return Some(ClientId::COUNT);
+    }
+    ClientId::from_str(namespace).map(|client| client as usize)
+}
+
+#[cfg(unix)]
+struct KnownExistingPaths<'a>(HashSet<&'a [u8]>);
+
+#[cfg(not(unix))]
+struct KnownExistingPaths<'a>(HashSet<CachedPath>, std::marker::PhantomData<&'a ()>);
+
+impl<'a> KnownExistingPaths<'a> {
+    fn from_iter<P: AsRef<Path> + ?Sized + 'a>(paths: impl IntoIterator<Item = &'a P>) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Self(
+                paths
+                    .into_iter()
+                    .map(|path| path.as_ref().as_os_str().as_bytes())
+                    .collect(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            Self(
+                paths
+                    .into_iter()
+                    .map(|path| CachedPath::from_path(path.as_ref()))
+                    .collect(),
+                std::marker::PhantomData,
+            )
+        }
+    }
+
+    fn contains(&self, path: &CachedPath) -> bool {
+        #[cfg(unix)]
+        {
+            self.0.contains(path.0.as_slice())
+        }
+        #[cfg(not(unix))]
+        {
+            self.0.contains(path)
+        }
+    }
+}
+
+struct EntrySlot {
+    entry: CachedSourceEntry,
+    dirty: bool,
+}
+
+struct LoadedShardEntry {
+    key: CacheKey,
+    entry: CachedSourceEntry,
+    repaired: bool,
+}
+
+enum LoadedShardOutcome {
+    Missing,
+    Stale,
+    Invalid {
+        path: PathBuf,
+        error: String,
+    },
+    Loaded {
+        migrated: bool,
+        missing_keys: Vec<CacheKey>,
+        entries: Vec<LoadedShardEntry>,
+    },
+}
+
+fn open_namespace_shards(namespace: &'static str) -> Option<(File, Vec<(CacheShardKey, PathBuf)>)> {
+    let shard_root = cache_shard_dir()?;
+    let lock_path = cache_lock_path()?;
+    if let Err(error) = ensure_cache_dir(&shard_root) {
+        warn_cache_failure_once(
+            "source message cache directory is unavailable",
+            &shard_root,
+            &error,
+        );
+        return None;
+    }
+    // The shard directory is now known-usable, which is the point at which
+    // the v1 monolith is provably unreachable. Doing it here rather than at
+    // startup keeps it off the path of runs that never touch the cache.
+    remove_legacy_monolith_cache_once();
+    let lock_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            warn_cache_failure_once(
+                "source message cache lock is unavailable",
+                &lock_path,
+                &error,
+            );
+            return None;
+        }
+    };
+    if let Err(error) = fs2::FileExt::lock_shared(&lock_file) {
+        warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
+        return None;
+    }
+
+    let parser_dir = shard_root.join(namespace);
+    let read_dir = match fs::read_dir(&parser_dir) {
+        Ok(read_dir) => read_dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn_cache_failure_once(
+                "source message cache parser directory is unreadable",
+                &parser_dir,
+                &error,
+            );
+            return None;
+        }
+    };
+
+    let mut shard_files = Vec::new();
+    for dir_entry in read_dir.filter_map(Result::ok) {
+        let Some(index) = parse_shard_filename(&dir_entry.file_name()) else {
+            continue;
+        };
+        let shard_key = CacheShardKey {
+            namespace: namespace.to_string(),
+            index,
+        };
+        shard_files.push((shard_key, dir_entry.path()));
+    }
+    shard_files.sort_unstable_by_key(|(shard_key, _)| shard_key.index);
+    Some((lock_file, shard_files))
+}
+
+fn load_shard_file(
+    shard_key: CacheShardKey,
+    path: PathBuf,
+    identity: CacheIdentity,
+    known_existing: Option<&KnownExistingPaths<'_>>,
+) -> (CacheShardKey, LoadedShardOutcome) {
+    debug_assert_eq!(
+        path.file_name().and_then(parse_shard_filename),
+        Some(shard_key.index)
+    );
+    let (raw_entries, migrated) = match read_shard(&path, identity) {
+        ShardReadStatus::Loaded(entries) => (entries, false),
+        ShardReadStatus::Migrated(entries) => (entries, true),
+        ShardReadStatus::Missing => return (shard_key, LoadedShardOutcome::Missing),
+        ShardReadStatus::Stale => return (shard_key, LoadedShardOutcome::Stale),
+        ShardReadStatus::Invalid(error) => {
+            return (shard_key, LoadedShardOutcome::Invalid { path, error });
+        }
+    };
+
+    let mut missing_keys = Vec::new();
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for mut entry in raw_entries {
+        let key = CacheKey::from_entry(&entry);
+        let repaired_billing = entry.remove_legacy_claude_tool_result_billing();
+        // Only retained Claude history can outlive a missing source;
+        // an ordinary deleted session must stop contributing usage.
+        let source_exists = known_existing.is_some_and(|known| known.contains(&key.path))
+            || key.path.to_path_buf().exists();
+        if !source_exists && !entry.holds_retained_history() {
+            missing_keys.push(key);
+            continue;
+        }
+        let repaired_placeholders = entry.remove_claude_synthetic_placeholders();
+        entries.push(LoadedShardEntry {
+            key,
+            entry,
+            repaired: repaired_billing || repaired_placeholders,
+        });
+    }
+
+    (
+        shard_key,
+        LoadedShardOutcome::Loaded {
+            migrated,
+            missing_keys,
+            entries,
+        },
+    )
+}
+
+/// Namespace-load and dirty/rewrite metadata behind one mutex; entry payloads
+/// live in the 64 striped `buckets`.
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<CacheKey, CachedSourceEntry>,
     /// Namespaces whose shards were already read (or attempted). Recorded even
     /// when the read fails so a broken cache directory cannot make every file
     /// in a lane retry the same I/O.
     loaded_namespaces: HashSet<&'static str>,
     dirty: bool,
     dirty_keys: HashSet<CacheKey>,
+    // The on-disk checkpoints each pending observation was derived from.
+    zed_observation_bases: HashMap<CacheKey, Option<SourceFingerprint>>,
     deleted_keys: HashMap<CacheKey, DeletionReason>,
     rewrite_shards: HashSet<CacheShardKey>,
 }
@@ -3873,12 +4277,21 @@ impl Drop for TestSourceCachePersistObserverGuard {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct SourceMessageCache {
     state: Mutex<CacheState>,
+    /// Striped by key hash; lock order is always `state` -> one bucket.
+    buckets: Box<[Mutex<HashMap<CacheKey, EntrySlot>>]>,
+    /// Release-stored after a namespace's shards populate `buckets`; Acquire-read by warm `take()`.
+    loaded_slots: [AtomicBool; ClientId::COUNT + 1],
     /// `false` for [`SourceCachePolicy::InMemory`] callers, who must never
     /// touch the on-disk shards.
     persistent: bool,
+}
+
+impl Default for SourceMessageCache {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 // A shard can be as large as `MAX_CACHE_SHARD_BYTES`, and one transaction
@@ -3926,15 +4339,25 @@ where
 }
 
 impl SourceMessageCache {
+    fn new(persistent: bool) -> Self {
+        let buckets = (0..CACHE_BUCKET_COUNT)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            state: Mutex::new(CacheState::default()),
+            buckets,
+            loaded_slots: std::array::from_fn(|_| AtomicBool::new(false)),
+            persistent,
+        }
+    }
+
     /// Opens the persistent cache without reading any shard.
     ///
     /// Shards are read per namespace on first access, so a scan that only
     /// looks at one client never deserializes another client's history.
     pub(crate) fn load() -> Self {
-        Self {
-            state: Mutex::new(CacheState::default()),
-            persistent: true,
-        }
+        Self::new(true)
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
@@ -3943,7 +4366,148 @@ impl SourceMessageCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Reads `namespace`'s shards into `state` the first time it is needed.
+    fn bucket(&self, key: &CacheKey) -> std::sync::MutexGuard<'_, HashMap<CacheKey, EntrySlot>> {
+        self.buckets[bucket_index(key)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_namespace_loaded_fast(&self, namespace: &str) -> bool {
+        namespace_slot(namespace)
+            .is_some_and(|slot| self.loaded_slots[slot].load(Ordering::Acquire))
+    }
+
+    fn mark_namespace_loaded(&self, namespace: &str) {
+        if let Some(slot) = namespace_slot(namespace) {
+            self.loaded_slots[slot].store(true, Ordering::Release);
+        }
+    }
+
+    fn apply_loaded_shard(
+        state: &mut CacheState,
+        shard_key: CacheShardKey,
+        outcome: LoadedShardOutcome,
+        mut insert_entry: impl FnMut(CacheKey, EntrySlot) -> bool,
+    ) {
+        match outcome {
+            LoadedShardOutcome::Missing => {}
+            LoadedShardOutcome::Stale => {
+                state.rewrite_shards.insert(shard_key);
+                state.dirty = true;
+            }
+            LoadedShardOutcome::Invalid { path, error } => {
+                warn_cache_failure_once("source message cache shard is invalid", &path, &error);
+                state.rewrite_shards.insert(shard_key);
+                state.dirty = true;
+            }
+            LoadedShardOutcome::Loaded {
+                migrated,
+                missing_keys,
+                entries,
+            } => {
+                if migrated {
+                    state.rewrite_shards.insert(shard_key);
+                    state.dirty = true;
+                }
+                for key in missing_keys {
+                    state.deleted_keys.insert(key, DeletionReason::Missing);
+                    state.dirty = true;
+                }
+                for loaded_entry in entries {
+                    // This scan already produced (or deleted) something for
+                    // this source, and that is newer than the bytes on disk.
+                    if state.dirty_keys.contains(&loaded_entry.key)
+                        || state.deleted_keys.contains_key(&loaded_entry.key)
+                    {
+                        continue;
+                    }
+                    let repaired_key = loaded_entry.repaired.then(|| loaded_entry.key.clone());
+                    let slot = EntrySlot {
+                        entry: loaded_entry.entry,
+                        dirty: loaded_entry.repaired,
+                    };
+                    if !insert_entry(loaded_entry.key, slot) {
+                        continue;
+                    }
+                    if let Some(key) = repaired_key {
+                        // Do not bump Claude's parser version here: compacted
+                        // transcripts rely on cached assistant history that a
+                        // full invalidation cannot recover. Persist only the
+                        // safe in-place repairs; live sources still rebuild
+                        // normally.
+                        state.dirty_keys.insert(key);
+                        state.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_if_vacant(
+        bucket: &mut HashMap<CacheKey, EntrySlot>,
+        key: CacheKey,
+        slot: EntrySlot,
+    ) -> bool {
+        match bucket.entry(key) {
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(slot);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    /// Preloads `namespace`'s shards in parallel before a `par_iter()` lane;
+    /// empty `known_existing` is a no-op to preserve lazy loading (#1100).
+    pub(crate) fn preload_namespace<'a, P: AsRef<Path> + ?Sized + 'a>(
+        &mut self,
+        namespace: &'static str,
+        known_existing: impl IntoIterator<Item = &'a P>,
+    ) {
+        if !self.persistent {
+            return;
+        }
+        let mut known_iter = known_existing.into_iter().peekable();
+        if known_iter.peek().is_none() {
+            return;
+        }
+        let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        if !state.loaded_namespaces.insert(namespace) {
+            return;
+        }
+        let Some(identity) = CacheIdentity::current_for_namespace(namespace) else {
+            return;
+        };
+        let Some((lock_file, shard_files)) = open_namespace_shards(namespace) else {
+            self.mark_namespace_loaded(namespace);
+            return;
+        };
+        if shard_files.is_empty() {
+            drop(lock_file);
+            self.mark_namespace_loaded(namespace);
+            return;
+        }
+
+        let known = KnownExistingPaths::from_iter(known_iter);
+        let loaded_shards: Vec<_> = shard_files
+            .into_par_iter()
+            .map(|(shard_key, path)| load_shard_file(shard_key, path, identity, Some(&known)))
+            .collect();
+        drop(lock_file);
+
+        let buckets = &mut self.buckets;
+        for (shard_key, outcome) in loaded_shards {
+            Self::apply_loaded_shard(state, shard_key, outcome, |key, slot| {
+                let bucket = buckets[bucket_index(&key)]
+                    .get_mut()
+                    .unwrap_or_else(|p| p.into_inner());
+                Self::insert_if_vacant(bucket, key, slot)
+            });
+        }
+        self.mark_namespace_loaded(namespace);
+    }
+
+    /// Reads `namespace`'s shards into the cache the first time it is needed.
     ///
     /// Missing-source pruning happens here rather than in one pass over the
     /// whole cache, so it stays scoped to the namespaces this scan touched.
@@ -3954,124 +4518,16 @@ impl SourceMessageCache {
         let Some(identity) = CacheIdentity::current_for_namespace(namespace) else {
             return;
         };
-        let Some(shard_root) = cache_shard_dir() else {
-            return;
-        };
-        let Some(lock_path) = cache_lock_path() else {
-            return;
-        };
-        if let Err(error) = ensure_cache_dir(&shard_root) {
-            warn_cache_failure_once(
-                "source message cache directory is unavailable",
-                &shard_root,
-                &error,
-            );
-            return;
-        }
-        // The shard directory is now known-usable, which is the point at which
-        // the v1 monolith is provably unreachable. Doing it here rather than at
-        // startup keeps it off the path of runs that never touch the cache.
-        remove_legacy_monolith_cache_once();
-        let lock_file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-        {
-            Ok(file) => file,
-            Err(error) => {
-                warn_cache_failure_once(
-                    "source message cache lock is unavailable",
-                    &lock_path,
-                    &error,
-                );
-                return;
-            }
-        };
-        if let Err(error) = fs2::FileExt::lock_shared(&lock_file) {
-            warn_cache_failure_once("source message cache lock failed", &lock_path, &error);
-            return;
-        }
-
-        let parser_dir = shard_root.join(namespace);
-        let read_dir = match fs::read_dir(&parser_dir) {
-            Ok(read_dir) => read_dir,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(error) => {
-                warn_cache_failure_once(
-                    "source message cache parser directory is unreadable",
-                    &parser_dir,
-                    &error,
-                );
-                return;
-            }
-        };
-
-        for dir_entry in read_dir.filter_map(Result::ok) {
-            let Some(index) = parse_shard_filename(&dir_entry.file_name()) else {
-                continue;
-            };
-            let shard_key = CacheShardKey {
-                namespace: namespace.to_string(),
-                index,
-            };
-            let path = dir_entry.path();
-            let (entries, migrated) = match read_shard(&path, identity) {
-                ShardReadStatus::Loaded(entries) => (entries, false),
-                ShardReadStatus::Migrated(entries) => (entries, true),
-                ShardReadStatus::Missing => continue,
-                ShardReadStatus::Stale => {
-                    state.rewrite_shards.insert(shard_key);
-                    state.dirty = true;
-                    continue;
-                }
-                ShardReadStatus::Invalid(error) => {
-                    warn_cache_failure_once("source message cache shard is invalid", &path, &error);
-                    state.rewrite_shards.insert(shard_key);
-                    state.dirty = true;
-                    continue;
-                }
-            };
-            if migrated {
-                state.rewrite_shards.insert(shard_key.clone());
-                state.dirty = true;
-            }
-            for mut entry in entries {
-                let key = CacheKey::from_entry(&entry);
-                if key.shard() != shard_key || !entry.identity_is_current() {
-                    state.rewrite_shards.insert(shard_key.clone());
-                    state.dirty = true;
-                    continue;
-                }
-                let repaired_billing = entry.remove_legacy_claude_tool_result_billing();
-                // Only retained Claude history can outlive a missing source;
-                // an ordinary deleted session must stop contributing usage.
-                if !key.path.to_path_buf().exists() && !entry.holds_retained_history() {
-                    state.deleted_keys.insert(key, DeletionReason::Missing);
-                    state.dirty = true;
-                    continue;
-                }
-                // This scan already produced (or deleted) something for this
-                // source, and that is newer than the bytes on disk.
-                if state.entries.contains_key(&key)
-                    || state.dirty_keys.contains(&key)
-                    || state.deleted_keys.contains_key(&key)
-                {
-                    continue;
-                }
-                let repaired_placeholders = entry.remove_claude_synthetic_placeholders();
-                if repaired_billing || repaired_placeholders {
-                    // Do not bump Claude's parser version here: compacted
-                    // transcripts rely on cached assistant history that a
-                    // full invalidation cannot recover. Persist only the safe
-                    // in-place repairs; live sources still rebuild normally.
-                    state.dirty_keys.insert(key.clone());
-                    state.dirty = true;
-                }
-                state.entries.insert(key, entry);
+        if let Some((_lock_file, shard_files)) = open_namespace_shards(namespace) {
+            for (shard_key, path) in shard_files {
+                let (shard_key, outcome) = load_shard_file(shard_key, path, identity, None);
+                Self::apply_loaded_shard(state, shard_key, outcome, |key, slot| {
+                    let mut bucket = self.bucket(&key);
+                    Self::insert_if_vacant(&mut bucket, key, slot)
+                });
             }
         }
+        self.mark_namespace_loaded(namespace);
     }
 
     #[cfg(test)]
@@ -4084,7 +4540,16 @@ impl SourceMessageCache {
     pub(crate) fn insert(&mut self, entry: CachedSourceEntry) {
         let key = CacheKey::from_entry(&entry);
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
-        state.entries.insert(key.clone(), entry);
+        let bucket = self.buckets[bucket_index(&key)]
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if entry.parser_namespace == CacheIdentity::zed_observed().namespace {
+            state
+                .zed_observation_bases
+                .entry(key.clone())
+                .or_insert_with(|| bucket.get(&key).map(|slot| slot.entry.fingerprint.clone()));
+        }
+        bucket.insert(key.clone(), EntrySlot { entry, dirty: true });
         state.deleted_keys.remove(&key);
         state.dirty_keys.insert(key);
         state.dirty = true;
@@ -4095,18 +4560,23 @@ impl SourceMessageCache {
     pub(crate) fn missing_claude_history(&self, roots: &[PathBuf]) -> Vec<CachedSourceEntry> {
         let mut state = self.state();
         self.ensure_namespace_loaded(&mut state, ClientId::Claude.as_str());
-        let mut entries: Vec<_> = state
-            .entries
-            .values()
-            .filter(|entry| {
-                entry.holds_retained_history()
-                    && !entry.path.to_path_buf().exists()
-                    && roots
-                        .iter()
-                        .any(|root| entry.path.to_path_buf().starts_with(root))
-            })
-            .cloned()
-            .collect();
+        let mut entries = Vec::new();
+        for bucket in &self.buckets {
+            let bucket = bucket.lock().unwrap_or_else(|p| p.into_inner());
+            entries.extend(
+                bucket
+                    .values()
+                    .map(|slot| &slot.entry)
+                    .filter(|entry| {
+                        entry.holds_retained_history()
+                            && !entry.path.to_path_buf().exists()
+                            && roots
+                                .iter()
+                                .any(|root| entry.path.to_path_buf().starts_with(root))
+                    })
+                    .cloned(),
+            );
+        }
         entries.sort_by_key(|entry| entry.path.to_path_buf());
         entries
     }
@@ -4118,11 +4588,13 @@ impl SourceMessageCache {
     #[cfg(test)]
     pub(crate) fn get(&self, identity: CacheIdentity, path: &Path) -> Option<CachedSourceEntry> {
         let key = CacheKey::new(identity, path);
-        let mut state = self.state();
-        self.ensure_namespace_loaded(&mut state, identity.namespace);
-        state
-            .entries
+        if self.persistent && !self.is_namespace_loaded_fast(identity.namespace) {
+            let mut state = self.state();
+            self.ensure_namespace_loaded(&mut state, identity.namespace);
+        }
+        self.bucket(&key)
             .get(&key)
+            .map(|slot| &slot.entry)
             .filter(|entry| entry.matches_identity(identity))
             .cloned()
     }
@@ -4151,37 +4623,42 @@ impl SourceMessageCache {
     ///   `save_if_dirty`, so its payload has to still be there.
     pub(crate) fn take(&self, identity: CacheIdentity, path: &Path) -> Option<CachedSourceEntry> {
         let key = CacheKey::new(identity, path);
-        let mut state = self.state();
-        self.ensure_namespace_loaded(&mut state, identity.namespace);
+        if self.persistent && !self.is_namespace_loaded_fast(identity.namespace) {
+            let mut state = self.state();
+            self.ensure_namespace_loaded(&mut state, identity.namespace);
+        }
         let retains_history = retained_history_key_filter(identity.namespace).is_some();
-        let dirty = state.dirty_keys.contains(&key);
-        let entry = state.entries.get_mut(&key)?;
-        if !entry.matches_identity(identity) {
+        let mut bucket = self.bucket(&key);
+        let slot = bucket.get_mut(&key)?;
+        if !slot.entry.matches_identity(identity) {
             return None;
         }
-        if dirty || (retains_history && entry.holds_retained_history()) {
-            return Some(entry.clone());
+        if slot.dirty || (retains_history && slot.entry.holds_retained_history()) {
+            return Some(slot.entry.clone());
         }
-        Some(entry.take_payload())
+        Some(slot.entry.take_payload())
     }
 
     pub(crate) fn remove(&mut self, identity: CacheIdentity, path: &Path) {
         self.invalidate(identity, path);
     }
 
-    /// Retire a failed read from a parallel loader using the same mutex as
-    /// `take`. Persistence stays in the normal bounded lane flush.
+    /// Retire a failed read from a parallel loader using the same lock order
+    /// as `take` (`state` -> `bucket`). Persistence stays in the normal bounded
+    /// lane flush.
     pub(crate) fn invalidate(&self, identity: CacheIdentity, path: &Path) {
         let key = CacheKey::new(identity, path);
         // Load first: an invalidation has to record the fingerprint it is
         // replacing, and an unread namespace holds no entry to record.
         let mut state = self.state();
         self.ensure_namespace_loaded(&mut state, identity.namespace);
-        if let Some(entry) = state.entries.remove(&key) {
+        let removed = self.bucket(&key).remove(&key);
+        if let Some(slot) = removed {
             state.dirty_keys.remove(&key);
+            state.zed_observation_bases.remove(&key);
             state
                 .deleted_keys
-                .insert(key, DeletionReason::Invalidated(entry.fingerprint));
+                .insert(key, DeletionReason::Invalidated(slot.entry.fingerprint));
             state.dirty = true;
         }
     }
@@ -4200,11 +4677,10 @@ impl SourceMessageCache {
     /// whose messages were handed to their consumer.
     #[cfg(test)]
     pub(crate) fn entry_messages_released(&self, identity: CacheIdentity, path: &Path) -> bool {
-        let state = self.state();
-        state
-            .entries
-            .get(&CacheKey::new(identity, path))
-            .is_some_and(|entry| entry.messages.is_empty())
+        let key = CacheKey::new(identity, path);
+        self.bucket(&key)
+            .get(&key)
+            .is_some_and(|slot| slot.entry.messages.is_empty())
     }
 
     #[cfg(test)]
@@ -4213,11 +4689,10 @@ impl SourceMessageCache {
         identity: CacheIdentity,
         path: &Path,
     ) -> Option<SourceFingerprint> {
-        let state = self.state();
-        state
-            .entries
-            .get(&CacheKey::new(identity, path))
-            .map(|entry| entry.fingerprint.clone())
+        let key = CacheKey::new(identity, path);
+        self.bucket(&key)
+            .get(&key)
+            .map(|slot| slot.entry.fingerprint.clone())
     }
 
     #[cfg(test)]
@@ -4242,23 +4717,35 @@ impl SourceMessageCache {
     pub(crate) fn all_entries(&self) -> Vec<CachedSourceEntry> {
         let mut state = self.state();
         self.load_all_namespaces(&mut state);
-        state.entries.values().cloned().collect()
+        let mut entries = Vec::new();
+        for bucket in &self.buckets {
+            let bucket = bucket.lock().unwrap_or_else(|p| p.into_inner());
+            entries.extend(bucket.values().map(|slot| slot.entry.clone()));
+        }
+        entries
     }
 
     #[cfg(test)]
     pub(crate) fn prune_missing_files(&mut self) {
         let mut state = self.state();
         self.load_all_namespaces(&mut state);
-        let removed_keys: Vec<CacheKey> = state
-            .entries
-            .keys()
-            .filter(|key| !key.path.to_path_buf().exists())
-            .cloned()
-            .collect();
+        let mut removed_keys = Vec::new();
+        for bucket in &self.buckets {
+            let mut bucket = bucket.lock().unwrap_or_else(|p| p.into_inner());
+            let missing: Vec<CacheKey> = bucket
+                .keys()
+                .filter(|key| !key.path.to_path_buf().exists())
+                .cloned()
+                .collect();
+            for key in missing {
+                bucket.remove(&key);
+                removed_keys.push(key);
+            }
+        }
 
         for key in removed_keys {
-            state.entries.remove(&key);
             state.dirty_keys.remove(&key);
+            state.zed_observation_bases.remove(&key);
             state.deleted_keys.insert(key, DeletionReason::Missing);
             state.dirty = true;
         }
@@ -4372,7 +4859,8 @@ impl SourceMessageCache {
             shard_jobs.push((shard_key, identity, final_path));
         }
 
-        let entries_by_key = &state.entries;
+        let buckets = &self.buckets;
+        let zed_observation_bases = &state.zed_observation_bases;
         let shard_results =
             run_shard_save_batch(shard_jobs, |(shard_key, identity, final_path)| {
                 let mut merged_entries: HashMap<CacheKey, CachedSourceEntry> =
@@ -4382,7 +4870,7 @@ impl SourceMessageCache {
                                 .into_iter()
                                 .filter(|entry| entry.identity_is_current())
                                 .map(|entry| (CacheKey::from_entry(&entry), entry))
-                                .filter(|(key, _)| key.shard() == shard_key)
+                                .filter(|(key, _)| key.shard_index() == shard_key.index)
                                 .collect()
                         }
                         ShardReadStatus::Missing | ShardReadStatus::Stale => HashMap::new(),
@@ -4412,14 +4900,59 @@ impl SourceMessageCache {
                 }
                 if let Some(dirty) = dirty_by_shard.get(&shard_key) {
                     for key in dirty {
-                        if let Some(entry) = entries_by_key.get(key) {
-                            let mut entry = entry.clone();
+                        let entry = buckets[bucket_index(key)]
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(key)
+                            .map(|slot| slot.entry.clone());
+                        if let Some(mut entry) = entry {
+                            let stored = merged_entries.get(key);
+                            if let Some(stored) =
+                                stored.filter(|_| identity == CacheIdentity::zed_observed())
+                            {
+                                let keep_stored = if stored.fingerprint == entry.fingerprint {
+                                    stored.messages.len() >= entry.messages.len()
+                                } else {
+                                    // If another save advanced the baseline, only
+                                    // replace it with a snapshot that is still live.
+                                    // With no competing save, preserve the observed
+                                    // balance even if Zed has since updated the DB.
+                                    zed_observation_bases.get(key).and_then(Option::as_ref)
+                                        != Some(&stored.fingerprint)
+                                        && !matches!(
+                                            SourceFingerprint::check_sqlite_path(
+                                                &entry.path.to_path_buf(),
+                                                Some(&entry.fingerprint),
+                                            ),
+                                            Some(FingerprintStatus::Unchanged)
+                                        )
+                                };
+                                if keep_stored {
+                                    continue;
+                                }
+                            }
                             // Another process holding the lock before us may have
                             // stored history for this same path that our in-memory
                             // entry never saw. Union it in rather than replacing
                             // wholesale — see `absorb_retained_history`.
-                            if let Some(stored) = merged_entries.remove(key) {
-                                entry.absorb_retained_history(&stored);
+                            if let Some(stored) = stored {
+                                // A Droid allocation depends on what earlier scans
+                                // saw. Keep a concurrent writer's same snapshot,
+                                // and reject an older scan if the source changed
+                                // again before it acquired the shard lock.
+                                if identity.namespace == ClientId::Droid.as_str()
+                                    && (entry.fingerprint == stored.fingerprint
+                                        || !matches!(
+                                            SourceFingerprint::check_droid_path_samples_only(
+                                                &key.path.to_path_buf(),
+                                                Some(&entry.fingerprint),
+                                            ),
+                                            Some(FingerprintStatus::Unchanged)
+                                        ))
+                                {
+                                    continue;
+                                }
+                                entry.absorb_retained_history(stored);
                             }
                             entry.remove_claude_synthetic_placeholders();
                             merged_entries.insert(key.clone(), entry);
@@ -4454,15 +4987,27 @@ impl SourceMessageCache {
             }
         }
 
-        state
-            .dirty_keys
-            .retain(|key| !successful_shards.contains(&key.shard()));
-        state
-            .deleted_keys
-            .retain(|key, _| !successful_shards.contains(&key.shard()));
-        state
-            .rewrite_shards
-            .retain(|shard| !successful_shards.contains(shard));
+        for shard_key in &successful_shards {
+            if let Some(keys) = dirty_by_shard.get(shard_key) {
+                for key in keys {
+                    state.dirty_keys.remove(key);
+                    state.zed_observation_bases.remove(key);
+                    if let Some(slot) = self.buckets[bucket_index(key)]
+                        .get_mut()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_mut(key)
+                    {
+                        slot.dirty = false;
+                    }
+                }
+            }
+            if let Some(deleted) = deleted_by_shard.get(shard_key) {
+                for (key, _) in deleted {
+                    state.deleted_keys.remove(key);
+                }
+            }
+            state.rewrite_shards.remove(shard_key);
+        }
         state.dirty = !(state.dirty_keys.is_empty()
             && state.deleted_keys.is_empty()
             && state.rewrite_shards.is_empty());
@@ -4517,11 +5062,46 @@ fn read_shard_with_limit(
     identity: CacheIdentity,
     max_shard_bytes: u64,
 ) -> ShardReadStatus {
-    validate_shard_entries(
+    let status = validate_shard_entries(
         read_shard_with_limit_unchecked(path, identity, max_shard_bytes),
         identity,
         path,
-    )
+    );
+    if !matches!(status, ShardReadStatus::Stale)
+        || identity.namespace != ClientId::Droid.as_str()
+        || identity.parser_version != 11
+    {
+        return status;
+    }
+
+    // An upgraded CLI may first see a live transcript after it crossed the
+    // size ceiling. Preserve its last observed allocation if the previous
+    // parser could read the transcript. Older oversized entries only hold
+    // the last settings mtime and must instead be reconstructed.
+    let previous = CacheIdentity {
+        parser_version: 10,
+        ..identity
+    };
+    match validate_shard_entries(
+        read_shard_with_limit_unchecked(path, previous, max_shard_bytes),
+        previous,
+        path,
+    ) {
+        ShardReadStatus::Loaded(mut entries) | ShardReadStatus::Migrated(mut entries) => {
+            entries.retain(|entry| {
+                entry
+                    .fingerprint
+                    .droid_transcript_size()
+                    .is_some_and(|size| size <= crate::sessions::droid::MAX_TRANSCRIPT_BYTES)
+            });
+            for entry in &mut entries {
+                entry.parser_version = identity.parser_version;
+            }
+            ShardReadStatus::Migrated(entries)
+        }
+        ShardReadStatus::Invalid(error) => ShardReadStatus::Invalid(error),
+        _ => status,
+    }
 }
 
 fn validate_shard_entries(
@@ -4544,7 +5124,7 @@ fn validate_shard_entries(
             ));
         }
         let key = CacheKey::from_entry(entry);
-        if shard_index.is_some_and(|index| key.shard().index != index) {
+        if shard_index.is_some_and(|index| key.shard_index() != index) {
             return ShardReadStatus::Invalid(format!(
                 "cache entry for {} is stored in the wrong shard",
                 entry.path.to_path_buf().display()
@@ -4598,9 +5178,28 @@ fn read_shard_with_limit_unchecked(
         ));
     }
 
-    let envelope: CachedShardEnvelope = match bincode::options()
+    let initial_cap = usize::try_from(metadata.len().saturating_add(1))
+        .unwrap_or(usize::MAX)
+        .min(4 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    if let Err(error) = file
+        .take(max_shard_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        return ShardReadStatus::Invalid(error.to_string());
+    }
+    if (bytes.len() as u64) > max_shard_bytes {
+        return ShardReadStatus::Invalid(format!(
+            "{} bytes exceeds the {}-byte shard limit",
+            bytes.len(),
+            max_shard_bytes
+        ));
+    }
+
+    let envelope: CachedShardEnvelopeRef<'_> = match bincode::options()
         .with_limit(max_shard_bytes)
-        .deserialize_from(BufReader::new(file))
+        .allow_trailing_bytes()
+        .deserialize(&bytes)
     {
         Ok(envelope) => envelope,
         Err(error) => return ShardReadStatus::Invalid(error.to_string()),
@@ -4609,6 +5208,94 @@ fn read_shard_with_limit_unchecked(
         || envelope.parser_version != identity.parser_version
     {
         return ShardReadStatus::Stale;
+    }
+
+    if identity.namespace == ClientId::Grok.as_str() && identity.parser_version >= 12 {
+        if envelope.format_version != GROK_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        type GrokWireEntry = (CachedSourceEntry, Option<i64>);
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<GrokWireEntry>>(envelope.payload)
+        {
+            Ok(entries) => ShardReadStatus::Loaded(
+                entries
+                    .into_iter()
+                    .map(|(mut entry, updated_at)| {
+                        for message in &mut entry.messages {
+                            message.grok_snapshot_updated_at = updated_at;
+                        }
+                        entry
+                    })
+                    .collect(),
+            ),
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
+    }
+
+    if identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21 {
+        if envelope.format_version != CODEX_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        type CodexWireEntry = (CachedSourceEntry, Vec<Option<String>>);
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<CodexWireEntry>>(envelope.payload)
+        {
+            Ok(entries) => {
+                let mut restored = Vec::with_capacity(entries.len());
+                for (mut entry, ids) in entries {
+                    if entry.messages.len() != ids.len() {
+                        return ShardReadStatus::Invalid(
+                            "Codex response ID length mismatch".into(),
+                        );
+                    }
+                    for (message, id) in entry.messages.iter_mut().zip(ids) {
+                        message.codex_response_id = id;
+                    }
+                    restored.push(entry);
+                }
+                ShardReadStatus::Loaded(restored)
+            }
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
+    }
+
+    if identity.namespace == ClientId::Droid.as_str() && identity.parser_version >= 11 {
+        if envelope.format_version != DROID_CACHE_FORMAT_VERSION {
+            return ShardReadStatus::Stale;
+        }
+        type DroidWireEntry = (
+            CachedSourceEntry,
+            Option<crate::sessions::droid::DroidCheckpoint>,
+        );
+        return match bincode::options()
+            .with_limit(max_shard_bytes)
+            .deserialize::<Vec<DroidWireEntry>>(envelope.payload)
+        {
+            Ok(entries) => {
+                let mut restored = Vec::with_capacity(entries.len());
+                for (mut entry, checkpoint) in entries {
+                    entry.droid_checkpoint = checkpoint;
+                    if let Some(checkpoint) = checkpoint {
+                        if checkpoint.pending_messages > entry.messages.len()
+                            || entry
+                                .fingerprint
+                                .droid_transcript_size()
+                                .is_none_or(|size| checkpoint.accrued_offset > size)
+                        {
+                            return ShardReadStatus::Invalid(
+                                "Droid checkpoint is out of bounds".into(),
+                            );
+                        }
+                    }
+                    restored.push(entry);
+                }
+                ShardReadStatus::Loaded(restored)
+            }
+            Err(error) => ShardReadStatus::Invalid(error.to_string()),
+        };
     }
 
     if identity.namespace == ClientId::Copilot.as_str() {
@@ -4620,11 +5307,12 @@ fn read_shard_with_limit_unchecked(
             Vec<(
                 Option<crate::sessions::copilot::CopilotContextProvenance>,
                 bool,
+                Option<crate::sessions::copilot::CopilotRequestEvidence>,
             )>,
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<CopilotWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<CopilotWireEntry>>(envelope.payload)
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
@@ -4632,10 +5320,12 @@ fn read_shard_with_limit_unchecked(
                     if entry.messages.len() != contexts.len() {
                         return ShardReadStatus::Invalid("Copilot context length mismatch".into());
                     }
-                    for (message, (context, incomplete)) in entry.messages.iter_mut().zip(contexts)
+                    for (message, (context, incomplete, request)) in
+                        entry.messages.iter_mut().zip(contexts)
                     {
                         message.copilot_context = context;
                         message.cache_hit_rate_incomplete = incomplete;
+                        message.copilot_request = request;
                     }
                     restored.push(entry);
                 }
@@ -4657,7 +5347,7 @@ fn read_shard_with_limit_unchecked(
         }
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<(CachedSourceEntry, Vec<bool>)>>(&envelope.payload)
+            .deserialize::<Vec<(CachedSourceEntry, Vec<bool>)>>(envelope.payload)
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
@@ -4691,7 +5381,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<MiMoWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<MiMoWireEntry>>(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Loaded(
                 entries
@@ -4722,7 +5412,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<ClaudeWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<ClaudeWireEntry>>(envelope.payload)
         {
             Ok(entries) => {
                 let mut restored = Vec::with_capacity(entries.len());
@@ -4757,7 +5447,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<ClaudeWireEntryV13>>(&envelope.payload)
+            .deserialize::<Vec<ClaudeWireEntryV13>>(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Loaded(
                 entries
@@ -4782,7 +5472,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyClaudeWireEntryV12>>(&envelope.payload)
+            .deserialize::<Vec<LegacyClaudeWireEntryV12>>(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Migrated(
                 entries
@@ -4808,7 +5498,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyMiMoWireEntryV11>>(&envelope.payload)
+            .deserialize::<Vec<LegacyMiMoWireEntryV11>>(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Migrated(
                 entries
@@ -4838,7 +5528,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyMiMoWireEntryV10>>(&envelope.payload)
+            .deserialize::<Vec<LegacyMiMoWireEntryV10>>(envelope.payload)
         {
             Ok(entries) => migrated_shard(
                 entries
@@ -4868,7 +5558,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyMiMoWireEntryV9>>(&envelope.payload)
+            .deserialize::<Vec<LegacyMiMoWireEntryV9>>(envelope.payload)
         {
             Ok(entries) => migrated_shard(
                 entries
@@ -4905,7 +5595,7 @@ fn read_shard_with_limit_unchecked(
         );
         return match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize::<Vec<LegacyMiMoWireEntry>>(&envelope.payload)
+            .deserialize::<Vec<LegacyMiMoWireEntry>>(envelope.payload)
         {
             Ok(entries) => migrated_shard(
                 entries
@@ -4928,19 +5618,19 @@ fn read_shard_with_limit_unchecked(
 
     match envelope.format_version {
         LEGACY_CACHE_FORMAT_VERSION_V4 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV4>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV4>(envelope.payload, max_shard_bytes)
         }
         LEGACY_CACHE_FORMAT_VERSION_V5 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV5>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV5>(envelope.payload, max_shard_bytes)
         }
         LEGACY_CACHE_FORMAT_VERSION_V6 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV6>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV6>(envelope.payload, max_shard_bytes)
         }
         LEGACY_CACHE_FORMAT_VERSION_V7 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV7>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV7>(envelope.payload, max_shard_bytes)
         }
         LEGACY_CACHE_FORMAT_VERSION_V8 => {
-            migrate_legacy_shard::<LegacyCachedSourceEntryV8>(&envelope.payload, max_shard_bytes)
+            migrate_legacy_shard::<LegacyCachedSourceEntryV8>(envelope.payload, max_shard_bytes)
         }
         // Version 9 already carries `cache_write_1h`, so unlike the older
         // formats it keeps the Claude retention provenance marker: the
@@ -4949,7 +5639,7 @@ fn read_shard_with_limit_unchecked(
         LEGACY_CACHE_FORMAT_VERSION_V9 => {
             match bincode::options()
                 .with_limit(max_shard_bytes)
-                .deserialize::<Vec<LegacyCachedSourceEntryV9>>(&envelope.payload)
+                .deserialize::<Vec<LegacyCachedSourceEntryV9>>(envelope.payload)
             {
                 Ok(entries) => ShardReadStatus::Migrated(
                     entries.into_iter().map(CachedSourceEntry::from).collect(),
@@ -4968,22 +5658,22 @@ fn read_shard_with_limit_unchecked(
             if identity.namespace == ClientId::Codex.as_str() {
                 match identity.parser_version {
                     19 => read_legacy_v10::<LegacyCodexIncrementalV19>(
-                        &envelope.payload,
+                        envelope.payload,
                         max_shard_bytes,
                     ),
                     15 => read_legacy_v10::<LegacyCodexIncrementalV15>(
-                        &envelope.payload,
+                        envelope.payload,
                         max_shard_bytes,
                     ),
                     _ => ShardReadStatus::Stale,
                 }
             } else {
-                read_legacy_v10::<LegacyCodexIncrementalV15>(&envelope.payload, max_shard_bytes)
+                read_legacy_v10::<LegacyCodexIncrementalV15>(envelope.payload, max_shard_bytes)
             }
         }
         CACHE_FORMAT_VERSION => match bincode::options()
             .with_limit(max_shard_bytes)
-            .deserialize(&envelope.payload)
+            .deserialize(envelope.payload)
         {
             Ok(entries) => ShardReadStatus::Loaded(entries),
             Err(error) => ShardReadStatus::Invalid(error.to_string()),
@@ -5033,19 +5723,65 @@ fn write_shard_with_limit(
     entries: &[CachedSourceEntry],
     max_shard_bytes: u64,
 ) -> std::io::Result<()> {
+    let is_droid = identity.namespace == ClientId::Droid.as_str() && identity.parser_version >= 11;
     let is_micode = identity.namespace == ClientId::MiMoCode.as_str();
     let is_copilot = identity.namespace == ClientId::Copilot.as_str();
     let is_claude = identity.namespace == ClientId::Claude.as_str();
     let is_gemini = identity.namespace == ClientId::Gemini.as_str();
     let is_hindsight = identity.namespace == ClientId::Hindsight.as_str();
-    let payload = if is_copilot {
+    let is_codex = identity.namespace == ClientId::Codex.as_str() && identity.parser_version >= 21;
+    let is_grok = identity.namespace == ClientId::Grok.as_str() && identity.parser_version >= 12;
+    let payload = if is_grok {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let updated_at = entry
+                    .messages
+                    .first()
+                    .and_then(|m| m.grok_snapshot_updated_at);
+                (entry, updated_at)
+            })
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
+    } else if is_codex {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let ids: Vec<_> = entry
+                    .messages
+                    .iter()
+                    .map(|message| message.codex_response_id.as_deref())
+                    .collect();
+                (entry, ids)
+            })
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
+    } else if is_droid {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry, entry.droid_checkpoint))
+            .collect();
+        bincode::options()
+            .with_limit(max_shard_bytes)
+            .serialize(&entries)
+    } else if is_copilot {
         let entries: Vec<_> = entries
             .iter()
             .map(|entry| {
                 let contexts: Vec<_> = entry
                     .messages
                     .iter()
-                    .map(|message| (message.copilot_context, message.cache_hit_rate_incomplete))
+                    .map(|message| {
+                        (
+                            message.copilot_context,
+                            message.cache_hit_rate_incomplete,
+                            message.copilot_request.as_ref(),
+                        )
+                    })
                     .collect();
                 (entry, contexts)
             })
@@ -5104,7 +5840,13 @@ fn write_shard_with_limit(
     }
     .map_err(std::io::Error::other)?;
     let envelope = CachedShardEnvelope {
-        format_version: if is_copilot {
+        format_version: if is_grok {
+            GROK_CACHE_FORMAT_VERSION
+        } else if is_codex {
+            CODEX_CACHE_FORMAT_VERSION
+        } else if is_droid {
+            DROID_CACHE_FORMAT_VERSION
+        } else if is_copilot {
             COPILOT_CACHE_FORMAT_VERSION
         } else if is_micode {
             MICODE_CACHE_FORMAT_VERSION
@@ -5292,7 +6034,11 @@ fn hash_prefix(path: &Path, len: u64) -> Option<[u8; 32]> {
 
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
-    let mut remaining = len;
+    hash_next(&mut file, &mut hasher, len)?;
+    Some(hasher.finalize().into())
+}
+
+fn hash_next(file: &mut File, hasher: &mut Sha256, mut remaining: u64) -> Option<()> {
     let mut buffer = [0_u8; HASH_BUFFER_BYTES];
 
     while remaining > 0 {
@@ -5305,7 +6051,7 @@ fn hash_prefix(path: &Path, len: u64) -> Option<[u8; 32]> {
         remaining -= read as u64;
     }
 
-    Some(hasher.finalize().into())
+    Some(())
 }
 
 #[cfg(test)]
@@ -5372,15 +6118,33 @@ fn file_ends_with_newline(path: &Path, size: u64) -> bool {
     file.read_exact(&mut byte).is_ok() && byte[0] == b'\n'
 }
 
-pub(crate) fn codex_prefix_matches(path: &Path, cached: &CodexIncrementalCache) -> bool {
-    if cached.consumed_offset > 0 && !cached.ends_with_newline {
-        return false;
+/// Verify every byte before the checkpoint, including unsampled regions.
+/// Continue the same SHA-256 stream over the suffix for the next checkpoint.
+pub(crate) fn codex_append_fingerprint(
+    path: &Path,
+    cached: &CodexIncrementalCache,
+    mut current: SourceFingerprint,
+) -> Option<SourceFingerprint> {
+    if !cached.ends_with_newline || current.size <= cached.consumed_offset {
+        return None;
     }
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    hash_next(&mut file, &mut hasher, cached.consumed_offset)?;
+    if hasher.clone().finalize()[..] != cached.prefix_hash {
+        return None;
+    }
+    hash_next(
+        &mut file,
+        &mut hasher,
+        current.size - cached.consumed_offset,
+    )?;
+    current.content_hash = hasher.finalize().into();
+    Some(current)
+}
 
-    match hash_prefix(path, cached.consumed_offset) {
-        Some(prefix_hash) => prefix_hash == cached.prefix_hash,
-        None => false,
-    }
+pub(crate) fn codex_snapshot_matches(path: &Path, fingerprint: &SourceFingerprint) -> bool {
+    metadata_signature(path).ok() == Some((fingerprint.size, fingerprint.modified_ns))
 }
 
 pub(crate) fn codex_cache_entry_matches_fingerprint(
@@ -5497,7 +6261,10 @@ mod tests {
         assert_eq!(cached.state.usage_event_ordinal, 1);
         assert!(cached.state.pending_usage_record.is_some());
         assert_eq!(cached.state.settled_usage_records.len(), 1);
-        assert!(codex_prefix_matches(&source, cached));
+        assert_eq!(
+            hash_prefix(&source, cached.consumed_offset),
+            Some(cached.prefix_hash)
+        );
 
         write_shard_with_limit(&shard, identity, &entries, MAX_CACHE_SHARD_BYTES).unwrap();
         let ShardReadStatus::Loaded(mut warm) = read_shard(&shard, identity) else {
@@ -5523,6 +6290,10 @@ mod tests {
         assert!(pending.parse_succeeded);
         assert_eq!(pending.messages.len(), 1);
         assert_eq!(pending.messages[0].tokens.total(), 330);
+        assert_eq!(
+            pending.messages[0].codex_response_id.as_deref(),
+            Some("response-pending")
+        );
         assert_eq!(pending.messages[0].billing_identity.id(), Some("gateway"));
         assert_eq!(
             pending.messages[0].service_tier.as_deref(),
@@ -5805,7 +6576,7 @@ mod tests {
     #[test]
     fn historical_codex_cache_is_stale_before_decoding_old_state() {
         let identity = CacheIdentity::for_client(ClientId::Codex);
-        assert_eq!(identity.parser_version, 20);
+        assert_eq!(identity.parser_version, 22);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("old.bin");
         for bytes in [
@@ -6205,6 +6976,120 @@ mod tests {
         shard_path(&root, &CacheKey::new(identity, path).shard())
     }
 
+    fn changed_rollout(path: &Path, previous: &SourceFingerprint) -> SourceFingerprint {
+        match SourceFingerprint::check_codex_path(path, Some(previous)).unwrap() {
+            FingerprintStatus::Changed(current) => current,
+            FingerprintStatus::Unchanged => panic!("expected a changed rollout"),
+        }
+    }
+
+    #[test]
+    fn codex_warm_validation_detects_rewrite_with_restored_mtime() {
+        let file = write_temp_file(b"alpha\n");
+        let previous = SourceFingerprint::from_path(file.path()).unwrap();
+        let modified = file.as_file().metadata().unwrap().modified().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                SourceFingerprint::check_codex_path(file.path(), Some(&previous)),
+                Some(FingerprintStatus::Unchanged)
+            );
+        }
+        fs::write(file.path(), b"bravo\n").unwrap();
+        file.as_file().set_modified(modified).unwrap();
+        assert_ne!(
+            changed_rollout(file.path(), &previous).sample_hashes,
+            previous.sample_hashes
+        );
+    }
+
+    #[test]
+    fn codex_warm_validation_does_not_hash_unchanged_rollouts() {
+        let file = write_temp_file(&vec![b'a'; 4 * 1024 * 1024]);
+        let path = file.path();
+        let cached = SourceFingerprint::from_path(path).unwrap();
+        let before = full_hash_call_count();
+        for _ in 0..3 {
+            assert_eq!(
+                SourceFingerprint::check_codex_path(path, Some(&cached)),
+                Some(FingerprintStatus::Unchanged),
+            );
+        }
+        assert_eq!(full_hash_call_count(), before);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn codex_reparses_malformed_rollout_repaired_with_same_size_and_mtime() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let path = home
+            .path()
+            .join(".config/tokscale/headless/codex/repair.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let valid = r#"{"type":"turn.completed","model":"gpt-5.4","usage":{"input_tokens":10,"output_tokens":5}}"#;
+        fs::write(&path, format!("!{}\n", &valid[1..])).unwrap();
+        let stamp = metadata_signature(&path).unwrap();
+        let scan = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["codex".into()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+        assert!(scan().is_empty());
+        let mut writer = File::create(&path).unwrap();
+        writeln!(writer, "{valid}").unwrap();
+        writer
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_nanos(stamp.1))
+            .unwrap();
+        assert_eq!(metadata_signature(&path).unwrap(), stamp);
+        let repaired = scan();
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].tokens.total(), 15);
+        assert_eq!(scan(), repaired);
+    }
+
+    #[test]
+    fn codex_growth_during_validation_replays_only_the_suffix_once() {
+        use crate::sessions::codex::parse_codex_file_incremental;
+        let row = |input| {
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": input, "output_tokens": 2}
+                }}
+            })
+        };
+        let context = r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#;
+        let file = write_temp_file(format!("{context}\n{}\n", row(10)).as_bytes());
+        let path = file.path();
+        let first = parse_codex_file_incremental(path, 0, CodexParseState::default());
+        assert_eq!(first.messages.len(), 1);
+        let checkpoint =
+            build_codex_incremental_cache(path, first.consumed_offset, first.state).unwrap();
+        let original = SourceFingerprint::from_path(path).unwrap();
+        let mut writer = OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(writer, "{}", row(20)).unwrap();
+        writer
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000))
+            .unwrap();
+        let observed = changed_rollout(path, &original);
+        writeln!(writer, "{}", row(30)).unwrap();
+        writer
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_780_000_000))
+            .unwrap();
+        let (suffix, verified) = crate::parse_codex_append(path, &checkpoint, observed).unwrap();
+        assert_eq!(verified, SourceFingerprint::from_path(path).unwrap());
+        assert_eq!(suffix.consumed_offset, verified.size);
+        assert_eq!(verified.modified_ms(), 1_780_000_000_000);
+        assert_eq!(suffix.messages[0].timestamp, verified.modified_ms());
+        let complete = parse_codex_file_incremental(path, 0, CodexParseState::default());
+        assert_eq!(complete.messages.len(), 3);
+        assert_eq!(suffix.messages, complete.messages[1..]);
+    }
+
     #[test]
     fn test_codex_prefix_matches_appended_file() {
         let file = write_temp_file(b"line-1\nline-2\n");
@@ -6221,7 +7106,13 @@ mod tests {
         reopened.write_all(b"line-3\n").unwrap();
         reopened.flush().unwrap();
 
-        assert!(codex_prefix_matches(file.path(), &incremental_cache,));
+        let current = changed_rollout(file.path(), &fingerprint);
+        assert_eq!(current.content_hash, [0; 32]);
+        let next = codex_append_fingerprint(file.path(), &incremental_cache, current).unwrap();
+        assert_eq!(next, SourceFingerprint::from_path(file.path()).unwrap());
+        assert!(codex_snapshot_matches(file.path(), &next));
+        reopened.write_all(b"line-4\n").unwrap();
+        assert!(!codex_snapshot_matches(file.path(), &next));
     }
 
     #[test]
@@ -7331,10 +8222,95 @@ mod tests {
         // v18->v19 re-attributes OpenCodex combo traffic to the observed
         // physical model so cached rows cannot keep the virtual selector, and
         // v19->v20 exempts `codex review` parent rollouts from missing usage.
+        // v20->v21 keeps confirmed response IDs for local Magpie attribution.
         // Each bump is what stops an existing cache from replaying the old
         // rows, so it has to be asserted rather than assumed.
-        assert_eq!(parser_version(ClientId::Codex), 20);
+        // v21->v22 reparses headless captures with recorded attribution hints.
+        assert_eq!(parser_version(ClientId::Codex), 22);
         assert_eq!(parser_version(ClientId::Claude), 2);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn codex_reparses_v21_headless_cache_with_attribution_hints() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let capture = home
+            .path()
+            .join(".config/tokscale/headless/codex/capture.jsonl");
+        fs::create_dir_all(capture.parent().unwrap()).unwrap();
+        fs::write(
+            &capture,
+            concat!(
+                r#"{"type":"tokscale_headless_hints","model":"muse-glimmer-1.5:latest","model_provider":"ollama"}"#, "
+",
+                r#"{"type":"thread.started","thread_id":"00000000-0000-0000-0000-000000000105"}"#, "
+",
+                r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}"#, "
+",
+            ),
+        )
+        .unwrap();
+        let old_identity = CacheIdentity::for_client_at_version(ClientId::Codex, 21);
+        let fingerprint = SourceFingerprint::from_path(&capture).unwrap();
+        let stale_message = UnifiedMessage::new(
+            "codex",
+            "unknown",
+            "openai",
+            "00000000-0000-0000-0000-000000000105",
+            1_775_100_000_000,
+            TokenBreakdown {
+                input: 80,
+                cache_read: 20,
+                output: 5,
+                ..Default::default()
+            },
+            0.0,
+        );
+        let shard = cache_shard_path(old_identity, &capture);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(
+            &shard,
+            old_identity,
+            &[CachedSourceEntry::new(
+                old_identity,
+                &capture,
+                fingerprint.clone(),
+                vec![stale_message],
+                Vec::new(),
+                Some(CodexIncrementalCache {
+                    state: CodexParseState::default(),
+                    consumed_offset: fingerprint.size,
+                    ends_with_newline: true,
+                    prefix_hash: fingerprint.content_hash,
+                }),
+            )],
+            MAX_CACHE_SHARD_BYTES,
+        )
+        .unwrap();
+
+        let scan = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["codex".into()],
+                None,
+                false,
+                &crate::scanner::ScannerSettings::default(),
+            )
+        };
+        let rebuilt = scan();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].model_id, "muse-glimmer-1.5:latest");
+        assert_eq!(rebuilt[0].provider_id, "ollama");
+        assert_eq!(
+            (
+                rebuilt[0].tokens.input,
+                rebuilt[0].tokens.cache_read,
+                rebuilt[0].tokens.output
+            ),
+            (80, 20, 5)
+        );
+        assert_eq!(scan(), rebuilt);
     }
 
     #[test]
@@ -7561,8 +8537,43 @@ mod tests {
     }
 
     #[test]
+    fn codex_response_cache_rejects_misaligned_ids_and_legacy_messages() {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("source.jsonl");
+        fs::write(&source, "{}").unwrap();
+        let path = dir.path().join("shard.bin");
+        let identity = CacheIdentity::for_client(ClientId::Codex);
+        let entry = test_entry(identity, &source, "session");
+        let mut envelope = CachedShardEnvelope {
+            format_version: CODEX_CACHE_FORMAT_VERSION,
+            parser_namespace: identity.namespace.to_owned(),
+            parser_version: identity.parser_version,
+            payload: bincode::options()
+                .serialize(&vec![(&entry, Vec::<Option<String>>::new())])
+                .unwrap(),
+        };
+        fs::write(&path, bincode::options().serialize(&envelope).unwrap()).unwrap();
+        assert!(matches!(
+            read_shard(&path, identity),
+            ShardReadStatus::Invalid(_)
+        ));
+        envelope.payload = bincode::options().serialize(&vec![entry]).unwrap();
+        envelope.format_version = CACHE_FORMAT_VERSION;
+        for version in [20, identity.parser_version] {
+            envelope.parser_version = version;
+            fs::write(&path, bincode::options().serialize(&envelope).unwrap()).unwrap();
+            assert!(matches!(
+                read_shard(&path, identity),
+                ShardReadStatus::Stale
+            ));
+        }
+    }
+
+    #[test]
     fn copilot_context_cache_round_trip_and_legacy_rejection() {
-        use crate::sessions::copilot::{ContextOrigin, CopilotContextProvenance};
+        use crate::sessions::copilot::{
+            ContextOrigin, CopilotContextProvenance, CopilotRequestEvidence,
+        };
         let dir = TempDir::new().unwrap();
         let source = dir.path().join("source.jsonl");
         fs::write(&source, "{}").unwrap();
@@ -7580,6 +8591,10 @@ mod tests {
             crate::sessions::BillingIdentityOrigin::ExplicitRecord,
         );
         entry.messages[0].cache_hit_rate_incomplete = true;
+        entry.messages[0].copilot_request = Some(CopilotRequestEvidence {
+            id: Some("request-id".into()),
+            completed_at: Some(1_765_000_000_000),
+        });
         entry.messages[0].pricing_model_id = Some("raw-model".into());
         entry.messages[0].estimate_status = crate::sessions::EstimateStatus::CurrentEstimate;
         write_shard_with_limit(&path, identity, &[entry.clone()], MAX_CACHE_SHARD_BYTES).unwrap();
@@ -7656,7 +8671,11 @@ mod tests {
             payload: bincode::options()
                 .serialize(&vec![(
                     entry,
-                    Vec::<(Option<CopilotContextProvenance>, bool)>::new(),
+                    Vec::<(
+                        Option<CopilotContextProvenance>,
+                        bool,
+                        Option<CopilotRequestEvidence>,
+                    )>::new(),
                 )])
                 .unwrap(),
         };
@@ -7669,7 +8688,7 @@ mod tests {
 
     #[test]
     fn test_copilot_parser_version_invalidates_pre_coverage_entries() {
-        assert_eq!(parser_version(ClientId::Copilot), 15);
+        assert_eq!(parser_version(ClientId::Copilot), 18);
     }
 
     #[test]
@@ -7751,7 +8770,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::DevinCli), 8);
         assert_eq!(parser_version(ClientId::Zcode), 3);
         assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
-        assert_eq!(parser_version(ClientId::Kiro), 5);
+        assert_eq!(parser_version(ClientId::Kiro), 9);
     }
 
     #[test]
@@ -8005,7 +9024,7 @@ mod tests {
             }
             let cache = SourceMessageCache::load();
             let rebuilt = cache.get(current, &source).unwrap();
-            assert_eq!(rebuilt.parser_version, 5);
+            assert_eq!(rebuilt.parser_version, current.parser_version);
             assert_eq!(rebuilt.messages[0].dedup_key, parsed[0].dedup_key);
         }
     }
@@ -8024,8 +9043,8 @@ mod tests {
     /// OpenClaw transcripts before their path classification changed.
     /// v7 retires SQLite scans that omitted compressed transcript rows.
     #[test]
-    fn test_openclaw_parser_version_invalidates_v6_entries() {
-        assert_eq!(parser_version(ClientId::OpenClaw), 9);
+    fn test_openclaw_parser_version_invalidates_pre_title_entries() {
+        assert_eq!(parser_version(ClientId::OpenClaw), 10);
     }
 
     #[test]
@@ -8317,21 +9336,21 @@ mod tests {
 
     #[test]
     fn test_hermes_parser_version_invalidates_ambiguous_day_keys() {
-        assert_eq!(parser_version(ClientId::Hermes), 4);
+        assert_eq!(parser_version(ClientId::Hermes), 5);
     }
 
     #[test]
     #[serial_test::serial]
-    fn hermes_v3_shard_misses_and_is_rebuilt_under_v4_identity() {
+    fn hermes_v4_shard_misses_and_is_rebuilt_with_cost_provenance() {
         let cache_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
         let source = write_temp_file(b"unchanged Hermes source");
         let fingerprint = SourceFingerprint::from_path(source.path()).unwrap();
         let current_identity = CacheIdentity::for_client(ClientId::Hermes);
-        assert_eq!(current_identity.parser_version, 4);
+        assert_eq!(current_identity.parser_version, 5);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
-            parser_version: 3,
+            parser_version: 4,
         };
         let stale_message = UnifiedMessage::new(
             "hermes",
@@ -8345,8 +9364,8 @@ mod tests {
             },
             0.99,
         );
-        // Fabricate the shard exactly as a v3-era writer left it: a v3
-        // envelope holding v3 entries. Routing a stale-identity entry through
+        // Fabricate the shard exactly as a v4-era writer left it: a v4
+        // envelope holding v4 entries. Routing a stale-identity entry through
         // the current save pipeline would instead write a current envelope
         // with a mismatched entry, which shard validation rejects as corrupt.
         let stale_entry = CachedSourceEntry::new(
@@ -8374,7 +9393,7 @@ mod tests {
         let mut current_cache = SourceMessageCache::load();
         assert!(
             current_cache.get(current_identity, source.path()).is_none(),
-            "an unchanged v3 Hermes shard must miss under the v4 identity"
+            "an unchanged v4 Hermes shard must miss under the v5 identity"
         );
 
         let mut rebuilt = UnifiedMessage::new(
@@ -8389,6 +9408,7 @@ mod tests {
             },
             0.01,
         );
+        rebuilt.mark_provider_reported_cost();
         rebuilt.dedup_key =
             Some("hermes:session:glm-5.2:zai:__hermes_logged_day_v1__:2026-04-01".to_string());
         current_cache.insert(CachedSourceEntry::new(
@@ -8403,8 +9423,198 @@ mod tests {
 
         let warm = SourceMessageCache::load();
         let entry = warm.get(current_identity, source.path()).unwrap();
-        assert_eq!(entry.parser_version, 4);
+        assert_eq!(entry.parser_version, 5);
         assert_eq!(entry.messages, vec![rebuilt]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn zed_observed_growth_is_local_and_conserves_the_snapshot_balance() {
+        let home = TempDir::new().unwrap();
+        let warm_cache = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(warm_cache.path());
+        let db = home.path().join("AppData/Local/Zed/threads/threads.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, created_at TEXT, updated_at TEXT, data_type TEXT, data BLOB);",
+        )
+        .unwrap();
+        let write_snapshot = |date: &str, input, output, cache_read, cache_write| {
+            let payload = serde_json::json!({
+                "title": "A native Zed thread",
+                "model": {"provider": "openai-subscribed", "model": "gpt-5.2"},
+                "cumulative_token_usage": {
+                    "input_tokens": input, "output_tokens": output,
+                    "cache_read_input_tokens": cache_read,
+                    "cache_creation_input_tokens": cache_write,
+                }
+            });
+            let data = zstd::encode_all(payload.to_string().as_bytes(), 3).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO threads VALUES ('native', '2026-12-06T12:00:00Z', ?1, 'zstd', ?2)",
+                rusqlite::params![format!("{date}T12:00:00Z"), data],
+            )
+            .unwrap();
+        };
+
+        let settings = crate::scanner::ScannerSettings {
+            bucket_timezone: Some("UTC".to_owned()),
+            ..Default::default()
+        };
+        let model = HashMap::from([(
+            "gpt-5.2".to_owned(),
+            crate::pricing::ModelPricing {
+                input_cost_per_token: Some(0.001),
+                input_cost_per_token_above_128k_tokens: Some(0.004),
+                output_cost_per_token: Some(0.002),
+                cache_read_input_token_cost: Some(0.0001),
+                cache_creation_input_token_cost: Some(0.003),
+                ..Default::default()
+            },
+        )]);
+        let pricing = crate::pricing::PricingService::new(model, HashMap::new());
+        let local_rows = || {
+            crate::parse_all_messages_with_pricing_with_env_strategy(
+                home.path().to_str().unwrap(),
+                &["zed".to_owned()],
+                Some(&pricing),
+                false,
+                &settings,
+            )
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let graph = |requirement| {
+            runtime
+                .block_on(crate::generate_graph_with_loaded_pricing(
+                    crate::ReportOptions {
+                        home_dir: Some(home.path().to_str().unwrap().to_owned()),
+                        clients: Some(vec!["zed".to_owned()]),
+                        scanner_settings: settings.clone(),
+                        ..Default::default()
+                    },
+                    Some(&pricing),
+                    requirement,
+                    None,
+                    crate::sessions::factory_cloud::SubscriptionScope::Verified(None),
+                ))
+                .unwrap()
+        };
+        let dates = |rows: &[UnifiedMessage]| {
+            rows.iter()
+                .map(|row| (row.date.to_string(), row.tokens.total()))
+                .collect::<Vec<_>>()
+        };
+
+        let original = "2026-12-06".to_owned();
+        let continued = "2026-12-07".to_owned();
+        write_snapshot(&original, 64, 20, 12, 4);
+        let deferred_scan = || {
+            crate::parse_all_messages_deferred(
+                home.path().to_str().unwrap(),
+                &["zed".to_owned()],
+                Some(&pricing),
+                false,
+                &settings,
+            )
+        };
+        let (first, deferred) = deferred_scan();
+        let (_, stale) = deferred_scan();
+        assert_eq!(dates(&first), [(original.clone(), 100)]);
+        write_snapshot(&continued, 96, 30, 18, 6);
+        // The source advanced, but the 100-token observation is still the
+        // only available baseline until the next scan is persisted.
+        deferred.persist();
+        assert_eq!(
+            dates(&local_rows()),
+            [(original.clone(), 100), (continued.clone(), 50)]
+        );
+        stale.persist();
+
+        for _ in 0..2 {
+            let rows = local_rows();
+            assert_eq!(
+                dates(&rows),
+                [(original.clone(), 100), (continued.clone(), 50)]
+            );
+            assert!(rows.iter().all(|row| {
+                row.session_id == "native"
+                    && row.session_title.as_deref() == Some("A native Zed thread")
+                    && row.billing_identity.id() == Some("openai-subscribed")
+            }));
+            let aggregate = &crate::sessions::zed::parse_zed_sqlite(&db)[0];
+            let total = rows.iter().fold(TokenBreakdown::default(), |mut sum, row| {
+                sum += &row.tokens;
+                sum
+            });
+            assert_eq!(total, aggregate.tokens);
+            assert_eq!(total.total(), 150);
+            assert_eq!(
+                rows.iter().map(|row| row.message_count).sum::<i32>(),
+                aggregate.message_count
+            );
+
+            let local = graph(crate::GraphPricingRequirement::Lenient);
+            assert_eq!(
+                local
+                    .contributions
+                    .iter()
+                    .map(|day| day.totals.tokens)
+                    .collect::<Vec<_>>(),
+                [100, 50]
+            );
+            for requirement in [
+                crate::GraphPricingRequirement::LenientSourceOnly,
+                crate::GraphPricingRequirement::Submission,
+            ] {
+                let submitted = graph(requirement);
+                assert_eq!(submitted.contributions.len(), 1);
+                let day = &submitted.contributions[0];
+                assert_eq!(day.date, original);
+                assert_eq!(day.token_breakdown, total);
+                assert_eq!(day.totals.tokens, 150);
+                assert_eq!(day.clients[0].provider_id, "openai-subscribed");
+                assert!((submitted.summary.total_cost - local.summary.total_cost).abs() < 1e-9);
+            }
+        }
+
+        let cold_cache = TempDir::new().unwrap();
+        {
+            let _cold_env = sandbox_cache_env(cold_cache.path());
+            assert_eq!(dates(&local_rows()), [(original.clone(), 150)]);
+            assert_eq!(dates(&local_rows()), [(original.clone(), 150)]);
+        }
+
+        // A correction can shrink one counter while growing another. A
+        // clamped delta would retain stale usage and overstate the balance.
+        write_snapshot("2026-12-08", 94, 33, 18, 6);
+        assert_eq!(dates(&local_rows()), [(original.clone(), 151)]);
+        assert_eq!(dates(&local_rows()), [(original, 151)]);
+
+        // Pricing the slices independently would miss the aggregate's tier.
+        write_snapshot("2026-12-09", 100_000, 33, 18, 6);
+        let (intermediate, deferred) = deferred_scan();
+        assert_eq!(intermediate.len(), 2);
+        write_snapshot("2026-12-10", 200_000, 33, 18, 6);
+        deferred.persist();
+        let rows = local_rows();
+        assert_eq!(
+            dates(&rows),
+            [
+                ("2026-12-06".to_owned(), 151),
+                ("2026-12-09".to_owned(), 99_906),
+                ("2026-12-10".to_owned(), 100_000),
+            ],
+        );
+        let priced_independently: f64 = rows
+            .iter()
+            .map(|row| pricing.estimate_message(row).cost)
+            .sum();
+        let submitted = graph(crate::GraphPricingRequirement::Submission)
+            .summary
+            .total_cost;
+        assert!(submitted > priced_independently);
+        assert!((rows.iter().map(|row| row.cost).sum::<f64>() - submitted).abs() < 1e-9);
     }
 
     #[test]
@@ -8422,9 +9632,12 @@ mod tests {
             "CREATE TABLE threads (id TEXT, updated_at TEXT, data_type TEXT, data BLOB);",
         )
         .unwrap();
-        for (id, provider) in [("hosted", "zed.dev"), ("native", "openai-subscribed")] {
+        for (id, provider, model) in [
+            ("hosted", "zed.dev", "claude-sonnet-4-5"),
+            ("native", "openai-subscribed", "gpt-5.2"),
+        ] {
             let payload = serde_json::json!({
-                "model": {"provider": provider, "model": "gpt-5.2"},
+                "model": {"provider": provider, "model": model},
                 "cumulative_token_usage": {"input_tokens": 12, "output_tokens": 3}
             });
             conn.execute(
@@ -8446,19 +9659,27 @@ mod tests {
         ensure_cache_dir(shard.parent().unwrap()).unwrap();
         write_shard_with_limit(&shard, old, &[stale], MAX_CACHE_SHARD_BYTES).unwrap();
 
-        let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
-            source_home.path().to_str().unwrap(),
-            &["zed".to_string()],
-            None,
-            false,
-            &crate::scanner::ScannerSettings::default(),
-        );
-        assert_eq!(messages.len(), 2);
-        let native = messages
-            .iter()
-            .find(|message| message.session_id == "native")
+        let graph = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::generate_graph_with_loaded_pricing(
+                crate::ReportOptions {
+                    home_dir: Some(source_home.path().to_str().unwrap().to_owned()),
+                    clients: Some(vec!["zed".to_owned()]),
+                    ..Default::default()
+                },
+                None,
+                crate::GraphPricingRequirement::LenientSourceOnly,
+                None,
+                crate::sessions::factory_cloud::SubscriptionScope::Verified(None),
+            ))
             .unwrap();
-        assert_eq!(native.provider_id, "openai-subscribed");
+        let day = &graph.contributions[0];
+        assert_eq!(day.clients.len(), 2);
+        let native = day
+            .clients
+            .iter()
+            .find(|row| row.provider_id == "openai-subscribed")
+            .unwrap();
         assert_eq!(native.tokens.total(), 15);
         assert_eq!(current.parser_version, 2);
     }
@@ -8472,17 +9693,15 @@ mod tests {
     fn test_grok_inference_duration_parser_version_invalidates_v8_entries() {
         // A closed Grok log keeps its fingerprint forever, so only the version
         // bump discards v8 rows (shipped in 4.20.0) that carry no inference
-        // duration and still sit on the completion clock.
-        assert_eq!(parser_version(ClientId::Grok), 10);
+        // duration and still sit on the completion clock. Version 12 also
+        // persists the agent-host snapshot clock used when selecting a mirror.
+        assert_eq!(parser_version(ClientId::Grok), 12);
     }
 
     #[test]
-    fn test_tencent_buddy_parser_version_invalidates_v2_entries() {
-        // Extension logs and JSONL transcripts are append-only and keep their
-        // fingerprints forever, so only the family version retires the v2 rows
-        // that were cached before either duration source was read.
-        assert_eq!(parser_version(ClientId::CodeBuddy), 3);
-        assert_eq!(parser_version(ClientId::WorkBuddy), 5);
+    fn test_tencent_buddy_parser_version_invalidates_signed_prompt_entries() {
+        assert_eq!(parser_version(ClientId::CodeBuddy), 4);
+        assert_eq!(parser_version(ClientId::WorkBuddy), 6);
     }
 
     #[test]
@@ -8612,7 +9831,7 @@ mod tests {
     fn test_opencode_path_identity_parser_version_invalidates_v2_entries() {
         // An id-less JSON file does not change on disk when its fallback key
         // becomes path-scoped, so only this bump retires the colliding v2 key.
-        assert_eq!(parser_version(ClientId::OpenCode), 3);
+        assert_eq!(parser_version(ClientId::OpenCode), 4);
     }
 
     #[test]
@@ -8630,7 +9849,7 @@ mod tests {
         .unwrap();
 
         let current_identity = CacheIdentity::for_client(ClientId::OpenCode);
-        assert_eq!(current_identity.parser_version, 3);
+        assert_eq!(current_identity.parser_version, 4);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
             parser_version: 2,
@@ -8697,7 +9916,7 @@ mod tests {
 
         let warm = SourceMessageCache::load();
         let cached = warm.get(current_identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 3);
+        assert_eq!(cached.parser_version, 4);
         assert_eq!(cached.messages, rebuilt);
     }
 
@@ -8706,7 +9925,93 @@ mod tests {
         // A finished Droid session's settings.json is never rewritten again, so
         // its fingerprint keeps matching and only the version bump discards the
         // v1 lock-timestamp anchor.
-        assert_eq!(parser_version(ClientId::Droid), 10);
+        assert_eq!(parser_version(ClientId::Droid), 11);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn droid_v10_cache_keeps_small_baselines_and_discards_oversized_mtime_rows() {
+        let temp = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(temp.path());
+        let previous = CacheIdentity::for_client_at_version(ClientId::Droid, 10);
+        let current = CacheIdentity::for_client(ClientId::Droid);
+        for (stem, transcript_size) in [
+            ("small", 11),
+            ("large", crate::sessions::droid::MAX_TRANSCRIPT_BYTES + 1),
+        ] {
+            let settings = temp.path().join(format!("{stem}.settings.json"));
+            let transcript = temp.path().join(format!("{stem}.jsonl"));
+            std::fs::write(&settings, "{}").unwrap();
+            File::create(&transcript)
+                .unwrap()
+                .set_len(transcript_size)
+                .unwrap();
+            let fingerprint =
+                match SourceFingerprint::check_droid_path_samples_only(&settings, None).unwrap() {
+                    FingerprintStatus::Changed(fingerprint) => fingerprint,
+                    FingerprintStatus::Unchanged => unreachable!(),
+                };
+            let legacy = CachedSourceEntry::new(
+                previous,
+                &settings,
+                fingerprint,
+                vec![keyed_message("droid", stem, "legacy")],
+                Vec::new(),
+                None,
+            );
+            let path = cache_shard_path(previous, &settings);
+            ensure_cache_dir(path.parent().unwrap()).unwrap();
+            write_shard_with_limit(&path, previous, &[legacy], MAX_CACHE_SHARD_BYTES).unwrap();
+
+            let ShardReadStatus::Migrated(entries) = read_shard(&path, current) else {
+                panic!("expected a selective Droid v10 migration");
+            };
+            assert_eq!(entries.len(), usize::from(stem == "small"));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn droid_cache_does_not_let_a_stale_scan_replace_a_newer_checkpoint() {
+        let cache_dir = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_dir.path());
+        let source_dir = TempDir::new().unwrap();
+        let settings = source_dir.path().join("session.settings.json");
+        let transcript = source_dir.path().join("session.jsonl");
+        let identity = CacheIdentity::for_client(ClientId::Droid);
+
+        let snapshot = |contents: &str, checkpoint| {
+            std::fs::write(&settings, contents).unwrap();
+            let fingerprint = SourceFingerprint::from_droid_path(&settings).unwrap();
+            CachedSourceEntry::new(
+                identity,
+                &settings,
+                fingerprint,
+                vec![keyed_message("droid", "session", contents)],
+                Vec::new(),
+                None,
+            )
+            .with_droid_checkpoint(crate::sessions::droid::DroidCheckpoint {
+                accrued_offset: checkpoint,
+                pending_messages: 0,
+            })
+        };
+
+        std::fs::write(&transcript, "previous").unwrap();
+        let mut stale = SourceMessageCache::load();
+        stale.insert(snapshot("old", 8));
+        std::fs::write(&transcript, "previous; latest").unwrap();
+        let mut current = SourceMessageCache::load();
+        current.insert(snapshot("new snapshot", 16));
+        current.save_if_dirty();
+        stale.save_if_dirty();
+
+        let restored = SourceMessageCache::load().get(identity, &settings).unwrap();
+        assert_eq!(restored.droid_checkpoint.unwrap().accrued_offset, 16);
+        assert_eq!(
+            restored.messages[0].dedup_key.as_deref(),
+            Some("new snapshot")
+        );
     }
 
     #[test]
@@ -8888,7 +10193,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 20);
+        assert_eq!(cached.parser_version, 22);
         assert_eq!(cached.messages, parsed);
     }
 
@@ -8996,11 +10301,11 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v20 replacement");
-        assert_eq!(fresh_entry.parser_version, 20);
+            .expect("the production scan must persist the rebuilt shard");
+        assert_eq!(fresh_entry.parser_version, 22);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
-            "the v19 replacement must carry valid incremental metadata"
+            "the rebuilt shard must carry valid incremental metadata"
         );
 
         // Scan again through the same production path and verify that the
@@ -9116,11 +10421,11 @@ mod tests {
         let fresh_cache = SourceMessageCache::load();
         let fresh_entry = fresh_cache
             .get(identity, &source)
-            .expect("the production scan must persist a v20 replacement");
-        assert_eq!(fresh_entry.parser_version, 20);
+            .expect("the production scan must persist the rebuilt shard");
+        assert_eq!(fresh_entry.parser_version, 22);
         assert!(
             codex_cache_entry_matches_fingerprint(&fresh_entry, &fingerprint),
-            "the v19 replacement must carry valid incremental metadata"
+            "the rebuilt shard must carry valid incremental metadata"
         );
 
         // Scan again through the same production path and verify that the
@@ -9203,13 +10508,13 @@ mod tests {
                 .count()
         };
 
-        // Cold (stale v19 entry rejected) and warm (fresh v20 entry).
+        // Cold (stale v19 entry rejected) and warm (fresh v21 entry).
         for _ in 0..2 {
             assert!(scan().is_empty());
             assert_eq!(missing_usage_warnings(), 0);
         }
         let entry = SourceMessageCache::load().get(identity, &source).unwrap();
-        assert_eq!(entry.parser_version, 20);
+        assert_eq!(entry.parser_version, 22);
         let state = &entry.codex_incremental.as_ref().unwrap().state;
         assert!(state.has_entered_review_mode);
         assert!(!state.has_own_turn_context);
@@ -9299,7 +10604,7 @@ mod tests {
         cache.save_if_dirty();
         let warm = SourceMessageCache::load();
         let cached = warm.get(identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 9);
+        assert_eq!(cached.parser_version, parser_version(ClientId::OpenClaw));
         assert_eq!(cached.messages, parsed);
     }
 
@@ -10332,7 +11637,7 @@ mod tests {
 
     #[test]
     fn test_vibe_parser_version() {
-        assert_eq!(parser_version(ClientId::Vibe), 4);
+        assert_eq!(parser_version(ClientId::Vibe), 5);
     }
 
     #[test]
@@ -10341,13 +11646,18 @@ mod tests {
     }
 
     #[test]
+    fn test_commandcode_parser_version() {
+        assert_eq!(parser_version(ClientId::CommandCode), 2);
+    }
+
+    #[test]
     fn test_qoder_parser_version() {
-        assert_eq!(parser_version(ClientId::Qoder), 5);
+        assert_eq!(parser_version(ClientId::Qoder), 6);
     }
 
     #[test]
     #[serial_test::serial]
-    fn test_qoder_v4_shard_invalidates_and_reparses_to_v5() {
+    fn test_qoder_v5_shard_invalidates_and_reparses_to_v6() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -10364,17 +11674,17 @@ mod tests {
             concat!(
                 r#"{"type":"user","uuid":"u-1","sessionId":"sess-test","cwd":"/work/sample-project","timestamp":"2026-11-07T10:00:00.000Z","message":{"role":"user","content":"Hello"}}"#,
                 "\n",
-                r#"{"type":"assistant","uuid":"a-1","sessionId":"sess-test","cwd":"/work/sample-project","timestamp":"2026-11-07T10:00:02.000Z","message":{"id":"msg_01","role":"assistant","model":"qmodel_preview","stop_reason":"end_turn","content":[{"type":"text","text":"Hi!"}],"usage":{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}}}"#,
+                r#"{"type":"assistant","uuid":"a-1","sessionId":"sess-test","cwd":"/work/sample-project","timestamp":"2026-11-07T10:00:02.000Z","message":{"id":"msg_01","role":"assistant","model":"qmodel_preview","stop_reason":"end_turn","content":[{"type":"text","text":"Hi!"}],"usage":{"context_usage_ratio":0.006,"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}}}"#,
                 "\n"
             ),
         )
         .unwrap();
 
         let current_identity = CacheIdentity::for_client(ClientId::Qoder);
-        assert_eq!(current_identity.parser_version, 5);
+        assert_eq!(current_identity.parser_version, 6);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
-            parser_version: 4,
+            parser_version: 5,
         };
         let fingerprint = SourceFingerprint::from_path(&source).unwrap();
         let stale_message = UnifiedMessage::new(
@@ -10413,7 +11723,7 @@ mod tests {
         let initial_cache = SourceMessageCache::load();
         assert!(
             initial_cache.get(current_identity, &source).is_none(),
-            "stale v4 entry must not match v5 lookup identity"
+            "stale v5 entry must not match v6 lookup identity"
         );
 
         let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
@@ -10425,16 +11735,17 @@ mod tests {
         );
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].model_id, "qmodel_preview");
-        assert_eq!(messages[0].tokens.input, 1200);
+        assert_eq!(messages[0].tokens.input, 700);
         assert_eq!(messages[0].tokens.output, 300);
         assert_ne!(messages[0].model_id, "qwen3-coder");
 
         let cache = SourceMessageCache::load();
         let rebuilt = cache
             .get(current_identity, &source)
-            .expect("the v5 parse must replace the stale v4 row");
-        assert_eq!(rebuilt.parser_version, 5);
+            .expect("the v6 parse must replace the stale v5 row");
+        assert_eq!(rebuilt.parser_version, 6);
         assert_eq!(rebuilt.messages.len(), 1);
+        assert_eq!(rebuilt.messages[0].tokens.input, 700);
         assert_eq!(rebuilt.messages[0].model_id, "qmodel_preview");
     }
 
@@ -11033,7 +12344,7 @@ mod tests {
             (
                 "antigravity generation database",
                 &[
-                    (ClientId::AntigravityCli, 0),
+                    (ClientId::AntigravityCli, 1),
                     (ClientId::AntigravityExtension, 0),
                 ],
             ),
@@ -11059,7 +12370,7 @@ mod tests {
             (
                 "opencode schema",
                 &[
-                    (ClientId::OpenCode, 2),
+                    (ClientId::OpenCode, 3),
                     (ClientId::MiMoCode, 5),
                     (ClientId::MiMoDesktop, 5),
                     (ClientId::Kilo, 1),
@@ -11299,6 +12610,135 @@ mod tests {
         .unwrap();
         let changed_tree = SourceFingerprint::from_grok_path(&unified_path).unwrap();
         assert_ne!(changed_summary, changed_tree);
+
+        let agent_host_dir = dir.path().join(".grok/agent-host/sessions/session-3");
+        std::fs::create_dir_all(&agent_host_dir).unwrap();
+        std::fs::write(
+            agent_host_dir.join("meta.json"),
+            br#"{"workspacePaths":["/tmp/agent-host"]}"#,
+        )
+        .unwrap();
+        let Some(FingerprintStatus::Changed(changed_agent_host)) =
+            SourceFingerprint::check_grok_path_samples_only(&unified_path, Some(&changed_tree))
+        else {
+            panic!("agent-host meta.json creation must invalidate unified.jsonl");
+        };
+
+        // Atomic writes to usage.json inside agent-host/sessions/<id>/ must NOT
+        // spuriously invalidate unified.jsonl (which only reads meta.json & grok-session-model).
+        let tmp_usage = agent_host_dir.join("usage.json.tmp");
+        std::fs::write(
+            &tmp_usage,
+            br#"{"sessionId":"session-3","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+        std::fs::rename(&tmp_usage, agent_host_dir.join("usage.json")).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(
+                &unified_path,
+                Some(&changed_agent_host),
+            ),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        // Writing grok-session-model must invalidate unified.jsonl, even when legacy
+        // `.grok/sessions` does not exist.
+        let no_legacy_dir = TempDir::new().unwrap();
+        let no_legacy_logs = no_legacy_dir.path().join(".grok/logs");
+        let no_legacy_ah = no_legacy_dir
+            .path()
+            .join(".grok/agent-host/sessions/only-ah");
+        std::fs::create_dir_all(&no_legacy_logs).unwrap();
+        std::fs::create_dir_all(&no_legacy_ah).unwrap();
+        let no_legacy_unified = no_legacy_logs.join("unified.jsonl");
+        std::fs::write(&no_legacy_unified, b"{}\n").unwrap();
+        let base_no_legacy = SourceFingerprint::from_grok_path(&no_legacy_unified).unwrap();
+        std::fs::write(no_legacy_ah.join("grok-session-model"), b"grok-4.7\n").unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(
+                &no_legacy_unified,
+                Some(&base_no_legacy),
+            ),
+            Some(FingerprintStatus::Changed(_))
+        ));
+    }
+
+    #[test]
+    fn test_grok_agent_host_usage_fingerprint_tracks_meta_and_model_sidecars() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join(".grok/agent-host/sessions/session-1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let usage_path = session_dir.join("usage.json");
+        std::fs::write(
+            &usage_path,
+            br#"{"sessionId":"session-1","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+
+        let base = SourceFingerprint::from_grok_path(&usage_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        let meta_path = session_dir.join("meta.json");
+        std::fs::write(&meta_path, br#"{"workspacePaths":["/tmp/project-a"]}"#).unwrap();
+        let Some(FingerprintStatus::Changed(with_meta)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base))
+        else {
+            panic!("meta.json creation must invalidate usage.json cache entry");
+        };
+
+        let model_path = session_dir.join("grok-session-model");
+        std::fs::write(&model_path, b"grok-4.7\n").unwrap();
+        let Some(FingerprintStatus::Changed(with_model)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_meta))
+        else {
+            panic!("grok-session-model creation must invalidate usage.json cache entry");
+        };
+
+        std::fs::remove_file(&model_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_model)),
+            Some(FingerprintStatus::Changed(_))
+        ));
+    }
+
+    #[test]
+    fn test_grok_usage_fingerprint_tracks_sibling_updates_jsonl() {
+        let dir = TempDir::new().unwrap();
+        let session_dir = dir.path().join("standalone-session");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let usage_path = session_dir.join("usage.json");
+        std::fs::write(
+            &usage_path,
+            br#"{"sessionId":"session-1","session":{"inputTokens":10,"outputTokens":2,"totalTokens":12},"turns":[]}"#,
+        )
+        .unwrap();
+
+        let base = SourceFingerprint::from_grok_path(&usage_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        let updates_path = session_dir.join("updates.jsonl");
+        std::fs::write(&updates_path, b"{}\n").unwrap();
+        let Some(FingerprintStatus::Changed(with_updates)) =
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&base))
+        else {
+            panic!("creating sibling updates.jsonl must invalidate usage.json cache entry");
+        };
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_updates)),
+            Some(FingerprintStatus::Unchanged)
+        ));
+
+        std::fs::remove_file(&updates_path).unwrap();
+        assert!(matches!(
+            SourceFingerprint::check_grok_path_samples_only(&usage_path, Some(&with_updates)),
+            Some(FingerprintStatus::Changed(_))
+        ));
     }
 
     #[test]
@@ -11620,7 +13060,7 @@ mod tests {
             SourceFingerprint::check_fx_path_samples_only(&usage_path, Some(&legacy)),
             Some(FingerprintStatus::Changed(_))
         ));
-        assert_eq!(parser_version(ClientId::Fx), 3);
+        assert_eq!(parser_version(ClientId::Fx), 5);
     }
 
     #[test]
@@ -11629,8 +13069,11 @@ mod tests {
         // before and after the parser stopped stamping its absence as a
         // provider-reported $0.00, so the fingerprint keeps matching and only
         // this bump discards the v1 rows still holding the authoritative zero.
-        // Generation 3 also rebuilds v2 rows missing the prefixed raw model key.
-        assert_eq!(parser_version(ClientId::Fx), 3);
+        // Generation 3 also rebuilds v2 rows missing the prefixed raw model key,
+        // generation 4 reparses native logs that previously failed on `null`
+        // token fields, and generation 5 attributes native logs to paired
+        // `model_call` models instead of `fx-unknown`.
+        assert_eq!(parser_version(ClientId::Fx), 5);
     }
 
     #[test]
@@ -11828,6 +13271,85 @@ mod tests {
             first,
             "warm cache must retain per-turn cost authority"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_kiro_v6_cache_is_rebuilt_with_per_request_context() {
+        let cache_home = TempDir::new().unwrap();
+        let _cache_env = sandbox_cache_env(cache_home.path());
+        let source_home = TempDir::new().unwrap();
+        let dir = PathBuf::from(
+            ClientId::Kiro
+                .data()
+                .resolve_path_with_env_strategy(&source_home.path().to_string_lossy(), false),
+        )
+        .join("workspace")
+        .join("sess_cache_v6");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("session.json");
+        std::fs::write(&source, r#"{"modelId":"claude-sonnet-5-5"}"#).unwrap();
+        std::fs::write(
+            dir.join("messages.jsonl"),
+            r#"{"payload":{"type":"user","content":"12345678"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":10}}}
+{"payload":{"type":"assistant","content":"done"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":20}}}
+{"payload":{"type":"usage_summary","requestIds":["first","second"],"promptTurnSummaries":[{"unit":"credit","usage":1}],"contextBreakdown":{"modelCalls":2,"window":{"sizeTokens":1000000}}}}
+{"payload":{"type":"turn_end"}}
+"#,
+        )
+        .unwrap();
+        let FingerprintStatus::Changed(fingerprint) =
+            SourceFingerprint::check_kiro_path_samples_only(&source, None).unwrap()
+        else {
+            panic!("an uncached source must build a fingerprint");
+        };
+        let mut stale_messages = crate::sessions::kiro::parse_kiro_file(&source);
+        assert_eq!(stale_messages.len(), 1);
+        // Version 6 used just the final 20% sample from the same 1M window.
+        stale_messages[0].tokens.cache_read = 200_000 - stale_messages[0].tokens.input;
+        let stale_identity = CacheIdentity::for_client_at_version(ClientId::Kiro, 6);
+        let identity = CacheIdentity::for_client(ClientId::Kiro);
+        let stale_entry = CachedSourceEntry::new(
+            stale_identity,
+            &source,
+            fingerprint.clone(),
+            stale_messages,
+            Vec::new(),
+            None,
+        );
+        let shard = cache_shard_path(identity, &source);
+        ensure_cache_dir(shard.parent().unwrap()).unwrap();
+        write_shard_with_limit(
+            &shard,
+            stale_identity,
+            &[stale_entry],
+            MAX_CACHE_SHARD_BYTES,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_shard(&shard, stale_identity),
+            ShardReadStatus::Loaded(entries) if entries.len() == 1
+        ));
+        assert!(SourceMessageCache::load().get(identity, &source).is_none());
+
+        let messages = crate::parse_all_messages_with_pricing_with_env_strategy(
+            source_home.path().to_str().unwrap(),
+            &["kiro".to_string()],
+            None,
+            false,
+            &crate::scanner::ScannerSettings::default(),
+        );
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(message.tokens.input + message.tokens.cache_read, 300_000);
+        assert_eq!(message.message_count, 2);
+        assert!((message.cost - 0.04).abs() < 1e-9);
+        assert!(message.has_authoritative_cost());
+        let rebuilt = SourceMessageCache::load().get(identity, &source).unwrap();
+        assert_eq!(rebuilt.fingerprint, fingerprint);
+        assert_eq!(rebuilt.messages, messages);
     }
 
     #[test]
@@ -12360,7 +13882,7 @@ mod tests {
             5,  // Proma
             2,  // Bb
         ];
-        let generation = parser_generation_for_versions(PRE_FOLD_VERSIONS.iter().copied(), 4);
+        let generation = parser_generation_for_versions(PRE_FOLD_VERSIONS.iter().copied(), 4, None);
         assert_ne!(generation, PRE_FOLD_GENERATION);
         assert_eq!(
             generation, POST_FOLD_GENERATION,
@@ -12398,15 +13920,15 @@ mod tests {
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 3);
-        assert_eq!(parser_version(ClientId::AntigravityCli), 3);
-        assert_eq!(parser_version(ClientId::AntigravityExtension), 3);
+        assert_eq!(parser_version(ClientId::AntigravityCli), 5);
+        assert_eq!(parser_version(ClientId::AntigravityExtension), 4);
 
-        for stale_version in [1, 2] {
+        for stale_version in [1, 2, 3, 4] {
             let stale_generation = parser_generation_for_versions(
                 ClientId::ALL.iter().copied().map(|c| {
-                    if c == ClientId::Antigravity
-                        || c == ClientId::AntigravityCli
-                        || c == ClientId::AntigravityExtension
+                    if (c == ClientId::Antigravity && stale_version < 3)
+                        || (c == ClientId::AntigravityCli && stale_version < 5)
+                        || (c == ClientId::AntigravityExtension && stale_version < 4)
                     {
                         stale_version
                     } else {
@@ -12414,19 +13936,20 @@ mod tests {
                     }
                 }),
                 CLAUDE_RETAINED_PARSE_GENERATION,
+                Some(CacheIdentity::zed_observed().parser_version),
             );
             assert_ne!(
                 parser_generation(),
                 stale_generation,
-                "bumping Antigravity family to v3 must invalidate v{stale_version} parser_generation(), \
-                 preventing stale warm caches from reusing pre-v3 totals"
+                "bumping Antigravity DB family to base v4 must invalidate v{stale_version} parser_generation(), \
+                 preventing stale warm caches from reusing pre-transcript totals"
             );
         }
     }
 
     #[test]
     #[serial_test::serial]
-    fn test_antigravity_v2_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
+    fn test_antigravity_previous_cache_entries_invalidate_and_reparse_orchestrator_aliases() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
         let _cache_env = sandbox_cache_env(cache_home.path());
@@ -12508,10 +14031,11 @@ mod tests {
             ),
         ] {
             let current_identity = CacheIdentity::for_client(client);
-            assert_eq!(current_identity.parser_version, 3);
+            let version = parser_version(client);
+            assert_eq!(current_identity.parser_version, version);
             let stale_identity = CacheIdentity {
                 namespace: current_identity.namespace,
-                parser_version: 2,
+                parser_version: current_identity.parser_version - 1,
             };
             let fingerprint = SourceFingerprint::from_path(path).unwrap();
             let stale_message = UnifiedMessage::new(
@@ -12550,7 +14074,7 @@ mod tests {
                 SourceMessageCache::load()
                     .get(current_identity, path)
                     .is_none(),
-                "stale v2 entry for {client:?} must not match v3 lookup identity"
+                "previous entry for {client:?} must not match v{version} lookup identity"
             );
         }
 
@@ -12867,7 +14391,8 @@ mod tests {
 
         std::fs::write(file.path(), b"aaaa\nzzzz\ncccc\nmore\n").unwrap();
 
-        assert!(!codex_prefix_matches(file.path(), &incremental_cache));
+        let current = changed_rollout(file.path(), &fingerprint);
+        assert!(codex_append_fingerprint(file.path(), &incremental_cache, current).is_none());
     }
 
     #[test]
@@ -12888,7 +14413,8 @@ mod tests {
         rewritten.extend_from_slice(b"appended\n");
         std::fs::write(file.path(), rewritten).unwrap();
 
-        assert!(!codex_prefix_matches(file.path(), &incremental_cache));
+        let current = changed_rollout(file.path(), &fingerprint);
+        assert!(codex_append_fingerprint(file.path(), &incremental_cache, current).is_none());
     }
 
     fn micode_test_metadata() -> crate::sessions::micode::MiMoRowMetadata {
@@ -16082,5 +17608,128 @@ mod tests {
         retry.insert(test_entry(identity, source.path(), "second-process-retry"));
         retry.save_if_dirty();
         assert_eq!(std::fs::read(shard).unwrap(), original);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn preload_namespace_respects_lazy_loading_prunes_deleted_and_preserves_unlisted_and_retained()
+    {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let data_dir = TempDir::new().unwrap();
+
+        let codex = CacheIdentity::for_client(ClientId::Codex);
+        let claude = CacheIdentity::for_client(ClientId::Claude);
+
+        let mut known_codex = Vec::new();
+        for idx in 0..8 {
+            let path = data_dir.path().join(format!("codex-known-{idx}.jsonl"));
+            std::fs::write(&path, format!("known-{idx}")).unwrap();
+            known_codex.push(path);
+        }
+        let unlisted_existing = data_dir.path().join("codex-unlisted-existing.jsonl");
+        std::fs::write(&unlisted_existing, b"unlisted-live").unwrap();
+        let deleted_codex = data_dir.path().join("codex-deleted.jsonl");
+        std::fs::write(&deleted_codex, b"will-delete").unwrap();
+
+        let deleted_claude = data_dir.path().join("claude-retained-deleted.jsonl");
+        std::fs::write(&deleted_claude, b"will-delete-claude").unwrap();
+
+        let mut writer = SourceMessageCache::load();
+        for (idx, path) in known_codex.iter().enumerate() {
+            writer.insert(test_entry(codex, path, &format!("known-{idx}")));
+        }
+        writer.insert(test_entry(codex, &unlisted_existing, "unlisted"));
+        writer.insert(test_entry(codex, &deleted_codex, "deleted"));
+        writer.insert(entry_with_messages(
+            claude,
+            &deleted_claude,
+            vec![keyed_message("claude", "retained-s", "msg:req")],
+        ));
+        writer.save_if_dirty();
+
+        std::fs::remove_file(&deleted_codex).unwrap();
+        std::fs::remove_file(&deleted_claude).unwrap();
+
+        let mut cache = SourceMessageCache::load();
+        cache.preload_namespace(ClientId::Codex.as_str(), std::iter::empty::<&Path>());
+        assert!(!cache.namespace_is_loaded(ClientId::Codex.as_str()));
+        assert_eq!(cache.loaded_namespace_count(), 0);
+
+        cache.preload_namespace(ClientId::Codex.as_str(), &known_codex);
+        assert!(cache.namespace_is_loaded(ClientId::Codex.as_str()));
+        assert!(!cache.namespace_is_loaded(ClientId::Claude.as_str()));
+
+        for path in &known_codex {
+            assert!(cache.get(codex, path).is_some());
+        }
+        assert!(cache.get(codex, &unlisted_existing).is_some());
+        assert!(cache.get(codex, &deleted_codex).is_none());
+        assert!(cache.is_dirty());
+
+        let live_claude = data_dir.path().join("claude-live.jsonl");
+        std::fs::write(&live_claude, b"live").unwrap();
+        cache.preload_namespace(ClientId::Claude.as_str(), [&live_claude]);
+        let retained = cache
+            .get(claude, &deleted_claude)
+            .expect("retained Claude history must survive preload_namespace");
+        assert!(retained.holds_retained_history());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn striped_take_handles_concurrent_reads_dirty_entries_and_failed_save_dirty_flags() {
+        let home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(home.path());
+        let data_dir = TempDir::new().unwrap();
+        let codex = CacheIdentity::for_client(ClientId::Codex);
+
+        let mut paths = Vec::new();
+        for idx in 0..16 {
+            let path = data_dir.path().join(format!("session-{idx:02}.jsonl"));
+            std::fs::write(&path, format!("payload-{idx}")).unwrap();
+            paths.push(path);
+        }
+
+        let mut writer = SourceMessageCache::load();
+        for (idx, path) in paths.iter().enumerate() {
+            writer.insert(test_entry(codex, path, &format!("s-{idx}")));
+        }
+        writer.save_if_dirty();
+
+        let mut cache = SourceMessageCache::load();
+        cache.preload_namespace(ClientId::Codex.as_str(), &paths);
+
+        let dirty_path = data_dir.path().join("dirty-live.jsonl");
+        std::fs::write(&dirty_path, b"dirty-payload").unwrap();
+        cache.insert(test_entry(codex, &dirty_path, "dirty-session"));
+
+        let taken: Vec<Option<CachedSourceEntry>> = paths
+            .par_iter()
+            .map(|path| cache.take(codex, path))
+            .collect();
+        assert!(taken
+            .iter()
+            .all(|entry| entry.as_ref().is_some_and(|e| !e.messages.is_empty())));
+        for path in &paths {
+            assert!(cache.entry_messages_released(codex, path));
+        }
+
+        let first_dirty = cache.take(codex, &dirty_path).unwrap();
+        assert!(!first_dirty.messages.is_empty());
+        assert!(!cache.entry_messages_released(codex, &dirty_path));
+
+        // Failed save must keep slot.dirty so take() clones instead of draining.
+        cache.save_if_dirty_with_limit(1);
+        assert!(cache.is_dirty());
+        let after_failed_save = cache.take(codex, &dirty_path).unwrap();
+        assert!(!after_failed_save.messages.is_empty());
+        assert!(!cache.entry_messages_released(codex, &dirty_path));
+
+        cache.save_if_dirty();
+        assert!(!cache.is_dirty());
+        let after_commit = cache.take(codex, &dirty_path).unwrap();
+        assert!(!after_commit.messages.is_empty());
+        assert!(cache.entry_messages_released(codex, &dirty_path));
     }
 }

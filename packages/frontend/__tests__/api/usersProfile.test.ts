@@ -1,4 +1,6 @@
+import type { McpVisibility } from "@/lib/hiddenUsage/mcp";
 import { getProfileDateRange } from "@/lib/reportingPeriods";
+import { WRAPPED_RANGE } from "@/lib/wrapped/stats";
 import {
   afterEach,
   beforeAll,
@@ -24,6 +26,7 @@ const mockState = vi.hoisted(() => {
       displayName: "users.displayName",
       avatarUrl: "users.avatarUrl",
       createdAt: "users.createdAt",
+      hiddenUsage: "users.hiddenUsage",
     },
     submissions: {
       id: "submissions.id",
@@ -40,6 +43,7 @@ const mockState = vi.hoisted(() => {
       dateEnd: "submissions.dateEnd",
       sourcesUsed: "submissions.sourcesUsed",
       modelsUsed: "submissions.modelsUsed",
+      mcpServers: "submissions.mcpServers",
       updatedAt: "submissions.updatedAt",
       cliVersion: "submissions.cliVersion",
       schemaVersion: "submissions.schemaVersion",
@@ -129,7 +133,9 @@ const mockState = vi.hoisted(() => {
   };
 });
 
-const unstableCacheMock = vi.hoisted(() => vi.fn((fn: () => unknown) => fn));
+const unstableCacheMock = vi.hoisted(() =>
+  vi.fn<(fn: () => unknown, keyParts: string[]) => () => unknown>((fn) => fn),
+);
 
 vi.mock("next/cache", () => ({ unstable_cache: unstableCacheMock }));
 
@@ -231,19 +237,31 @@ describe("public profile page cache", () => {
     expect(unstableCacheMock).toHaveBeenNthCalledWith(
       1,
       expect.any(Function),
-      ["public-profile-page", "user-alice", "alice", "this-month", "2026-01-31"],
+      ["public-profile-page-v2", "user-alice", "alice", "this-month", "2026-01-31", expect.any(String)],
       expect.any(Object),
     );
     expect(unstableCacheMock).toHaveBeenNthCalledWith(
       2,
       expect.any(Function),
-      ["public-profile-page", "user-alice", "alice", "this-month", "2026-02-01"],
+      ["public-profile-page-v2", "user-alice", "alice", "this-month", "2026-02-01", expect.any(String)],
       expect.any(Object),
     );
   });
 });
 
 describe("public profile page cache (custom range)", () => {
+  it("separates cached annual reads across privacy changes", async () => {
+    unstableCacheMock.mockImplementation(() => async () => ({}));
+    const range = { start: "2026-01-01", end: "2026-12-31" };
+    for (const revision of ["23", "24"]) {
+      mockState.pushSelectResult([{ id: "user-alice", username: "alice" }]);
+      await loadPublicProfileForPage("alice", "custom", range, revision);
+      expect(unstableCacheMock).toHaveBeenLastCalledWith(
+        expect.any(Function), expect.arrayContaining([range.start, range.end, revision]), expect.any(Object),
+      );
+    }
+  });
+
   it("keys a custom window by its dates", async () => {
     unstableCacheMock.mockImplementation(
       () => async () => ({ kind: "error", status: 599 }),
@@ -259,9 +277,119 @@ describe("public profile page cache (custom range)", () => {
 
     expect(unstableCacheMock).toHaveBeenCalledWith(
       expect.any(Function),
-      ["public-profile-page", "user-alice", "alice", "custom", "2026-01-31", "2026-01-01", "2026-01-15"],
+      [
+        "public-profile-page-v2", "user-alice", "alice", "custom", "2026-01-31",
+        expect.any(String), "2026-01-01", "2026-01-15",
+      ],
       expect.any(Object),
     );
+  });
+});
+
+describe("public MCP server visibility", () => {
+  const owner = {
+    id: "user-alice",
+    username: "alice",
+    displayName: "Alice",
+    avatarUrl: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  };
+  const policy = { hidden: ["acme-ci", "retired-tool"], hideAll: false };
+  const servers = ["GitHub", "Acme-CI"];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-28T12:00:00.000Z"));
+  });
+
+  function queueProfile(mcp: McpVisibility | null, mcpServers = servers, latestPolicy = mcp) {
+    mockState.pushSelectResult([{
+      ...owner,
+      hiddenUsage: mcp ? { clients: [], models: [], mcp } : null,
+    }]);
+    const date = "2026-06-28";
+    const usage = { tokens: 150, input: 100, output: 50, cost: 1, messages: 1 };
+    mockState.pushSelectResult([{
+      totalTokens: usage.tokens, totalCost: usage.cost, inputTokens: usage.input,
+      outputTokens: usage.output, submissionCount: 2, earliestDate: date, latestDate: date,
+    }]);
+    mockState.pushSelectResult([{
+      id: "sub-1", sourcesUsed: ["codex"], modelsUsed: ["gpt-5.5"], mcpServers,
+      visibility: latestPolicy ? { clients: [], models: [], mcp: latestPolicy } : null,
+      updatedAt: new Date("2026-06-28T10:00:00.000Z"), cliVersion: "4.23.1", schemaVersion: 2,
+    }]);
+    mockState.pushSelectResult([{
+      date, tokens: usage.tokens, cost: "1.0000", inputTokens: usage.input, outputTokens: usage.output,
+      sourceBreakdown: { codex: { ...usage, models: { "gpt-5.5": usage } } },
+    }]);
+  }
+
+  it("filters resubmitted names in period JSON without changing rank, totals or breakdowns", async () => {
+    const read = async () => {
+      mockState.pushExecuteResult([{ rank: 4, ranked_users: 72 }]);
+      mockState.pushExecuteResult([{ period_count: 2, earliest_tracked_date: "2026-05-01" }]);
+      const response = await GET(new Request("http://localhost:3000/api/users/alice?period=week"), {
+        params: Promise.resolve({ username: "alice" }),
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      return response.json();
+    };
+
+    queueProfile(null);
+    const original = await read();
+    expect(original).toMatchObject({
+      user: { rank: 4 }, stats: { totalTokens: 150, totalCost: 1 },
+      clients: ["codex"], models: ["gpt-5.5"], mcpServers: servers,
+    });
+
+    queueProfile(policy, ["GitHub"]);
+    expect(await read()).toEqual({ ...original, mcpServers: ["GitHub"] });
+
+    queueProfile(policy, ["GitHub", " ACME-Ci ", "Retired-Tool", "New-Server"]);
+    const filtered = await read();
+    expect(filtered).toEqual({ ...original, mcpServers: ["GitHub", "New-Server"] });
+    expect(JSON.stringify(filtered)).not.toMatch(/acme-ci|retired-tool|hideAll|"hidden"/i);
+
+    // Hide-all can be committed after the owner lookup, before a new upload.
+    queueProfile(null, ["Future-Server"], { ...policy, hideAll: true });
+    expect(await read()).toEqual({ ...original, mcpServers: [] });
+    queueProfile(policy, ["Acme-CI", "New-Server"], { hidden: ["new-server"], hideAll: false });
+    expect(await read()).toEqual({ ...original, mcpServers: [] });
+    queueProfile({ ...policy, hideAll: true }, ["GitHub", "Future-Server"]);
+    expect(await read()).toEqual({ ...original, mcpServers: [] });
+  });
+
+  it.each(["all", "custom"] as const)("isolates cached %s profiles by visibility", async (period) => {
+    const cache = new Map<string, unknown>();
+    unstableCacheMock.mockImplementation((load, keys) => async () => {
+      const key = JSON.stringify(keys);
+      if (!cache.has(key)) cache.set(key, await load());
+      return cache.get(key);
+    });
+    const read = () => period === "custom"
+      ? loadPublicProfileForPage("alice", period, WRAPPED_RANGE, "23")
+      : loadPublicProfileForPage("alice", period);
+
+    queueProfile(null);
+    const original = await read();
+    expect(original).toMatchObject({ kind: "data", data: { mcpServers: servers } });
+    // Untouched accounts still hit cache after the fresh owner lookup.
+    mockState.pushSelectResult([{ ...owner, hiddenUsage: null }]);
+    expect(await read()).toEqual(original);
+
+    queueProfile(policy);
+    const filtered = await read();
+    expect(filtered).toMatchObject({ kind: "data", data: { mcpServers: ["GitHub"] } });
+    expect(JSON.stringify(filtered)).not.toMatch(/acme-ci|retired-tool|hideAll|"hidden"/i);
+
+    const otherChoice = { ...policy, hidden: ["github", "retired-tool"] };
+    queueProfile(otherChoice);
+    expect(await read()).toMatchObject({ kind: "data", data: { mcpServers: ["Acme-CI"] } });
+
+    queueProfile({ ...otherChoice, hideAll: true });
+    expect(await read()).toMatchObject({ kind: "data", data: { mcpServers: [] } });
+    expect(JSON.stringify(unstableCacheMock.mock.calls)).not.toMatch(/acme-ci|retired-tool/i);
   });
 });
 
@@ -1395,6 +1523,9 @@ describe("GET /api/users/[username]", () => {
     // has to match it term for term.
     expect(periodRankSql).toBeDefined();
     expect(collapseSql(periodRankSql)).toContain(
+      "COUNT(*) OVER () as ranked_users FROM user_totals ) SELECT rank, ranked_users FROM ranked WHERE user_id",
+    );
+    expect(collapseSql(periodRankSql)).toContain(
       "ROW_NUMBER() OVER (ORDER BY total_tokens DESC, total_cost DESC, LOWER(username) ASC, user_id ASC) as rank",
     );
     // Shared RANK is what this window used to emit, and it is what made a tie
@@ -1518,6 +1649,7 @@ describe("GET /api/users/[username]", () => {
     // A user with no rows in the window has no row in the ranked CTE either,
     // so the answer is known without scanning every user's daily rows.
     expect(body.user.rank).toBeNull();
+    expect(body.user.rankedUsers).toBeNull();
     expect(mockState.db.execute).not.toHaveBeenCalled();
     expect(unstableCacheMock).not.toHaveBeenCalled();
   });
@@ -1614,7 +1746,7 @@ describe("GET /api/users/[username]", () => {
       { date: "2026-06-10", tokens: 200, cost: "2.0000", inputTokens: 120, outputTokens: 80, sourceBreakdown: {} },
       { date: "2026-06-12", tokens: 300, cost: "3.0000", inputTokens: 180, outputTokens: 120, sourceBreakdown: {} },
     ]);
-    mockState.pushExecuteResult([{ rank: 7 }]);
+    mockState.pushExecuteResult([{ rank: "7", ranked_users: "350" }]);
 
     const response = await GET(
       new Request(
@@ -1631,7 +1763,8 @@ describe("GET /api/users/[username]", () => {
     expect(body.period).toBe("custom");
     expect(body.dateRange).toEqual(range);
     expect(body.chartRange).toEqual(range);
-    expect(body.user).toEqual(expect.objectContaining({ rank: 7, rankDateRange: range }));
+    expect(body.user).toMatchObject({ rank: 7, rankedUsers: 350, rankDateRange: range });
+    expect(mockState.db.execute).toHaveBeenCalledTimes(1);
     expect(body.stats).toEqual(
       expect.objectContaining({ totalTokens: 500, totalCost: 5, activeDays: 2, sessionCount: 0 }),
     );

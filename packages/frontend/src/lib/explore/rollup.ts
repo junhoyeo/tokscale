@@ -3,12 +3,14 @@
  * daily_breakdown.source_breakdown into flat facts; everything here is plain
  * arithmetic so it can be unit-tested without Postgres.
  */
+import { getRollingYearRange } from "@/lib/reportingPeriods";
 import { agentKey, agentRef, modelRef } from "./modelMeta";
 import { isIdentifiedModelKey, modelKey } from "./modelKey";
 import type {
   AgentRef,
   AgentUsageRow,
   Coverage,
+  DailyTokens,
   ExploreSort,
   HumanRow,
   ModelDetail,
@@ -29,6 +31,12 @@ export interface UsageFact extends TokenSums {
   client: string;
   model: string;
   current: boolean;
+  /**
+   * The owner hid this model (users.hidden_usage) under a visible client: the
+   * fact counts toward the client's agent row and coverage, never toward a
+   * model row, split or per-user model list.
+   */
+  modelHidden?: boolean;
 }
 
 /** Scalar per-user totals for the current window (daily_breakdown.tokens / cost). */
@@ -176,9 +184,11 @@ export interface BuildRollupInput {
   catalog: ModelCatalog;
   /** Cap on human rows kept (the rest are only counted in coverage). */
   humansLimit?: number;
+  /** Identified tokens of hidden clients' cells: not facts, but identified in coverage. */
+  hiddenIdentifiedTokens?: number;
 }
 
-export function buildPeriodRollup({ window, facts, users, catalog, humansLimit = 1000 }: BuildRollupInput): PeriodRollup {
+export function buildPeriodRollup({ window, facts, users, catalog, humansLimit = 1000, hiddenIdentifiedTokens = 0 }: BuildRollupInput): PeriodRollup {
   const models = new Map<string, EntityAccumulator>();
   const agents = new Map<string, EntityAccumulator>();
   const userModels = new Map<string, Map<string, number>>();
@@ -187,7 +197,7 @@ export function buildPeriodRollup({ window, facts, users, catalog, humansLimit =
   // Scalar totals also include legacy days with no source_breakdown. Those
   // tokens are unidentified, not absent from the coverage denominator.
   const totalTokens = users.reduce((sum, user) => sum + Math.max(0, user.tokens), 0);
-  let identifiedTokens = 0;
+  let identifiedTokens = hiddenIdentifiedTokens;
 
   for (const fact of facts) {
     if (fact.tokens <= 0) continue;
@@ -199,7 +209,7 @@ export function buildPeriodRollup({ window, facts, users, catalog, humansLimit =
     const identified = isIdentifiedModelKey(key);
     const agent = agentKey(fact.client);
     const agentAcc = mapGet(agents, agent, newAccumulator);
-    const modelAcc = identified ? mapGet(models, key, newAccumulator) : null;
+    const modelAcc = identified && !fact.modelHidden ? mapGet(models, key, newAccumulator) : null;
 
     if (!fact.current) {
       agentAcc.previousUsers.add(fact.userId);
@@ -211,6 +221,7 @@ export function buildPeriodRollup({ window, facts, users, catalog, humansLimit =
     addSums(agentAcc.sums, fact);
     mapGet(userAgents, fact.userId, () => new Map()).set(agent, (userAgents.get(fact.userId)?.get(agent) ?? 0) + fact.tokens);
 
+    if (identified && fact.modelHidden) identifiedTokens += fact.tokens;
     if (modelAcc) {
       identifiedTokens += fact.tokens;
       modelAcc.users.add(fact.userId);
@@ -290,6 +301,19 @@ export function buildPeriodRollup({ window, facts, users, catalog, humansLimit =
     });
 
   return { coverage, models: rankRows(modelRows, "users"), agents: rankRows(agentRows, "users"), humans };
+}
+
+/**
+ * One person's tokens per day over the same rolling year as their profile, so both pages count the
+ * same days. It ends on `today` (UTC), or on their newest day when that is ahead of UTC. Null
+ * without usage in the year.
+ */
+export function buildDailyTokens(rows: ReadonlyArray<{ date: string; tokens: number }>, today: string): DailyTokens | null {
+  const byDate = new Map(rows.map((row) => [row.date, row.tokens]));
+  const end = rows.reduce((latest, row) => (row.date > latest ? row.date : latest), today);
+  const { start } = getRollingYearRange(new Date(`${end}T00:00:00.000Z`));
+  const tokens = enumerateDates(start, end).map((date) => byDate.get(date) ?? 0);
+  return tokens.some((value) => value > 0) ? { start, end, tokens } : null;
 }
 
 /** One (user, client) cell of a single model's usage in the current window. */

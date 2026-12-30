@@ -35,6 +35,7 @@ const ORIGINAL_PROVIDER_PREFIXES: &[&str] = &[
     "cohere/",
     "perplexity/",
     "moonshotai/",
+    "nodecode/",
 ];
 
 const RESELLER_PROVIDER_PREFIXES: &[&str] = &[
@@ -2587,8 +2588,10 @@ fn is_openai_full_request_272k_model(model_id: &str) -> bool {
         "gpt-6-sol",
         "gpt-6-luna",
         "gpt-6.1-sol",
+        "gpt-6.1-terra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
+        "gpt-6.3-astra",
     ]
     .into_iter()
     .any(|base| matches_model_or_snapshot(model_id, base))
@@ -3023,12 +3026,14 @@ fn compute_cost_for_lookup_inner(
         .max(0)
         .saturating_add(usage.cache_read.max(0))
         .saturating_add(usage.cache_write.max(0));
-    if !uses_openai_full_request_272k_pricing(result, provider_id) {
+    let kunavo = result.source == "Models.dev"
+        && super::models_dev::uses_kunavo_272k_card(&result.matched_key);
+    if !kunavo && !uses_openai_full_request_272k_pricing(result, provider_id) {
         return calculate(&result.pricing);
     }
 
     let mut pricing = result.pricing.clone();
-    // Like xAI's 200K tier, OpenAI's 272K tier is selected per request, so a
+    // Like xAI's 200K tier, the 272K tier is selected per request, so a
     // multi-call aggregate stays on the base rates.
     if multi_call_aggregate || total_input <= TIERED_PRICING_THRESHOLD_272K_TOKENS as i64 {
         pricing.input_cost_per_token_above_272k_tokens = None;
@@ -7405,6 +7410,80 @@ mod tests {
         assert_eq!(result.pricing.input_cost_per_token, Some(8e-6));
     }
 
+    #[test]
+    fn nodecode_hint_promotes_first_party_models_dev_row_to_submission_safe() {
+        let mut models_dev = HashMap::new();
+        models_dev.insert(
+            "nodecode/nodecode-cyber-v1".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.33e-6),
+                output_cost_per_token: Some(1.32e-6),
+                cache_read_input_token_cost: Some(0.009e-6),
+                ..Default::default()
+            },
+        );
+        models_dev.insert(
+            "orcarouter/nodecode/nodecode-cyber-v1".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.50e-6),
+                output_cost_per_token: Some(2.00e-6),
+                ..Default::default()
+            },
+        );
+        let lookup = PricingLookup::new_with_models_dev(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            models_dev,
+        );
+
+        let result = lookup
+            .lookup_with_provider("nodecode-cyber-v1", Some("nodecode"))
+            .unwrap();
+        assert_eq!(result.source, "Models.dev");
+        assert_eq!(result.matched_key, "nodecode/nodecode-cyber-v1");
+        assert_eq!(result.evidence.kind, ResolutionKind::ProviderScoped);
+        assert!(result.evidence.is_submission_safe());
+        assert_eq!(result.pricing.input_cost_per_token, Some(0.33e-6));
+    }
+
+    #[test]
+    fn nodecode_is_original_provider_and_wins_unhinted_model_part_tie_break() {
+        assert!(is_original_provider("nodecode/nodecode-cyber-v1"));
+        assert!(!is_reseller_provider("nodecode/nodecode-cyber-v1"));
+
+        let mut models_dev = HashMap::new();
+        models_dev.insert(
+            "ai/nodecode-cyber-v1".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.99e-6),
+                output_cost_per_token: Some(3.99e-6),
+                ..Default::default()
+            },
+        );
+        models_dev.insert(
+            "nodecode/nodecode-cyber-v1".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.33e-6),
+                output_cost_per_token: Some(1.32e-6),
+                ..Default::default()
+            },
+        );
+        let lookup = PricingLookup::new_with_models_dev(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            models_dev,
+        );
+
+        let result = lookup.lookup("nodecode-cyber-v1").unwrap();
+        assert_eq!(result.source, "Models.dev");
+        assert_eq!(result.matched_key, "nodecode/nodecode-cyber-v1");
+        assert_eq!(result.pricing.input_cost_per_token, Some(0.33e-6));
+    }
+
     /// Regression (#707 review, cubic follow-up): the provider-hint pin must
     /// also beat the unscoped OpenRouter MODEL-PART fallback, not just the
     /// separator-normalized passes. When the hinted provider's models.dev key
@@ -9145,7 +9224,14 @@ mod tests {
 
     #[test]
     fn openai_272k_preference_still_prefers_complete_litellm_pricing() {
-        for model in ["gpt-5.6-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"] {
+        for model in [
+            "gpt-5.6-sol",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.3-astra",
+        ] {
             let litellm_pricing = openai_272k_result(model, "LiteLLM").pricing;
             let openrouter_key = format!("openai/{model}");
             let openrouter_pricing = openai_272k_result(&openrouter_key, "OpenRouter").pricing;
@@ -9187,6 +9273,10 @@ mod tests {
             "openai/gpt-6.2-astra",
             "gpt-6.2-sol",
             "openai/gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "openai/gpt-6.1-terra",
+            "gpt-6.3-astra",
+            "openai/gpt-6.3-astra",
         ] {
             assert!(
                 uses_openai_full_request_272k_pricing(
@@ -9205,6 +9295,8 @@ mod tests {
             "gpt-6.1-astra",
             "gpt-6.1-luna",
             "gpt-6.2-astra-law",
+            "gpt-6.1-terra-healthcare",
+            "gpt-6.3-astra-law",
             "fugu-ultra",
             "custom/gpt-5.5-pro",
         ] {
@@ -9539,6 +9631,93 @@ mod tests {
                 (above_boundary - expected_high).abs() < 1e-12,
                 "long rate mismatch for {model}: {above_boundary}"
             );
+        }
+    }
+
+    #[test]
+    fn gpt_6_1_terra_and_6_3_astra_use_full_request_rates_above_272k() {
+        // Standard short and long rates per 1M tokens (input, output, cached
+        // input, 30m cache write), read 2026-12-26:
+        // https://developers.openai.com/api/docs/pricing
+        // The long rates cover the whole request once its prompt, cached input
+        // included, is over 272,000 tokens. The dollar amounts are worked out
+        // by hand from that page.
+        //   gpt-6.1-terra: $1 / $5 / $0.05 / $1.25, long $2 / $7.50 / $0.10 / $2.50
+        //   gpt-6.3-astra: $8 / $40 / $0.40 / $10, long $16 / $60 / $0.80 / $20
+        let usage = |input, output, cache_read, cache_write| TokenBreakdown {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            ..Default::default()
+        };
+        let at_threshold = usage(20_000, 1_000, 251_000, 1_000);
+        let one_over = usage(20_001, 1_000, 251_000, 1_000);
+        let uncached_at_threshold = usage(272_000, 0, 0, 0);
+        let uncached_one_over = usage(272_001, 0, 0, 0);
+
+        for (model, short, long, expected) in [
+            (
+                "gpt-6.1-terra",
+                [1e-6, 5e-6, 0.05e-6, 1.25e-6],
+                [2e-6, 7.5e-6, 0.1e-6],
+                [0.0388, 0.075102, 0.272, 0.544002, 0.038801],
+            ),
+            (
+                "gpt-6.3-astra",
+                [8e-6, 40e-6, 0.4e-6, 10e-6],
+                [16e-6, 60e-6, 0.8e-6],
+                [0.3104, 0.600816, 2.176, 4.352016, 0.310408],
+            ),
+        ] {
+            let base = ModelPricing {
+                input_cost_per_token: Some(short[0]),
+                output_cost_per_token: Some(short[1]),
+                cache_read_input_token_cost: Some(short[2]),
+                cache_creation_input_token_cost: Some(short[3]),
+                ..Default::default()
+            };
+            let tiered = ModelPricing {
+                input_cost_per_token_above_272k_tokens: Some(long[0]),
+                output_cost_per_token_above_272k_tokens: Some(long[1]),
+                cache_read_input_token_cost_above_272k_tokens: Some(long[2]),
+                ..base.clone()
+            };
+            // Both catalogs list the model; only the LiteLLM row carries the
+            // long rates.
+            let lookup = PricingLookup::new(
+                HashMap::from([(model.into(), tiered)]),
+                HashMap::from([(format!("openai/{model}"), base)]),
+                HashMap::new(),
+            );
+            let cost = |provider, usage: &TokenBreakdown| {
+                lookup.calculate_cost_with_provider(model, Some(provider), usage)
+            };
+            let aggregate = lookup
+                .calculate_cost_detailed_for_multi_call_aggregate(model, Some("openai"), &one_over)
+                .0;
+
+            for (case, actual, expected) in [
+                ("at threshold", cost("openai", &at_threshold), expected[0]),
+                ("one over", cost("openai", &one_over), expected[1]),
+                (
+                    "uncached at threshold",
+                    cost("openai", &uncached_at_threshold),
+                    expected[2],
+                ),
+                (
+                    "uncached one over",
+                    cost("openai", &uncached_one_over),
+                    expected[3],
+                ),
+                ("multi-call aggregate", aggregate, expected[4]),
+                ("other provider", cost("azure", &one_over), expected[4]),
+            ] {
+                assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "{model}, {case}: expected {expected}, got {actual}"
+                );
+            }
         }
     }
 

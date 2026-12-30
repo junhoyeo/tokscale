@@ -28,6 +28,7 @@ import {
   ProfileOverview,
   ProfileTabBar,
   ProfileUsageChart,
+  ProfileWrappedBanner,
   reconcileContributionSelectionRange,
   resolveContributionRange,
   resolveContributionSelectedDate,
@@ -96,6 +97,8 @@ export interface ProfileData {
   /** True once any accepted submission carried a backfill provenance tag. */
   hasBackfill?: boolean;
   modelUsage?: ModelUsage[];
+  /** Usage the owner hid by client or model; counted in every total, never named. */
+  hiddenUsage?: { tokens: number; cost: number };
   contributions: DailyContribution[];
   period?: ProfilePeriod;
 }
@@ -360,6 +363,8 @@ export default function ProfilePageClient({
             </BackfillBadge>
           )}
 
+          <ProfileWrappedBanner username={user.username} />
+
           <ViewControls aria-label="Profile data views">
             <TabsScroller>
               <ProfileTabBar activeTab={activeTab} onTabChange={setActiveTab} />
@@ -491,6 +496,7 @@ export default function ProfilePageClient({
               <ProfileModels
                 models={data.models}
                 modelUsage={data.modelUsage}
+                hiddenUsage={data.hiddenUsage}
                 rankBy={modelRankBy}
                 onRankByChange={commitModelRankBy}
               />
@@ -771,7 +777,7 @@ const PageContainer = styled.div`
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  background: var(--v2-glow) center top / 100% 720px no-repeat var(--service-canvas);
+  background: var(--service-canvas);
   color: var(--service-text);
 `;
 
@@ -1043,7 +1049,6 @@ const InsightsTitle = styled.h2`
   color: var(--service-text);
   font-size: 0.9375rem;
   font-weight: 600;
-  letter-spacing: -0.01em;
 `;
 
 const InsightsDescription = styled.p`

@@ -4,109 +4,163 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use tokscale_core::GroupBy;
 
+use super::click_areas;
 use super::hourly_profile;
 use super::widgets::{
-    format_cost, format_cost_per_million, format_tokens, period_source_header, total_tokens_cell,
-    viewport_scrollbar_state,
+    display_width, format_cost, format_cost_per_million, format_tokens, period_source_header,
+    prefix_to_width, total_tokens_cell, truncate_to_width, viewport_scrollbar_state,
 };
-use crate::tui::app::{App, HourlyViewMode, SortDirection, SortField};
+use crate::tui::app::{App, ClickAction, HourlyRow, HourlyViewMode, SortDirection, SortField};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 use crate::tui::settings::CacheMetric;
 
-/// The Hourly table's header labels for a layout, in display order.
-///
-/// A function rather than an inline `vec!` so
-/// `every_language_renders_its_full_header_once_the_layout_fits` asserts against
-/// the labels the renderer actually writes. A test that restates the label set
-/// passes while the renderer uses a different one, which is how the Korean
-/// `메시지` clip in `sessions.rs` survived a header test that already existed.
-fn header_labels(
-    lang: TuiLanguage,
-    cache_metric: CacheMetric,
-    group_by: &GroupBy,
-    is_narrow: bool,
-    is_very_narrow: bool,
-    has_turn_data: bool,
-) -> Vec<&'static str> {
-    if is_very_narrow {
-        return vec![tr(lang, MessageKey::ColHour), tr(lang, MessageKey::ColCost)];
-    }
-
-    let mut labels = vec![
-        tr(lang, MessageKey::ColHour),
-        period_source_header(lang, group_by),
-    ];
-    if has_turn_data {
-        labels.push(tr(lang, MessageKey::ColTurn));
-    }
-    labels.push(tr(lang, MessageKey::ColMessages));
-    if is_narrow {
-        labels.extend([
-            tr(lang, MessageKey::ColTokens),
-            tr(lang, MessageKey::ColCost),
-        ]);
-        return labels;
-    }
-    labels.extend([
-        tr(lang, MessageKey::ColInput),
-        tr(lang, MessageKey::ColOutput),
-        tr(lang, MessageKey::ColCacheRead),
-        tr(lang, MessageKey::ColCacheWrite),
-        cache_metric.label(lang),
-        tr(lang, MessageKey::ColTotal),
-        tr(lang, MessageKey::ColCost),
-        tr(lang, MessageKey::ColCostPer1M),
-    ]);
-    labels
+// Declaration order is display order, independent of admission priority.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Column {
+    Hour,
+    Source,
+    Turns,
+    Messages,
+    Input,
+    Output,
+    CacheRead,
+    CacheWrite,
+    Cache,
+    Total,
+    Cost,
+    UnitCost,
 }
 
-/// The Hourly table's column widths, index-aligned with [`header_labels`].
-///
-/// A function rather than an inline `vec!` so
-/// `no_header_overflows_its_budget_in_any_language` checks the widths the
-/// renderer actually lays out with, not a copy of them. The narrow layouts are
-/// percentage-based and have no declared budget; the wide ones are `Length`, so
-/// a header longer than its `Length` is a clip the arithmetic can name.
-fn header_widths(is_narrow: bool, is_very_narrow: bool, has_turn_data: bool) -> Vec<Constraint> {
-    if is_very_narrow {
-        return vec![Constraint::Percentage(60), Constraint::Percentage(40)];
+impl Column {
+    fn width(self) -> u16 {
+        match self {
+            Self::Hour => 7,
+            Self::Source => 14,
+            Self::Turns | Self::Messages => 6,
+            Self::Cache => 8,
+            _ => 10,
+        }
     }
-    if is_narrow {
-        return if has_turn_data {
-            vec![
-                Constraint::Percentage(25),
-                Constraint::Percentage(20),
-                Constraint::Percentage(12),
-                Constraint::Percentage(13),
-                Constraint::Percentage(15),
-                Constraint::Percentage(15),
-            ]
-        } else {
-            vec![
-                Constraint::Percentage(30),
-                Constraint::Percentage(25),
-                Constraint::Percentage(15),
-                Constraint::Percentage(15),
-                Constraint::Percentage(15),
-            ]
-        };
+
+    fn sort_field(self) -> Option<SortField> {
+        match self {
+            Self::Hour => Some(SortField::Date),
+            Self::Total => Some(SortField::Tokens),
+            Self::Cost => Some(SortField::Cost),
+            _ => None,
+        }
     }
-    let mut widths = vec![Constraint::Length(7), Constraint::Length(14)];
-    if has_turn_data {
-        widths.push(Constraint::Length(6));
+
+    fn label(self, lang: TuiLanguage, metric: CacheMetric, group_by: &GroupBy) -> &'static str {
+        tr(
+            lang,
+            match self {
+                Self::Hour => MessageKey::ColHour,
+                Self::Source => return period_source_header(lang, group_by),
+                Self::Turns => MessageKey::ColTurn,
+                Self::Messages => MessageKey::ColMessages,
+                Self::Input => MessageKey::ColInput,
+                Self::Output => MessageKey::ColOutput,
+                Self::CacheRead => MessageKey::ColCacheRead,
+                Self::CacheWrite => MessageKey::ColCacheWrite,
+                Self::Cache => return metric.label(lang),
+                Self::Total => MessageKey::ColTotal,
+                Self::Cost => MessageKey::ColCost,
+                Self::UnitCost => MessageKey::ColCostPer1M,
+            },
+        )
     }
-    widths.extend([
-        Constraint::Length(6),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(8),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-    ]);
-    widths
+}
+
+// Ratatui leaves one cell between adjacent columns.
+fn required_width(columns: &[Column]) -> u16 {
+    columns.iter().map(|c| c.width()).sum::<u16>() + columns.len().saturating_sub(1) as u16
+}
+
+fn table_columns(available: u16, has_turns: bool) -> (Vec<Column>, Vec<Constraint>) {
+    use Column::*;
+    let mut columns = vec![Hour, Source, Total, Cost];
+    let Some(mut remaining) = available.checked_sub(required_width(&columns)) else {
+        return (
+            vec![Hour, Cost],
+            vec![Constraint::Percentage(60), Constraint::Percentage(40)],
+        );
+    };
+
+    // Charge one gap per added column. Admit pairs together and stop at the
+    // first group that doesn't fit so widening never removes a metric.
+    for group in [
+        &[Messages][..],
+        &[Turns],
+        &[UnitCost],
+        &[Cache],
+        &[Input, Output],
+        &[CacheRead, CacheWrite],
+    ] {
+        if group == [Turns] && !has_turns {
+            continue;
+        }
+        let needed = 1 + required_width(group);
+        if needed > remaining {
+            break;
+        }
+        columns.extend_from_slice(group);
+        remaining -= needed;
+    }
+    columns.sort_unstable();
+    let widths = columns
+        .iter()
+        .map(|c| {
+            let extra = if *c == Source { remaining.min(10) } else { 0 };
+            Constraint::Length(c.width() + extra)
+        })
+        .collect();
+    (columns, widths)
+}
+
+fn source_label<'a>(source: &'a str, group_by: &GroupBy) -> &'a str {
+    if *group_by == GroupBy::MachineModel {
+        return source;
+    }
+    match source {
+        "antigravity" => "AGY",
+        "antigravity-cli" => "AGY-cli",
+        "antigravity-extension" => "AGY-ext",
+        _ => source,
+    }
+}
+
+fn fit_sources<'a>(sources: impl Iterator<Item = &'a str>, width: usize) -> String {
+    let labels: Vec<_> = sources.collect();
+    let full = labels.join(", ");
+    if display_width(&full) <= width {
+        return full;
+    }
+    if labels.len() == 1 {
+        return truncate_to_width(labels[0], width);
+    }
+
+    // Keep the largest fitting prefix of complete names and reserve the suffix
+    // for all remaining sources, including the separator width.
+    for shown in (1..labels.len()).rev() {
+        let prefix = labels[..shown].join(", ");
+        let suffix = format!("...+{}", labels.len() - shown);
+        if display_width(&prefix) + suffix.len() <= width {
+            return prefix + &suffix;
+        }
+    }
+
+    let suffix = format!("...+{}", labels.len() - 1);
+    let first = prefix_to_width(labels[0], width.saturating_sub(suffix.len()));
+    if !first.is_empty() {
+        return format!("{first}{suffix}");
+    }
+    let hidden = format!("+{}", labels.len());
+    if hidden.len() <= width {
+        hidden
+    } else {
+        ".".repeat(width)
+    }
 }
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -114,6 +168,50 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         HourlyViewMode::Table => render_table(frame, app, area),
         HourlyViewMode::Profile => hourly_profile::render(frame, app, area),
     }
+}
+
+/// Return the first row that does not fit, using the same separator rules as
+/// the table renderer. The final separator may be dropped to show a data row.
+fn visible_end(rows: &[HourlyRow<'_>], start: usize, height: usize) -> usize {
+    let mut lines = 0;
+    let mut previous_date = None;
+    let mut end = start;
+    while end < rows.len() && lines < height {
+        let date = rows[end].hour.datetime.date();
+        if previous_date != Some(date) && lines + 1 < height {
+            lines += 1;
+        }
+        previous_date = Some(date);
+        lines += 1;
+        end += 1;
+    }
+    end
+}
+
+/// Sorting (or resizing) can change the number of date separators in the
+/// window. Keep the selection visible, and backfill a short final page.
+fn window_start(rows: &[HourlyRow<'_>], start: usize, selected: usize, height: usize) -> usize {
+    if height == 0 || rows.is_empty() {
+        return 0;
+    }
+    let selected = selected.min(rows.len() - 1);
+    let mut start = start.min(selected).max(selected.saturating_sub(height - 1));
+    // When an expanded parent is highlighted, keep its first source in view
+    // too, as long as the parent and its date separator still fit.
+    let first_child = rows[selected].source.is_none()
+        && rows
+            .get(selected + 1)
+            .is_some_and(|row| row.source.is_some());
+    let last_to_show = selected + usize::from(first_child);
+    while start < selected && visible_end(rows, start, height) <= last_to_show {
+        start += 1;
+    }
+    if visible_end(rows, start, height) == rows.len() {
+        while start > 0 && visible_end(rows, start - 1, height) == rows.len() {
+            start -= 1;
+        }
+    }
+    start
 }
 
 fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -138,11 +236,10 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     // visible_height here. Separators make the effective page smaller than the
     // raw height, so the real page size is set at the end of the render loop
     // (data rows actually shown). Clamping with visible_height up front would
-    // over-restrict scroll and make the last rows unreachable. Scroll/selection
-    // are kept valid by the nav handlers and update_data(); a resize only ever
-    // shrinks the window from the same start, which stays in-bounds.
+    // over-restrict scroll and make the last rows unreachable. Normalize the
+    // starting row using the actual line budget before rendering the table.
 
-    let hourly = app.get_sorted_hourly();
+    let hourly = app.get_hourly_rows();
     if hourly.is_empty() {
         let empty_msg = Paragraph::new(tr(lang, MessageKey::EmptyNoHourlyData))
             .style(Style::default().fg(app.theme.muted))
@@ -151,13 +248,9 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let is_narrow = app.is_narrow();
-    let is_very_narrow = app.is_very_narrow();
-    let has_turn_data = hourly.iter().any(|h| h.turn_count > 0);
-    let sort_field = app.sort_field;
-    let sort_direction = app.sort_direction;
-    let scroll_offset = app.scroll_offset;
-    let selected_index = app.selected_index;
+    let has_turn_data = app.data.hourly.iter().any(|h| h.turn_count > 0);
+    let selected_index = app.selected_index.min(hourly.len() - 1);
+    let scroll_offset = window_start(&hourly, app.scroll_offset, selected_index, visible_height);
     let theme_accent = app.theme.accent;
     let selection_style = app.theme.selection_style();
     let metric_input_style = app.theme.metric_input_style();
@@ -169,55 +262,33 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let now = Local::now().naive_local();
     let current_hour = now.date().and_hms_opt(now.hour(), 0, 0).unwrap_or(now);
 
-    let lang = app.settings.tui_language;
     let group_by = app.group_by.borrow().clone();
-    let header_cells = header_labels(
-        lang,
-        app.settings.cache_metric,
-        &group_by,
-        is_narrow,
-        is_very_narrow,
-        has_turn_data,
-    );
-    let widths = header_widths(is_narrow, is_very_narrow, has_turn_data);
-    let cache_width =
-        app.settings
-            .cache_metric
-            .table_column_width(lang, &header_cells, &widths, inner.width);
+    let (columns, widths) = table_columns(inner.width, has_turn_data);
+    let areas = Layout::horizontal(widths.iter().copied())
+        .spacing(1)
+        .split(inner);
+    // In the two-column layout, expanded sources occupy the hour cell.
+    let source_index = columns.iter().position(|c| *c == Column::Source);
+    let source_width = usize::from(areas[source_index.unwrap_or(0)].width);
+    let marker_gap = if areas[0].width >= 7 { " " } else { "" };
+    let hour_style = if columns.contains(&Column::Input) {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
 
-    let sort_indicator = |field: SortField| -> &'static str {
-        if sort_field == field {
-            match sort_direction {
+    let header = Row::new(columns.iter().map(|column| {
+        let label = column.label(lang, app.settings.cache_metric, &group_by);
+        let indicator = if column.sort_field() == Some(app.sort_field) {
+            match app.sort_direction {
                 SortDirection::Ascending => app.glyphs.sort_up,
                 SortDirection::Descending => app.glyphs.sort_down,
             }
         } else {
             ""
-        }
-    };
-
-    let header = Row::new(
-        header_cells
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                let indicator = match (i, is_narrow, is_very_narrow) {
-                    (0, _, _) => sort_indicator(SortField::Date),
-                    (9, false, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (8, false, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (4, true, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (3, true, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (10, false, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (9, false, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (5, true, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (4, true, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (1, _, true) => sort_indicator(SortField::Cost),
-                    _ => "",
-                };
-                Cell::from(format!("{}{}", h, indicator))
-            })
-            .collect::<Vec<_>>(),
-    )
+        };
+        Cell::from(format!("{label}{indicator}"))
+    }))
     .style(
         Style::default()
             .fg(theme_accent)
@@ -261,12 +332,14 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let mut rows: Vec<Row> = Vec::with_capacity(visible_height + 1);
+    let mut click_rows = Vec::new();
     let mut lines_used = 0usize;
     let mut prev_date: Option<NaiveDate> = None;
     let mut data_idx = start;
 
     while data_idx < hourly_len && lines_used < visible_height {
-        let hour = &hourly[data_idx];
+        let row = &hourly[data_idx];
+        let hour = row.hour;
         let row_date = hour.datetime.date();
 
         // Separator at the window top (prev_date == None) and at each day
@@ -293,71 +366,81 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         let is_striped = idx % 2 == 1;
         let is_current = hour.datetime == current_hour;
 
-        let clients_str: String = {
-            let mut c: Vec<&str> = hour.clients.iter().map(String::as_str).collect();
-            c.sort();
-            c.join(", ")
+        let (tokens, cost, messages, turns) = row.source.map_or(
+            (&hour.tokens, hour.cost, hour.message_count, hour.turn_count),
+            |(_, usage)| {
+                (
+                    &usage.tokens,
+                    usage.cost,
+                    usage.message_count,
+                    usage.turn_count,
+                )
+            },
+        );
+        let clients = || {
+            if let Some((source, _)) = row.source {
+                truncate_to_width(source_label(source, &group_by), source_width)
+            } else {
+                // The BTreeSet keeps the original canonical-ID sort order.
+                fit_sources(
+                    hour.clients
+                        .iter()
+                        .map(|source| source_label(source, &group_by)),
+                    source_width,
+                )
+            }
         };
-
-        let time_str = hour.datetime.format("%H:00").to_string();
+        let time_str = || {
+            if row.source.is_some() {
+                return if source_index.is_some() {
+                    "  >".to_string()
+                } else {
+                    clients()
+                };
+            }
+            let time = hour.datetime.format("%H:00");
+            if hour.source_breakdown.is_empty() {
+                return time.to_string();
+            }
+            let marker = if app.expanded_hour == Some(hour.datetime) {
+                app.glyphs.scrollbar_down
+            } else {
+                ">"
+            };
+            format!("{marker}{marker_gap}{time}")
+        };
         let time_style = if is_current {
             app.theme.hint_key_style().add_modifier(Modifier::BOLD)
-        } else if !is_narrow && !is_very_narrow {
-            Style::default().add_modifier(Modifier::BOLD)
         } else {
-            Style::default()
+            hour_style
         };
 
-        let cells: Vec<Cell> = if is_very_narrow {
-            vec![
-                Cell::from(time_str).style(time_style),
-                Cell::from(format_cost(hour.cost)).style(Style::default().fg(Color::Green)),
-            ]
-        } else if is_narrow {
-            let mut cells = vec![
-                Cell::from(time_str).style(time_style),
-                Cell::from(clients_str),
-            ];
-            if has_turn_data {
-                cells.push(Cell::from(turn_cell(hour.turn_count)));
+        let cells = columns.iter().map(|column| match column {
+            Column::Hour => Cell::from(time_str()).style(time_style),
+            Column::Source => Cell::from(clients()),
+            Column::Turns => Cell::from(turn_cell(turns)),
+            Column::Messages => Cell::from(messages.to_string()),
+            Column::Input => Cell::from(format_tokens(tokens.input)).style(metric_input_style),
+            Column::Output => Cell::from(format_tokens(tokens.output)).style(metric_output_style),
+            Column::CacheRead => {
+                Cell::from(format_tokens(tokens.cache_read)).style(metric_cache_read_style)
             }
-            cells.extend([
-                Cell::from(hour.message_count.to_string()),
-                total_tokens_cell(hour.tokens.total(), &app.theme),
-                Cell::from(format_cost(hour.cost)).style(Style::default().fg(Color::Green)),
-            ]);
-            cells
-        } else {
-            let mut cells = vec![
-                Cell::from(time_str).style(time_style),
-                Cell::from(clients_str),
-            ];
-            if has_turn_data {
-                cells.push(Cell::from(turn_cell(hour.turn_count)));
+            Column::CacheWrite => {
+                Cell::from(format_tokens(tokens.cache_write)).style(metric_cache_write_style)
             }
-            cells.extend([
-                Cell::from(hour.message_count.to_string()),
-                Cell::from(format_tokens(hour.tokens.input)).style(metric_input_style),
-                Cell::from(format_tokens(hour.tokens.output)).style(metric_output_style),
-                Cell::from(format_tokens(hour.tokens.cache_read)).style(metric_cache_read_style),
-                Cell::from(format_tokens(hour.tokens.cache_write)).style(metric_cache_write_style),
-                Cell::from(app.settings.cache_metric.format_for_width(
-                    &hour.tokens,
-                    app.glyphs,
-                    cache_width,
-                ))
-                .style(app.theme.count_style()),
-                total_tokens_cell(hour.tokens.total(), &app.theme),
-                Cell::from(format_cost(hour.cost)).style(Style::default().fg(Color::Green)),
-                Cell::from(format_cost_per_million(
-                    hour.cost,
-                    hour.tokens.total(),
-                    app.glyphs,
-                ))
-                .style(Style::default().fg(Color::Rgb(150, 200, 150))),
-            ]);
-            cells
-        };
+            Column::Cache => Cell::from(app.settings.cache_metric.format_for_width(
+                tokens,
+                app.glyphs,
+                Column::Cache.width().into(),
+            ))
+            .style(app.theme.count_style()),
+            Column::Total => total_tokens_cell(tokens.total(), &app.theme),
+            Column::Cost => Cell::from(format_cost(cost)).style(Style::default().fg(Color::Green)),
+            Column::UnitCost => {
+                Cell::from(format_cost_per_million(cost, tokens.total(), app.glyphs))
+                    .style(Style::default().fg(Color::Rgb(150, 200, 150)))
+            }
+        });
 
         let row_style = if is_selected {
             selection_style
@@ -369,6 +452,10 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
             Style::default()
         };
 
+        click_rows.push((
+            Rect::new(inner.x, inner.y + 1 + lines_used as u16, inner.width, 1),
+            row.key(),
+        ));
         rows.push(Row::new(cells).style(row_style).height(1));
         lines_used += 1;
         data_idx += 1;
@@ -378,28 +465,36 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     // the next frame. `hourly` is no longer borrowed past this point, so the
     // mutable field write is sound.
     let data_rows_shown = data_idx - start;
+    app.selected_index = selected_index;
+    app.scroll_offset = scroll_offset;
     app.set_max_visible_items(data_rows_shown.max(1));
+    for (rect, row) in click_rows {
+        app.add_click_area(rect, ClickAction::HourlyRow(row));
+    }
 
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths.iter().copied())
         .header(header)
         .row_highlight_style(selection_style);
 
     frame.render_widget(table, inner);
+    app.click_areas
+        .extend(click_areas::sort_headers(inner, &widths, |i| {
+            columns[i].sort_field()
+        }));
 
-    if hourly_len > visible_height {
+    if start > 0 || data_idx < hourly_len {
         let scrollbar = app.glyphs.scrollbar();
 
         let mut scrollbar_state =
             viewport_scrollbar_state(hourly_len, scroll_offset, data_rows_shown);
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 
@@ -408,9 +503,7 @@ mod tests {
     use super::*;
     use crate::tui::app::{Tab, TuiConfig};
     use crate::tui::data::{HourlyUsage, TokenBreakdown};
-    use crate::tui::ui::header_budget::{
-        assert_header_layout_fits, assert_headers_render_in_full, fixed_layout_width,
-    };
+    use crate::tui::ui::header_budget::{assert_header_fits, assert_headers_render_in_full};
     use chrono::NaiveDate;
     use ratatui::{backend::TestBackend, Terminal};
     use std::collections::{BTreeMap, BTreeSet};
@@ -428,6 +521,8 @@ mod tests {
             cost: 1.0,
             clients,
             models: BTreeMap::new(),
+            client_model_tokens: BTreeMap::new(),
+            source_breakdown: BTreeMap::new(),
             message_count: 5,
             turn_count: 2,
         }
@@ -485,6 +580,161 @@ mod tests {
     }
 
     #[test]
+    fn hourly_totals_and_costs_render_in_full_across_resizes() {
+        let mut app = make_app(79);
+        let hour = &mut app.data.hourly[0];
+        hour.tokens.input = 12_345_678;
+        hour.tokens.output = 543_210;
+        hour.cost = 128.88888;
+
+        for turns in [0, 2] {
+            for hour in &mut app.data.hourly {
+                hour.turn_count = turns;
+            }
+            for width in [79, 80, 160] {
+                app.terminal_width = width;
+                let lines = render_lines(&mut app, width, 12);
+                let header = &lines[1];
+                let row = lines.iter().find(|line| line.contains("14:00")).unwrap();
+                assert!(row.contains("12.9M") && row.contains("$128.89"), "{row}");
+                assert!(
+                    header.contains("Cost/1M") && row.contains("$10.00"),
+                    "{header}\n{row}"
+                );
+                assert_eq!(header.contains("Turn"), turns > 0, "{header}");
+            }
+        }
+    }
+
+    #[test]
+    fn source_labels_reserve_the_hidden_count_and_keep_original_order() {
+        let fit = |names: &[&str], width| fit_sources(names.iter().copied(), width);
+        assert_eq!(fit(&["AGY-cli", "codex", "pi"], 18), "AGY-cli, codex, pi");
+        assert_eq!(
+            fit(&["AGY-cli", "codex", "claude code"], 19),
+            "AGY-cli, codex...+1"
+        );
+        assert_eq!(fit(&["AGY-cli", "codex", "pi"], 14), "AGY-cli...+2");
+        assert_eq!(fit(&["deepseek-harness"], 14), "deepseek-ha...");
+        assert_eq!(fit(&["同一台测试用主机", "codex"], 10), "同一...+1");
+        assert_eq!(fit(&["AGY-cli", "codex"], 3), "+2");
+
+        let mut app = make_app(200);
+        app.data.hourly[0].clients = BTreeSet::from([
+            "pi".to_string(),
+            "codex".to_string(),
+            "antigravity-cli".to_string(),
+        ]);
+        assert!(render_lines(&mut app, 200, 12)
+            .join("\n")
+            .contains("AGY-cli, codex, pi"));
+        for (width, expected) in [(79, "AGY-cli, codex, pi"), (80, "AGY-cli...+2")] {
+            app.terminal_width = width;
+            let compact = render_lines(&mut app, width, 12).join("\n");
+            assert!(compact.contains(expected), "{compact}");
+        }
+    }
+
+    #[test]
+    fn hourly_rows_expand_by_mouse_or_keyboard_and_restore_after_tab_switch() {
+        use crate::tui::data::{HourlySourceUsage, UsageData};
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let mut app = make_app(140);
+        app.data.hourly.truncate(2);
+        for hour in &mut app.data.hourly {
+            hour.clients = BTreeSet::from(["codex".to_string(), "antigravity-cli".to_string()]);
+            hour.source_breakdown = BTreeMap::from([
+                (
+                    "antigravity-cli".to_string(),
+                    HourlySourceUsage {
+                        tokens: TokenBreakdown {
+                            input: 111,
+                            ..TokenBreakdown::default()
+                        },
+                        cost: 0.12,
+                        ..HourlySourceUsage::default()
+                    },
+                ),
+                (
+                    "codex".to_string(),
+                    HourlySourceUsage {
+                        tokens: TokenBreakdown {
+                            input: 789,
+                            ..TokenBreakdown::default()
+                        },
+                        cost: 0.34,
+                        ..HourlySourceUsage::default()
+                    },
+                ),
+            ]);
+        }
+        let first_hour = app.data.hourly[0].datetime;
+        let second_hour = app.data.hourly[1].datetime;
+        let draw = |app: &mut App| {
+            app.clear_click_areas();
+            render_lines(app, 140, 14).join("\n")
+        };
+        let click = |app: &mut App, index| {
+            let rect = app
+                .click_areas
+                .iter()
+                .filter(|area| matches!(area.action, ClickAction::HourlyRow(_)))
+                .nth(index)
+                .unwrap()
+                .rect;
+            app.handle_mouse_event(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        let key = |app: &mut App, code| {
+            app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+
+        draw(&mut app);
+        click(&mut app, 1);
+        assert_eq!(app.selected_index, 1);
+        assert_eq!(app.expanded_hour, None);
+        click(&mut app, 1);
+        assert_eq!(app.expanded_hour, Some(second_hour));
+        let expanded = draw(&mut app);
+        assert!(expanded.contains("789"), "{expanded}");
+        assert!(expanded.contains("0.34"), "{expanded}");
+
+        click(&mut app, 0);
+        assert_eq!(app.expanded_hour, Some(second_hour));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.expanded_hour, Some(first_hour));
+        assert_eq!(app.selected_index, 0);
+
+        key(&mut app, KeyCode::Tab);
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.current_tab, Tab::Hourly);
+        assert_eq!(app.expanded_hour, Some(first_hour));
+        assert_eq!(
+            app.get_hourly_rows()[app.selected_index].hour.datetime,
+            first_hour
+        );
+        key(&mut app, KeyCode::Char('d'));
+        assert_eq!(
+            app.get_hourly_rows()[app.selected_index].hour.datetime,
+            first_hour
+        );
+
+        let remaining = app.data.hourly[1].clone();
+        app.update_data(UsageData {
+            hourly: vec![remaining],
+            ..UsageData::default()
+        });
+        assert_eq!(app.expanded_hour, None);
+    }
+
+    #[test]
     fn cache_percentage_keeps_its_suffix_when_the_table_shrinks() {
         let mut app = make_app(200);
         app.settings.cache_metric = CacheMetric::HitRate;
@@ -493,11 +743,27 @@ mod tests {
         hour.turn_count = 0;
         hour.tokens.cache_read = 50;
 
-        for (width, expected) in [(200, "100.00%"), (85, "100.0%"), (80, "100.0%")] {
+        for width in [200, 85, 80] {
             app.terminal_width = width;
             let body = render_lines(&mut app, width, 10).join("\n");
-            assert!(body.contains(expected), "{width} columns\n{body}");
+            assert!(body.contains("100.00%"), "{width} columns\n{body}");
         }
+    }
+
+    #[test]
+    fn scrollbar_accounts_for_day_separators() {
+        let mut app = make_app(120);
+        let up = app.glyphs.scrollbar_up;
+        let top = render_lines(&mut app, 120, 8);
+        assert!(top[1].ends_with(up));
+        assert!(!top.join("\n").contains("22:00"));
+        app.scroll_offset = 2;
+        app.selected_index = 4;
+        let bottom = render_lines(&mut app, 120, 8);
+        assert!(bottom[1].ends_with(up));
+        assert!(bottom.join("\n").contains("22:00"));
+        app.scroll_offset = 0;
+        assert!(!render_lines(&mut app, 120, 12)[1].ends_with(up));
     }
 
     #[test]
@@ -547,6 +813,72 @@ mod tests {
     }
 
     #[test]
+    fn expanding_the_last_visible_hour_shows_its_first_source_across_a_day_boundary() {
+        use crate::tui::data::HourlySourceUsage;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = make_app(120);
+        app.data.hourly.remove(2); // Two hours on each side of the date boundary.
+        let parent = &mut app.data.hourly[2];
+        parent.source_breakdown.insert(
+            "claude".to_string(),
+            HourlySourceUsage {
+                cost: parent.cost,
+                ..HourlySourceUsage::default()
+            },
+        );
+        let date = parent.datetime;
+        let key = |app: &mut App, key| {
+            app.handle_key_event(KeyEvent::new(key, KeyModifiers::NONE));
+        };
+        render_lines(&mut app, 120, 7);
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_index, 2);
+        key(&mut app, KeyCode::Enter);
+        let lines = render_lines(&mut app, 120, 7);
+        assert_eq!(app.expanded_hour, Some(date));
+        assert_eq!(app.selected_index, 2);
+        assert!(lines.iter().any(|line| line.contains("23:00")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("  >") && line.contains("claude")));
+
+        // Only one data row fits here, so keep the selected parent visible.
+        assert!(render_lines(&mut app, 120, 4)
+            .iter()
+            .any(|line| line.contains("23:00")));
+    }
+
+    #[test]
+    fn reversing_hourly_sort_keeps_selection_and_fills_the_last_page() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = make_app(120);
+        let selected_hour = app.data.hourly[0].datetime;
+        render_lines(&mut app, 120, 20);
+        assert_eq!(app.max_visible_items, 5);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let body = render_lines(&mut app, 120, 20).join("\n");
+        assert_eq!(app.selected_index, 4);
+        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.max_visible_items, 5);
+        assert_eq!(
+            app.get_hourly_rows()[app.selected_index].hour.datetime,
+            selected_hour
+        );
+        for hour in ["22:00", "23:00", "12:00", "13:00", "14:00"] {
+            assert!(body.contains(hour), "{body}");
+        }
+
+        // The selected last row must also remain visible in a shorter window.
+        let body = render_lines(&mut app, 120, 6).join("\n");
+        assert!(body.contains("14:00"), "{body}");
+        assert!(app.max_visible_items > 1, "{body}");
+    }
+
+    #[test]
     fn window_never_overflows_height_and_reports_data_rows() {
         let mut app = make_app(120);
         // Tight height forces the line budget to bite (separators + data rows).
@@ -582,66 +914,30 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Which wide-layout columns carry a sort arrow, index-aligned with
-    /// `header_labels`. Read straight off the `sort_indicator` match in
-    /// `render_table`: `(0, _, _) => Date` always, then Tokens and Cost at
-    /// `(9, 10)` when the Turn column is present and at `(8, 9)` when it is not —
-    /// i.e. the Total and Cost columns, whichever indices they land on. Cost/1M
-    /// carries none.
-    fn sortable_flags(has_turn: bool) -> Vec<bool> {
-        // Hour, Source
-        let mut flags = vec![true, false];
-        if has_turn {
-            flags.push(false); // Turn
-        }
-        // Msgs, Input, Output, Cache R, Cache W, Cache✕
-        flags.extend([false; 6]);
-        // Total, Cost, Cost/1M
-        flags.extend([true, true, false]);
-        flags
-    }
-
-    /// No header label exceeds the `Constraint::Length` its own layout declares,
-    /// in any language.
-    ///
-    /// #1367 translated every header without re-checking the budgets these
-    /// layouts were solved against, and in `sessions.rs` that shipped Korean
-    /// `메시지` clipped to `메시` — a truncated word with no ellipsis, in the one
-    /// column whose job is saying how many messages a row has. Nothing here
-    /// overflows today; this test is what keeps it that way when the next
-    /// language or the next relabelling lands.
-    ///
-    /// Labels and widths both come from the renderer's own helpers, never
-    /// restated here: a test that keeps its own copy of either passes while the
-    /// renderer uses something else.
     #[test]
     fn no_header_overflows_its_budget_in_any_language() {
-        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
-            check_header_budgets(cache_metric);
-        }
-    }
-
-    fn check_header_budgets(cache_metric: CacheMetric) {
+        // The full layout with turns includes every possible header.
+        let (columns, _) = table_columns(u16::MAX, true);
         for lang in TuiLanguage::ALL {
             for group_by in &GROUPINGS {
-                for has_turn in [true, false] {
-                    assert_header_layout_fits(
-                        &format!("hourly/wide(turn={has_turn},group={group_by:?})"),
-                        lang,
-                        &header_labels(lang, cache_metric, group_by, false, false, has_turn),
-                        &header_widths(false, false, has_turn),
-                        &sortable_flags(has_turn),
-                    );
+                for metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+                    for column in &columns {
+                        let label = column.label(lang, metric, group_by);
+                        assert_header_fits(
+                            "hourly",
+                            label,
+                            lang,
+                            label,
+                            column.width(),
+                            column.sort_field().is_some(),
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// At and above the width its own `Length`s add up to, the wide layout gets
-    /// every cell it asked for, so every header must render in full — in every
-    /// language. Below that ratatui shrinks every column and clips English
-    /// headers too, which is the pre-existing #964-class over-ask this tab never
-    /// solved, not a localization defect.
+    /// Check the first width that fits the complete table and wider layouts.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
         for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
@@ -651,8 +947,8 @@ mod tests {
 
     fn check_rendered_headers(cache_metric: CacheMetric) {
         for has_turn in [true, false] {
-            let widths = header_widths(false, false, has_turn);
-            let needed = fixed_layout_width(&widths, 1).expect("wide layout is all Length");
+            let (columns, _) = table_columns(u16::MAX, has_turn);
+            let needed = required_width(&columns);
             // +2 for the block borders the table draws inside.
             for width in [needed + 2, needed + 22, 200] {
                 for lang in TuiLanguage::ALL {
@@ -661,7 +957,10 @@ mod tests {
                             &format!("hourly(width={width},turn={has_turn},group={group_by:?})"),
                             lang,
                             &header_for(lang, cache_metric, group_by, width, has_turn),
-                            &header_labels(lang, cache_metric, group_by, false, false, has_turn),
+                            &columns
+                                .iter()
+                                .map(|c| c.label(lang, cache_metric, group_by))
+                                .collect::<Vec<_>>(),
                         );
                     }
                 }

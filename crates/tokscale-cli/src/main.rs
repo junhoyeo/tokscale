@@ -7,6 +7,7 @@ mod commands;
 mod cursor;
 mod device;
 mod devin_cloud;
+mod factory_auth;
 mod factory_cloud;
 mod hindsight;
 mod paths;
@@ -20,7 +21,9 @@ mod warp;
 use crate::tui::client_ui;
 use crate::ui_glyphs::Glyphs;
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    parser::ValueSource, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -583,6 +586,12 @@ enum CursorSubcommand {
             help = "Overall sync timeout in seconds, 1-86400 (overrides cursor.syncTimeoutSeconds in settings.json and the default dynamic budget)"
         )]
         timeout: Option<u64>,
+        #[arg(
+            long = "billing-since",
+            value_name = "YYYY-MM-DD",
+            help = "Start or backfill Cursor Billing V2 from this UTC date; coverage is tracked separately from the incremental watermark"
+        )]
+        billing_since: Option<String>,
     },
     #[command(about = "Switch active Cursor account")]
     Switch {
@@ -622,6 +631,12 @@ enum CodexSubcommand {
     },
     #[command(about = "Show an opt-in Codex account-activity snapshot")]
     Activity {
+        #[arg(
+            long,
+            value_name = "UUID",
+            help = "Look up token usage for one Codex thread in the active workspace"
+        )]
+        thread: Option<uuid::Uuid>,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
@@ -823,10 +838,59 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
     }
 }
 
+impl Cli {
+    fn parse_with_filter_placement(mut matches: clap::ArgMatches) -> Result<Self> {
+        let explicit_group_by = matches.value_source("group_by") == Some(ValueSource::CommandLine);
+        let cli = Self::from_arg_matches_mut(&mut matches)?;
+        cli.validate_filter_placement(explicit_group_by)?;
+        Ok(cli)
+    }
+
+    fn validate_filter_placement(&self, explicit_group_by: bool) -> Result<()> {
+        // Only the bare command reads the root filters. Subcommands parse their own.
+        let Some(command) = &self.command else {
+            return Ok(());
+        };
+        let report_has_json_option = matches!(
+            command,
+            Commands::Models { .. }
+                | Commands::Monthly { .. }
+                | Commands::Hourly { .. }
+                | Commands::Sessions { .. }
+                | Commands::TimeMetrics { .. }
+        );
+
+        let misplaced: Vec<_> = [
+            (!self.clients.clients.is_empty(), "-c/--client"),
+            (self.date.today, "--today"),
+            (self.date.yesterday, "--yesterday"),
+            (self.date.week, "--week"),
+            (self.date.month, "--month"),
+            (self.date.since.is_some(), "--since"),
+            (self.date.until.is_some(), "--until"),
+            (self.date.year.is_some(), "--year"),
+            (self.json && report_has_json_option, "--json"),
+            (
+                explicit_group_by && matches!(command, Commands::Models { .. }),
+                "--group-by",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(set, flag)| set.then_some(flag))
+        .collect();
+        anyhow::ensure!(
+            misplaced.is_empty(),
+            "Move {} after the subcommand or remove unsupported options. These options would otherwise be ignored.",
+            misplaced.join(", ")
+        );
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     use std::io::IsTerminal;
 
-    let cli = Cli::parse();
+    let cli = Cli::parse_with_filter_placement(Cli::command().get_matches())?;
     if cli.debug {
         tokscale_core::enable_codex_usage_debug();
     }
@@ -1061,7 +1125,7 @@ fn main() -> Result<()> {
             importer,
         }) => {
             reject_unsupported_home_override(&cli.home, "import")?;
-            run_import_command(file, format, output, dry_run, submit, importer)
+            run_import_command(file, format, output, dry_run, submit, importer, cli.debug)
         }
         Some(Commands::Tui { clients, date }) => {
             // Argument validation first: an unsupported `--home` is actionable
@@ -1109,14 +1173,17 @@ fn main() -> Result<()> {
                 since,
                 until,
                 year,
-                dry_run,
-                SubmitMode::Interactive,
                 cursor_timeout,
+                SubmitRunOptions {
+                    dry_run,
+                    mode: SubmitMode::Interactive,
+                    debug: cli.debug,
+                },
             )
         }
         Some(Commands::Autosubmit { subcommand }) => {
             reject_unsupported_home_override(&cli.home, "autosubmit")?;
-            run_autosubmit_command(subcommand)
+            run_autosubmit_command(subcommand, cli.debug)
         }
         Some(Commands::Headless {
             source,
@@ -1412,6 +1479,7 @@ pub enum ClientFilter {
     DevinCloud,
     #[value(name = "factory-cloud")]
     FactoryCloud,
+    Codeaf,
     Synthetic,
 }
 
@@ -1488,6 +1556,7 @@ impl ClientFilter {
             Self::Empryo => "empryo",
             Self::DevinCloud => "devin-cloud",
             Self::FactoryCloud => "factory-cloud",
+            Self::Codeaf => "codeaf",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1567,6 +1636,7 @@ impl ClientFilter {
             Self::Empryo => Some(ClientId::Empryo),
             Self::DevinCloud => Some(ClientId::DevinCloud),
             Self::FactoryCloud => Some(ClientId::FactoryCloud),
+            Self::Codeaf => Some(ClientId::Codeaf),
             Self::Synthetic => None,
         }
     }
@@ -1642,6 +1712,7 @@ impl ClientFilter {
             ClientId::Empryo => Self::Empryo,
             ClientId::DevinCloud => Self::DevinCloud,
             ClientId::FactoryCloud => Self::FactoryCloud,
+            ClientId::Codeaf => Self::Codeaf,
         }
     }
 
@@ -2113,14 +2184,16 @@ fn auto_sync_devin_cloud_for_local_report(
 fn auto_sync_factory_cloud_for_local_report(
     home_dir: &Option<String>,
     clients: &Option<Vec<String>>,
-) {
+) -> Option<String> {
     if home_dir.is_some() || !client_filter_includes_source(clients, "factory-cloud") {
-        return;
+        return None;
     }
-    if let Some(warning) = factory_cloud::auto_sync_for_local_report() {
+    let preflight = factory_cloud::auto_sync_for_local_report();
+    if let Some(warning) = preflight.warning {
         use colored::Colorize;
         eprintln!("{}", warning.yellow());
     }
+    preflight.subscription_identity
 }
 
 fn auto_sync_cursor_before_tui(
@@ -2129,7 +2202,7 @@ fn auto_sync_cursor_before_tui(
 ) -> Result<()> {
     auto_sync_capy_for_local_report(home_dir, clients);
     auto_sync_devin_cloud_for_local_report(home_dir, clients);
-    auto_sync_factory_cloud_for_local_report(home_dir, clients);
+    let _ = auto_sync_factory_cloud_for_local_report(home_dir, clients);
     let had_cursor_cache = has_cursor_usage_cache_for_report(home_dir);
     let explicit_cursor_filter = client_filter_explicitly_requests_cursor(clients);
     let cursor_sync_result = auto_sync_cursor_for_local_report(home_dir, clients);
@@ -2545,6 +2618,7 @@ struct LocalReportContext {
     spinner: Option<LightSpinner>,
     cursor_sync_result: Option<cursor::SyncCursorResult>,
     cursor_setup_warnings: Vec<String>,
+    factory_subscription_identity: Option<String>,
     use_env_roots: bool,
     start: std::time::Instant,
 }
@@ -2563,7 +2637,8 @@ impl LocalReportContext {
         let cursor_sync_result = auto_sync_cursor_for_local_report(&home_dir, &clients);
         auto_sync_capy_for_local_report(&home_dir, &clients);
         auto_sync_devin_cloud_for_local_report(&home_dir, &clients);
-        auto_sync_factory_cloud_for_local_report(&home_dir, &clients);
+        let factory_subscription_identity =
+            auto_sync_factory_cloud_for_local_report(&home_dir, &clients);
         let cursor_setup_warnings = setup_warnings_for_report(&home_dir, &clients);
         let use_env_roots = use_env_roots(&home_dir);
 
@@ -2580,6 +2655,7 @@ impl LocalReportContext {
             spinner,
             cursor_sync_result,
             cursor_setup_warnings,
+            factory_subscription_identity,
             use_env_roots,
             start: std::time::Instant::now(),
         }
@@ -2602,28 +2678,29 @@ impl LocalReportContext {
         }
     }
 
-    fn report_options(&self, group_by: tokscale_core::GroupBy) -> tokscale_core::ReportOptions {
-        self.report_options_with_rollup(group_by, tokscale_core::WorktreeRollup::default())
+    fn report(&self) -> tokscale_core::ScopedLocalReport<'_> {
+        self.model_grouped_report(Default::default(), Default::default())
     }
 
-    /// `report_options` for the one report that can fold worktrees. Kept separate
-    /// so the other callers are not made to pass a rollup they never vary.
-    fn report_options_with_rollup(
+    fn model_grouped_report(
         &self,
         group_by: tokscale_core::GroupBy,
         worktree_rollup: tokscale_core::WorktreeRollup,
-    ) -> tokscale_core::ReportOptions {
-        tokscale_core::ReportOptions {
-            home_dir: self.home_dir.clone(),
-            use_env_roots: self.use_env_roots,
-            clients: self.clients.clone(),
-            since: self.since.clone(),
-            until: self.until.clone(),
-            year: self.year.clone(),
-            group_by,
-            worktree_rollup,
-            scanner_settings: self.scanner_settings.clone(),
-        }
+    ) -> tokscale_core::ScopedLocalReport<'_> {
+        tokscale_core::ScopedLocalReport::new(
+            tokscale_core::ReportOptions {
+                home_dir: self.home_dir.clone(),
+                use_env_roots: self.use_env_roots,
+                clients: self.clients.clone(),
+                since: self.since.clone(),
+                until: self.until.clone(),
+                year: self.year.clone(),
+                group_by,
+                worktree_rollup,
+                scanner_settings: self.scanner_settings.clone(),
+            },
+            self.factory_subscription_identity.as_deref(),
+        )
     }
 }
 
@@ -2650,7 +2727,7 @@ fn run_models_report(
     hide_zero: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_model_report_v2, GroupBy};
+    use tokscale_core::GroupBy;
 
     let mut context = LocalReportContext::new(
         home_dir,
@@ -2660,12 +2737,11 @@ fn run_models_report(
     );
     let rt = Runtime::new()?;
     let report = rt
-        .block_on(async {
-            get_model_report_v2(
-                context.report_options_with_rollup(group_by.clone(), worktree_rollup),
-            )
-            .await
-        })
+        .block_on(
+            context
+                .model_grouped_report(group_by.clone(), worktree_rollup)
+                .models(),
+        )
         .map_err(|e| anyhow::anyhow!(e))?;
     let tokscale_core::ModelReportV2 {
         mut report,
@@ -2731,6 +2807,8 @@ fn run_models_report(
             machine: Option<String>,
             model: String,
             provider: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            codex_ollama_tokens: Option<i64>,
             input: i64,
             output: i64,
             cache_read: i64,
@@ -2750,6 +2828,7 @@ fn run_models_report(
             total_output: i64,
             total_cache_read: i64,
             total_cache_write: i64,
+            total_reasoning: i64,
             total_messages: i32,
             total_cost: f64,
             processing_time_ms: u32,
@@ -2762,6 +2841,10 @@ fn run_models_report(
             diagnostics: Vec<client_diagnostics::ClientDiagnostic>,
         }
 
+        let total_reasoning = report
+            .entries
+            .iter()
+            .fold(0_i64, |total, entry| total.saturating_add(entry.reasoning));
         let output = ModelReportJson {
             group_by: group_by.to_string(),
             entries: report
@@ -2796,6 +2879,7 @@ fn run_models_report(
                     merged_clients: e.merged_clients,
                     model: e.model,
                     provider: e.provider,
+                    codex_ollama_tokens: e.codex_ollama_tokens,
                     input: e.input,
                     output: e.output,
                     cache_read: e.cache_read,
@@ -2810,6 +2894,7 @@ fn run_models_report(
             total_output: report.total_output,
             total_cache_read: report.total_cache_read,
             total_cache_write: report.total_cache_write,
+            total_reasoning,
             total_messages: report.total_messages,
             total_cost: report.total_cost,
             processing_time_ms: report.processing_time_ms,
@@ -2836,7 +2921,7 @@ fn run_models_report(
         }
 
         emit_cursor_setup_warnings(&context.cursor_setup_warnings);
-        let total_performance = aggregate_model_report_performance(&report.entries);
+        let (total_all, total_performance) = aggregate_model_report(&report.entries);
         let term_width = crossterm::terminal::size()
             .map(|(w, _)| w as usize)
             .unwrap_or(120);
@@ -2891,12 +2976,7 @@ fn run_models_report(
                             .map(capitalize_client)
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total_tokens = model_entry_total_tokens(entry);
                         table.add_row(vec![
                             Cell::new(capitalized_clients),
                             Cell::new(crate::tui::ui::widgets::get_provider_display_name(
@@ -2917,12 +2997,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_tokens = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -2941,7 +3015,7 @@ fn run_models_report(
                         Cell::new(format_currency(report.total_cost))
                             .fg(Color::Yellow)
                             .set_alignment(CellAlignment::Right),
-                        Cell::new(format_cost_per_million(report.total_cost, total_tokens))
+                        Cell::new(format_cost_per_million(report.total_cost, total_all))
                             .fg(Color::Yellow)
                             .set_alignment(CellAlignment::Right),
                     ]);
@@ -2959,12 +3033,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total_tokens = model_entry_total_tokens(entry);
                         table.add_row(vec![
                             Cell::new(capitalize_client(&entry.client)),
                             Cell::new(crate::tui::ui::widgets::get_provider_display_name(
@@ -2985,12 +3054,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_tokens = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3009,7 +3072,7 @@ fn run_models_report(
                         Cell::new(format_currency(report.total_cost))
                             .fg(Color::Yellow)
                             .set_alignment(CellAlignment::Right),
-                        Cell::new(format_cost_per_million(report.total_cost, total_tokens))
+                        Cell::new(format_cost_per_million(report.total_cost, total_all))
                             .fg(Color::Yellow)
                             .set_alignment(CellAlignment::Right),
                     ]);
@@ -3029,12 +3092,7 @@ fn run_models_report(
                     table.set_header(header);
 
                     for entry in &report.entries {
-                        let total_tokens = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total_tokens = model_entry_total_tokens(entry);
                         let session_label = entry
                             .session_id
                             .clone()
@@ -3054,12 +3112,6 @@ fn run_models_report(
                         table.add_row(row);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     let mut total_row = Vec::with_capacity(6);
                     if show_client {
                         total_row.push(
@@ -3139,12 +3191,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total = model_entry_total_tokens(entry);
 
                         let clients_str = entry.merged_clients.as_deref().unwrap_or(&entry.client);
                         let capitalized_clients = clients_str
@@ -3178,12 +3225,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3235,12 +3276,7 @@ fn run_models_report(
                     table.set_header(header);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total = model_entry_total_tokens(entry);
                         let session_label = entry
                             .session_id
                             .clone()
@@ -3270,12 +3306,6 @@ fn run_models_report(
                         table.add_row(row);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     let mut total_row: Vec<Cell> = Vec::with_capacity(9);
                     total_row.push(
                         Cell::new("Total")
@@ -3330,12 +3360,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total = model_entry_total_tokens(entry);
 
                         table.add_row(vec![
                             Cell::new(capitalize_client(&entry.client)),
@@ -3364,12 +3389,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3419,12 +3438,7 @@ fn run_models_report(
                     ]);
 
                     for entry in &report.entries {
-                        let total = saturating_token_total(
-                            entry.input,
-                            entry.output,
-                            entry.cache_read,
-                            entry.cache_write,
-                        );
+                        let total = model_entry_total_tokens(entry);
                         let clients_str = entry.merged_clients.as_deref().unwrap_or(&entry.client);
                         let capitalized_clients = clients_str
                             .split(", ")
@@ -3457,12 +3471,6 @@ fn run_models_report(
                         ]);
                     }
 
-                    let total_all = saturating_token_total(
-                        report.total_input,
-                        report.total_output,
-                        report.total_cache_read,
-                        report.total_cache_write,
-                    );
                     table.add_row(vec![
                         Cell::new("Total")
                             .fg(Color::Yellow)
@@ -3508,16 +3516,10 @@ fn run_models_report(
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
-        let total_tokens = saturating_token_total(
-            report.total_input,
-            report.total_output,
-            report.total_cache_read,
-            report.total_cache_write,
-        );
         println!(
             "\x1b[90m\n  Total: {} messages, {} tokens, \x1b[32m{}\x1b[90m\x1b[0m",
             format_tokens_with_commas(report.total_messages as i64),
-            format_tokens_with_commas(total_tokens),
+            format_tokens_with_commas(total_all),
             format_currency(report.total_cost)
         );
 
@@ -3557,7 +3559,6 @@ fn run_monthly_report(
     hide_zero: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_monthly_report_v2, GroupBy};
 
     let mut context = LocalReportContext::new(
         home_dir,
@@ -3567,7 +3568,7 @@ fn run_monthly_report(
     );
     let rt = Runtime::new()?;
     let report = rt
-        .block_on(async { get_monthly_report_v2(context.report_options(GroupBy::default())).await })
+        .block_on(context.report().monthly())
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut report = report;
     let total_messages: i64 = report
@@ -3907,7 +3908,6 @@ fn run_hourly_report(
     hide_zero: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_hourly_report, GroupBy};
 
     let mut context = LocalReportContext::new(
         home_dir,
@@ -3917,7 +3917,7 @@ fn run_hourly_report(
     );
     let rt = Runtime::new()?;
     let report = rt
-        .block_on(async { get_hourly_report(context.report_options(GroupBy::default())).await })
+        .block_on(context.report().hourly())
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut report = report;
     if hide_zero {
@@ -3953,6 +3953,7 @@ fn run_hourly_report(
             output: i64,
             cache_read: i64,
             cache_write: i64,
+            reasoning: i64,
             message_count: i32,
             turn_count: i32,
             cost: f64,
@@ -3980,6 +3981,7 @@ fn run_hourly_report(
                     output: e.output,
                     cache_read: e.cache_read,
                     cache_write: e.cache_write,
+                    reasoning: e.reasoning,
                     message_count: e.message_count,
                     turn_count: e.turn_count,
                     cost: e.cost,
@@ -4010,6 +4012,17 @@ fn run_hourly_report(
         table.set_content_arrangement(arrangement);
         table.enforce_styling();
 
+        let cost_per_million = |entry: &tokscale_core::HourlyUsage| {
+            let total = saturating_token_total(
+                entry.input,
+                entry.output,
+                entry.cache_read,
+                entry.cache_write,
+            )
+            .saturating_add(entry.reasoning);
+            format_cost_per_million(entry.cost, total)
+        };
+
         if compact {
             table.set_header(vec![
                 Cell::new("Hour").fg(Color::Cyan),
@@ -4034,12 +4047,6 @@ fn run_hourly_report(
                 } else {
                     "—".to_string()
                 };
-                let total_tokens = saturating_token_total(
-                    entry.input,
-                    entry.output,
-                    entry.cache_read,
-                    entry.cache_write,
-                );
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
                     Cell::new(&clients_col),
@@ -4052,8 +4059,7 @@ fn run_hourly_report(
                     Cell::new(format_currency(entry.cost))
                         .fg(Color::Green)
                         .set_alignment(CellAlignment::Right),
-                    Cell::new(format_cost_per_million(entry.cost, total_tokens))
-                        .set_alignment(CellAlignment::Right),
+                    Cell::new(cost_per_million(entry)).set_alignment(CellAlignment::Right),
                 ]);
             }
         } else {
@@ -4067,6 +4073,7 @@ fn run_hourly_report(
                 Cell::new("Output").fg(Color::Cyan),
                 Cell::new("Cache R").fg(Color::Cyan),
                 Cell::new("Cache W").fg(Color::Cyan),
+                Cell::new("Reasoning").fg(Color::Cyan),
                 Cell::new("Cache×").fg(Color::Cyan),
                 Cell::new("Cost").fg(Color::Cyan),
                 Cell::new("Cost/1M").fg(Color::Cyan),
@@ -4112,13 +4119,6 @@ fn run_hourly_report(
                     "—".to_string()
                 };
 
-                let total_tokens = saturating_token_total(
-                    entry.input,
-                    entry.output,
-                    entry.cache_read,
-                    entry.cache_write,
-                );
-
                 table.add_row(vec![
                     Cell::new(&entry.hour).fg(Color::White),
                     Cell::new(&clients_col),
@@ -4133,14 +4133,15 @@ fn run_hourly_report(
                         .set_alignment(CellAlignment::Right),
                     Cell::new(format_tokens_with_commas(entry.cache_write))
                         .set_alignment(CellAlignment::Right),
+                    Cell::new(format_tokens_with_commas(entry.reasoning))
+                        .set_alignment(CellAlignment::Right),
                     Cell::new(&cache_hit)
                         .fg(Color::Cyan)
                         .set_alignment(CellAlignment::Right),
                     Cell::new(format_currency(entry.cost))
                         .fg(Color::Green)
                         .set_alignment(CellAlignment::Right),
-                    Cell::new(format_cost_per_million(entry.cost, total_tokens))
-                        .set_alignment(CellAlignment::Right),
+                    Cell::new(cost_per_million(entry)).set_alignment(CellAlignment::Right),
                 ]);
             }
         }
@@ -4309,13 +4310,15 @@ fn run_pricing_lookup(
             )
         });
         let messages = Runtime::new()?
-            .block_on(tokscale_core::parse_local_unified_messages_with_pricing(
-                tokscale_core::LocalParseOptions {
-                    use_env_roots: true,
-                    ..Default::default()
-                },
-                Some(&svc),
-            ))
+            .block_on(
+                tokscale_core::parse_local_unified_messages_for_pricing_diagnostics(
+                    tokscale_core::LocalParseOptions {
+                        use_env_roots: true,
+                        ..Default::default()
+                    },
+                    Some(&svc),
+                ),
+            )
             .map_err(anyhow::Error::msg)?;
         let explanations: Vec<_> = messages
             .iter()
@@ -4867,11 +4870,13 @@ fn model_entry_total_tokens(entry: &tokscale_core::ModelUsage) -> i64 {
         .saturating_add(entry.reasoning.max(0))
 }
 
-fn aggregate_model_report_performance(
+fn aggregate_model_report(
     entries: &[tokscale_core::ModelUsage],
-) -> tokscale_core::ModelPerformance {
+) -> (i64, tokscale_core::ModelPerformance) {
+    let mut total_tokens = 0i64;
     let mut performance = tokscale_core::ModelPerformance::default();
     for entry in entries {
+        total_tokens = total_tokens.saturating_add(model_entry_total_tokens(entry));
         performance.total_duration_ms = performance
             .total_duration_ms
             .saturating_add(entry.performance.total_duration_ms);
@@ -4882,15 +4887,8 @@ fn aggregate_model_report_performance(
             .sample_count
             .saturating_add(entry.performance.sample_count);
     }
-    // saturating fold: model_entry_total_tokens already saturates per entry,
-    // but two saturated (i64::MAX) entries folded with plain `.sum()` can
-    // still overflow the cross-entry total.
-    let total_tokens = entries
-        .iter()
-        .map(model_entry_total_tokens)
-        .fold(0i64, i64::saturating_add);
     performance.finalize(total_tokens);
-    performance
+    (total_tokens, performance)
 }
 
 /// Format a URL as an OSC 8 clickable hyperlink for supported terminals.
@@ -4956,8 +4954,9 @@ fn capitalize_client(client: &str) -> String {
 
 fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
     use tokscale_core::{
-        built_in_extra_scan_paths_for, extra_scan_paths_for, parse_local_clients,
-        sessions::codex::CODEX_HEADLESS_AGENT, ClientId, LocalParseOptions,
+        built_in_extra_scan_paths_for, extra_scan_paths_for,
+        parse_local_clients_with_codex_rollouts, sessions::codex::CODEX_HEADLESS_AGENT, ClientId,
+        LocalParseOptions,
     };
 
     let explicit_home_dir = home_dir;
@@ -4969,7 +4968,7 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
     let home_dir_str = home_dir.to_string_lossy().to_string();
 
-    let parsed = parse_local_clients(LocalParseOptions {
+    let options = LocalParseOptions {
         home_dir: Some(home_dir_str.clone()),
         use_env_roots,
         clients: Some(
@@ -4982,8 +4981,10 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         until: None,
         year: None,
         scanner_settings: scanner_settings.clone(),
-    })
-    .map_err(|e| anyhow::anyhow!(e))?;
+    };
+    let mut rollout_ids = std::collections::HashSet::new();
+    let parsed = parse_local_clients_with_codex_rollouts(options, Some(&mut rollout_ids))
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     let headless_roots =
         tokscale_core::scanner::headless_roots_with_env_strategy(&home_dir_str, use_env_roots);
@@ -5009,6 +5010,8 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
         extra_paths: Vec<ExtraPath>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         diagnostics: Vec<client_diagnostics::ClientDiagnostic>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        codex_thread_index: Option<client_diagnostics::ThreadIndexCoverage>,
     }
 
     #[derive(serde::Serialize)]
@@ -5084,17 +5087,35 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     exists: roots[1].exists(),
                 });
             }
+            if client == ClientId::OpenCode {
+                for db_path in tokscale_core::scanner::discover_all_opencode_dbs(
+                    &home_dir_str,
+                    use_env_roots,
+                    &scanner_settings.opencode_db_paths,
+                ) {
+                    let path_str = db_path.to_string_lossy().to_string();
+                    if path_str != sessions_path
+                        && !additional_paths.iter().any(|p| p.path == path_str)
+                    {
+                        additional_paths.push(AdditionalPath {
+                            path: path_str,
+                            exists: db_path.exists(),
+                        });
+                    }
+                }
+            }
             if client == ClientId::Copilot {
-                let session_state = home_dir.join(".copilot/session-state");
-                additional_paths.push(AdditionalPath {
-                    path: session_state.to_string_lossy().to_string(),
-                    exists: session_state.exists(),
-                });
-                let session_store = home_dir.join(".copilot/session-store.db");
-                additional_paths.push(AdditionalPath {
-                    path: session_store.to_string_lossy().to_string(),
-                    exists: session_store.exists(),
-                });
+                let copilot_home = client
+                    .data()
+                    .root
+                    .resolve_with_env_strategy(&home_dir_str, use_env_roots);
+                for relative in ["session-state", "session-store.db", "data.db"] {
+                    let path = Path::new(&copilot_home).join(relative);
+                    additional_paths.push(AdditionalPath {
+                        path: path.to_string_lossy().into_owned(),
+                        exists: path.exists(),
+                    });
+                }
             }
             if client == ClientId::Zcode {
                 let path = home_dir.join(".zcode/cli/db/db.sqlite");
@@ -5102,6 +5123,53 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     path: path.to_string_lossy().to_string(),
                     exists: path.exists(),
                 });
+            }
+            if client == ClientId::Grok {
+                let canonical_or_self =
+                    |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let mut seen_grok_paths = std::collections::HashSet::new();
+                seen_grok_paths.insert(canonical_or_self(Path::new(&sessions_path)));
+                if let Some(grok_home) = Path::new(&sessions_path).parent() {
+                    let agent_host_sessions = grok_home.join("agent-host").join("sessions");
+                    seen_grok_paths.insert(canonical_or_self(&agent_host_sessions));
+                    additional_paths.push(AdditionalPath {
+                        path: agent_host_sessions.to_string_lossy().to_string(),
+                        exists: agent_host_sessions.is_dir(),
+                    });
+                }
+                let extra_grok_roots: Vec<std::path::PathBuf> = settings_extra_dirs
+                    .iter()
+                    .filter(|(c, _)| *c == ClientId::Grok)
+                    .map(|(_, path)| path.clone())
+                    .chain(
+                        extra_dirs
+                            .iter()
+                            .filter(|(c, _)| *c == ClientId::Grok)
+                            .map(|(_, path)| std::path::PathBuf::from(path)),
+                    )
+                    .collect();
+                for root in &extra_grok_roots {
+                    seen_grok_paths.insert(canonical_or_self(root));
+                }
+                for root in &extra_grok_roots {
+                    let grok_home = tokscale_core::scanner::grok_home_from_scan_root(root);
+                    let candidate = grok_home.join("agent-host").join("sessions");
+                    if !candidate.is_dir() {
+                        continue;
+                    }
+                    let canonical_candidate = canonical_or_self(&candidate);
+                    if !tokscale_core::scanner::grok_extra_root_scans_agent_host_sessions(
+                        root, &grok_home,
+                    ) {
+                        continue;
+                    }
+                    if seen_grok_paths.insert(canonical_candidate) {
+                        additional_paths.push(AdditionalPath {
+                            path: candidate.to_string_lossy().to_string(),
+                            exists: true,
+                        });
+                    }
+                }
             }
             if client == ClientId::OpenClaw {
                 // Current OpenClaw keeps live transcripts in per-agent
@@ -5163,6 +5231,14 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                             exists: candidate.exists(),
                         });
                     }
+                }
+            }
+            if client == ClientId::Pi {
+                for root in tokscale_core::scanner::pi_roam_roots(&home_dir_str, use_env_roots) {
+                    additional_paths.push(AdditionalPath {
+                        path: root.to_string_lossy().into_owned(),
+                        exists: true,
+                    });
                 }
             }
             if client == ClientId::DevinDesktop {
@@ -5270,17 +5346,25 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     }),
             );
 
-            let diagnostics =
-                client_diagnostics::diagnostics_for_clients_row(client, &home_dir, use_env_roots);
+            let message_count = parsed.counts.get(client);
+            let diagnostics = client_diagnostics::diagnostics_for_clients_row(
+                client,
+                &home_dir,
+                use_env_roots,
+                message_count,
+            );
 
             ClientRow {
                 client: client.as_str().to_string(),
                 label,
+                codex_thread_index: (client == ClientId::Codex).then(|| {
+                    client_diagnostics::codex_thread_index(&home_dir, use_env_roots, &rollout_ids)
+                }),
                 sessions_path,
                 sessions_path_exists,
                 additional_paths,
                 legacy_paths,
-                message_count: parsed.counts.get(client),
+                message_count,
                 headless_supported,
                 headless_paths,
                 headless_message_count,
@@ -5425,6 +5509,9 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                 );
             }
 
+            if let Some(coverage) = row.codex_thread_index {
+                println!("  {}", coverage.to_string().bright_black());
+            }
             for diagnostic in &row.diagnostics {
                 println!(
                     "  {}",
@@ -5616,7 +5703,9 @@ struct TsTimeMetrics {
 }
 
 const SUBMISSION_PARSER_VERSION: u32 = 1;
-const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 2;
+// v3 removes proved reasoning/output overlap from native Copilot CLI records.
+// The receiver applies a matching recount only when switching a v2 device.
+const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 3;
 // Amp v2 moves existing exported messages from synthesized creation-time dates
 // to the server-provided usage timestamp. The receiver replaces the complete
 // Amp daily layout at this generation, preserving lifetime totals.
@@ -6071,7 +6160,13 @@ fn submit_scan_scope(
     let full_history_clients: Vec<String> = if full_history {
         clients
             .iter()
-            .filter(|client| client.as_str() != "amp" || amp_full_history_safe)
+            .filter(|client| match client.as_str() {
+                "amp" => amp_full_history_safe,
+                // Subscription is scoped to the active Droid session and
+                // refreshed only over a rolling window, even with --full.
+                "factory-cloud" => false,
+                _ => true,
+            })
             .cloned()
             .collect()
     } else {
@@ -6478,7 +6573,6 @@ fn run_time_metrics_report(
     no_spinner: bool,
 ) -> Result<()> {
     use tokio::runtime::Runtime;
-    use tokscale_core::{get_time_metrics_report, GroupBy};
 
     let mut context = LocalReportContext::new(
         home_dir,
@@ -6488,9 +6582,7 @@ fn run_time_metrics_report(
     );
     let rt = Runtime::new()?;
     let report = rt
-        .block_on(async {
-            get_time_metrics_report(context.report_options(GroupBy::default())).await
-        })
+        .block_on(context.report().time_metrics())
         .map_err(|e| anyhow::anyhow!(e))?;
 
     context.stop_spinner();
@@ -6602,6 +6694,7 @@ fn run_sessions_report(
 ) -> Result<()> {
     use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
 
+    let factory_session = auto_sync_factory_cloud_for_local_report(home_dir, &clients);
     let (since, until) = build_date_filter(date, home_dir);
     let sources = clients.unwrap_or_else(|| {
         ClientFilter::default_set()
@@ -6613,7 +6706,7 @@ fn run_sessions_report(
     let started = std::time::Instant::now();
     let data = DataLoader::with_filters(None, since, until, date.year.clone())
         .with_projects_enabled(true)
-        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY)?;
+        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY, factory_session.as_deref())?;
 
     let projects: std::collections::HashMap<_, _> = data
         .projects
@@ -6691,7 +6784,6 @@ fn run_graph_command(
     no_spinner: bool,
 ) -> Result<()> {
     use colored::Colorize;
-    use tokscale_core::{generate_local_graph_report_v2, GroupBy};
 
     let show_progress = output.is_some() && !no_spinner;
     let mut context = LocalReportContext::new(home_dir, clients, date, None);
@@ -6706,9 +6798,7 @@ fn run_graph_command(
     }
     let rt = tokio::runtime::Runtime::new()?;
     let graph_result = rt
-        .block_on(async {
-            generate_local_graph_report_v2(context.report_options(GroupBy::default())).await
-        })
+        .block_on(context.report().graph())
         .map_err(|e| anyhow::anyhow!(e))?;
     emit_cursor_sync_warning(
         context.cursor_sync_result.as_ref(),
@@ -6791,6 +6881,7 @@ fn run_import_command(
     dry_run: bool,
     submit: bool,
     importer: Option<String>,
+    debug: bool,
 ) -> Result<()> {
     use colored::Colorize;
 
@@ -7049,7 +7140,7 @@ fn run_import_command(
             eprintln!("{}", "\n  Dry run - not submitting.\n".yellow());
             return Ok(());
         }
-        return submit_imported_graph(&payload);
+        return submit_imported_graph(&payload, debug);
     }
 
     if dry_run {
@@ -7099,7 +7190,7 @@ fn run_import_command(
 /// by, this machine's scanned device; that is why the caller first drops what
 /// this machine's scan covers. No scan scope, so it never establishes or
 /// advances a parser high-water.
-fn submit_imported_graph(payload: &TsTokenContributionData) -> Result<()> {
+fn submit_imported_graph(payload: &TsTokenContributionData, debug: bool) -> Result<()> {
     use colored::Colorize;
 
     let auth_token = auth::resolve_api_token().ok_or_else(|| {
@@ -7107,11 +7198,19 @@ fn submit_imported_graph(payload: &TsTokenContributionData) -> Result<()> {
     })?;
     eprintln!("{}", "\n  Submitting as imported history...".bright_black());
     let rt = tokio::runtime::Runtime::new()?;
-    post_submission(&rt, &auth_token, payload, SubmitMode::Interactive)
+    post_submission(
+        &rt,
+        &auth_token,
+        payload,
+        SubmitMode::Interactive,
+        || true,
+        debug,
+    )
+    .map(|_| ())
 }
 
-/// Drop the (date, client) rows of an imported graph that this machine's own
-/// scan also reports, and return them. A device-less backfill is summed with
+/// Drop the rows of an imported graph that this machine's own scan also
+/// reports for the same date, client, and (for Factory Cloud) usage lane. A device-less backfill is summed with
 /// the scanned device, so an export of history that is still on disk (the
 /// usual `ccusage` case) would otherwise be counted twice. History submitted
 /// earlier whose files are gone can't be seen from here — including the days
@@ -7121,10 +7220,12 @@ fn drop_locally_scanned_usage(
     graph: &mut tokscale_core::GraphResultV2,
     imported_clients: &[String],
 ) -> Result<Vec<(String, String)>> {
-    use tokscale_core::{generate_source_graph_report_v2, GroupBy, ReportOptions};
+    use tokscale_core::{
+        generate_source_graph_report_v2_with_factory_session, GroupBy, ReportOptions,
+    };
 
-    // This scan only feeds overlap detection, which reads (date, client)
-    // identities and non-zero token flags — never costs — so the lenient local
+    // This scan only feeds overlap detection, which reads source identities
+    // and positive token flags — never costs — so the lenient local
     // report (optional pricing) is the right generator: a cold pricing cache
     // must not abort the whole import over a scan whose costs nobody reads.
     // The imported costs come from the export itself.
@@ -7133,20 +7234,29 @@ fn drop_locally_scanned_usage(
     // "does `tokscale submit` already report this row?", and submission reads
     // source messages alone. The local recovery overlay is never submitted, so
     // counting it as coverage would drop an imported row that nothing else ever
-    // uploads (#1364).
+    // uploads (#1364). Read Factory's current scope without syncing it or
+    // refreshing credentials; a cached sidecar alone is not overlap evidence.
+    let factory_session = imported_clients
+        .iter()
+        .any(|client| client == tokscale_core::sessions::factory_cloud::CLIENT_ID)
+        .then(factory_cloud::verified_local_subscription_identity)
+        .flatten();
     let rt = tokio::runtime::Runtime::new()?;
     let local = rt
-        .block_on(generate_source_graph_report_v2(ReportOptions {
-            home_dir: None,
-            use_env_roots: true,
-            clients: Some(imported_clients.to_vec()),
-            since: Some(graph.meta.date_range_start.clone()),
-            until: Some(graph.meta.date_range_end.clone()),
-            year: None,
-            group_by: GroupBy::default(),
-            worktree_rollup: tokscale_core::WorktreeRollup::default(),
-            scanner_settings: tui::settings::load_scanner_settings(),
-        }))
+        .block_on(generate_source_graph_report_v2_with_factory_session(
+            ReportOptions {
+                home_dir: None,
+                use_env_roots: true,
+                clients: Some(imported_clients.to_vec()),
+                since: Some(graph.meta.date_range_start.clone()),
+                until: Some(graph.meta.date_range_end.clone()),
+                year: None,
+                group_by: GroupBy::default(),
+                worktree_rollup: tokscale_core::WorktreeRollup::default(),
+                scanner_settings: tui::settings::load_scanner_settings(),
+            },
+            factory_session.as_deref(),
+        ))
         .map_err(|e| anyhow::anyhow!(e))?;
     Ok(drop_overlapping_rows(graph, &local))
 }
@@ -7155,14 +7265,25 @@ fn drop_overlapping_rows(
     graph: &mut tokscale_core::GraphResultV2,
     local: &tokscale_core::GraphResultV2,
 ) -> Vec<(String, String)> {
-    let scanned: std::collections::HashSet<(&str, &str)> = local
+    fn is_factory_subscription(c: &tokscale_core::ClientContributionV2) -> bool {
+        use tokscale_core::sessions::factory_cloud::{CLIENT_ID, SUBSCRIPTION_MODEL};
+        c.client == CLIENT_ID && c.model_id == SUBSCRIPTION_MODEL
+    }
+
+    let scanned: std::collections::HashSet<_> = local
         .contributions
         .iter()
         .flat_map(|day| {
             day.clients
                 .iter()
                 .filter(|c| c.tokens.total() > 0)
-                .map(move |c| (day.date.as_str(), c.client.as_str()))
+                .map(move |c| {
+                    (
+                        day.date.as_str(),
+                        c.client.as_str(),
+                        is_factory_subscription(c),
+                    )
+                })
         })
         .collect();
 
@@ -7170,7 +7291,11 @@ fn drop_overlapping_rows(
     for day in graph.contributions.iter_mut() {
         let before = day.clients.len();
         day.clients.retain(|c| {
-            let overlaps = scanned.contains(&(day.date.as_str(), c.client.as_str()));
+            let overlaps = scanned.contains(&(
+                day.date.as_str(),
+                c.client.as_str(),
+                is_factory_subscription(c),
+            ));
             if overlaps
                 && !dropped
                     .iter()
@@ -7613,7 +7738,10 @@ enum SubmitMode {
     Autosubmit,
 }
 
-fn run_autosubmit_command(subcommand: commands::autosubmit::AutosubmitSubcommand) -> Result<()> {
+fn run_autosubmit_command(
+    subcommand: commands::autosubmit::AutosubmitSubcommand,
+    debug: bool,
+) -> Result<()> {
     use commands::autosubmit::{AutosubmitRunDecision, AutosubmitSubcommand};
 
     match subcommand {
@@ -7649,9 +7777,12 @@ fn run_autosubmit_command(subcommand: commands::autosubmit::AutosubmitSubcommand
                 since,
                 until,
                 year,
-                false,
-                SubmitMode::Autosubmit,
                 None,
+                SubmitRunOptions {
+                    dry_run: false,
+                    mode: SubmitMode::Autosubmit,
+                    debug,
+                },
             ) {
                 Ok(()) => {
                     commands::autosubmit::record_run_success(now_ms)?;
@@ -7667,20 +7798,48 @@ fn run_autosubmit_command(subcommand: commands::autosubmit::AutosubmitSubcommand
     }
 }
 
+/// Keep the operation's original Factory authority only while it still
+/// matches the canonical local session. Once revoked, this invocation must
+/// never pick up a replacement or try to re-authorize subscription rows.
+fn recheck_factory_submission_scope(
+    captured: &mut Option<String>,
+    resolve_current: impl FnOnce() -> Option<String>,
+) -> bool {
+    if let Some(identity) = captured.as_deref() {
+        if resolve_current().as_deref() != Some(identity) {
+            *captured = None;
+            return false;
+        }
+    }
+    true
+}
+
+struct SubmitRunOptions {
+    dry_run: bool,
+    mode: SubmitMode,
+    debug: bool,
+}
+
 fn run_submit_command(
     clients: Option<Vec<String>>,
     since: Option<String>,
     until: Option<String>,
     year: Option<String>,
-    dry_run: bool,
-    mode: SubmitMode,
     cursor_timeout: Option<std::time::Duration>,
+    options: SubmitRunOptions,
 ) -> Result<()> {
     use colored::Colorize;
     use std::io::IsTerminal;
     use tokio::runtime::Runtime;
-    use tokscale_core::{generate_submission_graph_v2, GroupBy, ReportOptions};
+    use tokscale_core::{
+        generate_submission_graph_v2_with_factory_session, GroupBy, ReportOptions,
+    };
 
+    let SubmitRunOptions {
+        dry_run,
+        mode,
+        debug,
+    } = options;
     let auth_token = match auth::resolve_api_token() {
         Some(token) => token,
         None => {
@@ -7785,31 +7944,6 @@ fn run_submit_command(
             );
         }
     }
-    let include_factory_cloud = clients
-        .as_ref()
-        .is_none_or(|s| s.iter().any(|src| src == "factory-cloud"));
-    if include_factory_cloud && factory_cloud::has_credentials() {
-        println!("{}", "  Syncing Factory Cloud usage data...".bright_black());
-        let had_factory_cloud_cache = factory_cloud::has_reportable_usage_cache();
-        let rt_sync = Runtime::new()?;
-        let sync_result =
-            rt_sync.block_on(factory_cloud::sync_factory_cloud_cache(full_history_scan));
-        if sync_result.synced {
-            println!(
-                "{}",
-                format!(
-                    "  Factory Cloud: {} consumption rows synced ({} with exact tokens)",
-                    sync_result.rows, sync_result.token_rows
-                )
-                .bright_black()
-            );
-        } else if let Some(err) = sync_result.error {
-            println!(
-                "{}",
-                factory_cloud::sync_failure_warning(&err, had_factory_cloud_cache).yellow()
-            );
-        }
-    }
 
     let include_antigravity = clients
         .as_ref()
@@ -7890,17 +8024,15 @@ fn run_submit_command(
     let amp_full_history_safe = amp_sync
         .as_ref()
         .is_none_or(amp::AutoSyncAmpResult::allows_full_history);
-    let scan_scope =
-        submit_scan_scope(clients.as_deref(), full_history_scan, amp_full_history_safe);
     // The receivers freeze these clients without complete coverage, so a
     // date-bounded submit ships their whole snapshot rather than dropping it.
     // The same list the scan scope serializes as `fullHistoryClients` is
     // handed to the graph, so what the payload declares and what it ships
     // cannot diverge.
-    let full_history_clients: std::collections::BTreeSet<String> = scan_scope
-        .as_ref()
-        .map(|scope| scope.full_history_clients.iter().cloned().collect())
-        .unwrap_or_default();
+    let full_history_clients: std::collections::BTreeSet<String> =
+        submit_scan_scope(clients.as_deref(), full_history_scan, amp_full_history_safe)
+            .map(|scope| scope.full_history_clients.into_iter().collect())
+            .unwrap_or_default();
     if explicit_cursor_filter || explicit_warp_filter || explicit_hindsight_filter {
         let cursor_setup_warnings = setup_warnings_for_report(&report_home, &clients);
         emit_cursor_setup_warnings(&cursor_setup_warnings);
@@ -7947,125 +8079,196 @@ fn run_submit_command(
             }
         )
     };
+    let mut factory_session = if client_filter_includes_source(&clients, "factory-cloud") {
+        let mut inputs = factory_cloud::SyncInputs::load();
+        if inputs.has_credentials() {
+            println!("{}", "  Syncing Factory Cloud usage data...".bright_black());
+            let rt_sync = Runtime::new()?;
+            let sync_result = rt_sync.block_on(factory_cloud::sync_factory_cloud_cache(
+                full_history_scan,
+                &mut inputs,
+            ));
+            if sync_result.synced {
+                println!(
+                    "{}",
+                    format!(
+                        "  Factory Cloud: {} consumption rows synced ({} with exact tokens)",
+                        sync_result.rows, sync_result.token_rows
+                    )
+                    .bright_black()
+                );
+            } else if let Some(err) = sync_result.error {
+                println!(
+                    "{}",
+                    factory_cloud::sync_failure_warning(&err, inputs.has_reportable_usage_cache())
+                        .yellow()
+                );
+            }
+        }
+        inputs.verified_subscription_identity()
+    } else {
+        None
+    };
+
     println!(
         "{}",
         format!("  Scanning local session data ({scan_scope_label})...").bright_black()
     );
 
-    let scan_started = std::time::Instant::now();
     let rt = Runtime::new()?;
-    let mut graph_result = rt
-        .block_on(async {
-            generate_submission_graph_v2(
-                ReportOptions {
-                    home_dir: None,
-                    use_env_roots: true,
-                    clients,
-                    since,
-                    until,
-                    year,
-                    group_by: GroupBy::default(),
-                    worktree_rollup: tokscale_core::WorktreeRollup::default(),
-                    scanner_settings: tui::settings::load_scanner_settings(),
-                },
-                &full_history_clients,
-            )
-            .await
-        })
-        .map_err(|e| anyhow::anyhow!(e))?;
-    println!(
-        "{}",
-        format!("  Scanned in {:.1}s.", scan_started.elapsed().as_secs_f64()).bright_black()
-    );
-    if should_suggest_client_scope_tip(mode, explicit_client_filter, full_history_scan) {
+    let report_options = ReportOptions {
+        home_dir: None,
+        use_env_roots: true,
+        clients,
+        since,
+        until,
+        year,
+        group_by: GroupBy::default(),
+        worktree_rollup: tokscale_core::WorktreeRollup::default(),
+        scanner_settings: tui::settings::load_scanner_settings(),
+    };
+    let report_factory_scope_change = || {
+        eprintln!(
+            "{}",
+            "  Factory session changed or could not be verified; rescanning without Factory subscription usage."
+                .yellow()
+        );
+    };
+    loop {
+        let scan_started = std::time::Instant::now();
+        let graph_result = rt.block_on(generate_submission_graph_v2_with_factory_session(
+            report_options.clone(),
+            &full_history_clients,
+            factory_session.as_deref(),
+        ));
+        // A long sync or scan may have outlived this Droid account/org. Don't
+        // present or submit aggregates from it, even for a dry run.
+        if !recheck_factory_submission_scope(
+            &mut factory_session,
+            factory_cloud::verified_local_subscription_identity,
+        ) {
+            report_factory_scope_change();
+            continue;
+        }
+        let mut graph_result = graph_result.map_err(|e| anyhow::anyhow!(e))?;
         println!(
             "{}",
-            "  Tip: narrow the scan with `--client <id>` for a faster submit.".bright_black()
+            format!("  Scanned in {:.1}s.", scan_started.elapsed().as_secs_f64()).bright_black()
         );
+        if should_suggest_client_scope_tip(mode, explicit_client_filter, full_history_scan) {
+            println!(
+                "{}",
+                "  Tip: narrow the scan with `--client <id>` for a faster submit.".bright_black()
+            );
+        }
+
+        // Preserve local-calendar contributions here. The API validator owns the
+        // UTC+ timezone buffer; client-side UTC capping silently drops current-day
+        // usage for users east of UTC. See #318 and #360.
+        // Drop cost-only rows the server would reject (Cursor historical exports
+        // record per-request cost with empty token columns) and report what was
+        // left out, so a single legacy charge can't block the whole submission.
+        let excluded_rows = exclude_tokenless_cost_contributions(&mut graph_result);
+        report_excluded_tokenless_rows(&excluded_rows);
+        report_unpriced_submission_usage(&graph_result.unpriced_submission_usage);
+        // A declared parser generation is identity, not proof that every local
+        // source was read. Withhold full-history authority from any client whose
+        // discovered sources partly failed to open, so the receiver keeps its
+        // stored rows instead of treating a half-read history as the whole.
+        let incomplete_source_clients = incompletely_read_clients(&graph_result.source_reads);
+        report_incompletely_read_sources(&graph_result.source_reads);
+        let mut scan_scope = submit_scan_scope(
+            report_options.clients.as_deref(),
+            full_history_scan,
+            amp_full_history_safe,
+        );
+        if let Some(scope) = scan_scope.as_mut() {
+            withhold_coverage_for_clients(scope, &incomplete_source_clients);
+        }
+
+        println!("{}", "  Data to submit:".white());
+        println!(
+            "{}",
+            format!(
+                "    Date range: {} to {}",
+                graph_result.meta.date_range_start, graph_result.meta.date_range_end,
+            )
+            .bright_black()
+        );
+        if let Some(note) = full_history_note(
+            scan_scope.as_ref(),
+            full_history_scan,
+            &graph_result.summary.clients,
+        ) {
+            println!("{}", format!("    {note}").bright_black());
+        }
+        println!(
+            "{}",
+            format!("    Active days: {}", graph_result.summary.active_days).bright_black()
+        );
+        println!(
+            "{}",
+            format!(
+                "    Total tokens: {}",
+                format_tokens_with_commas(graph_result.summary.total_tokens)
+            )
+            .bright_black()
+        );
+        println!(
+            "{}",
+            format!(
+                "    Total cost: {}",
+                format_currency(graph_result.summary.total_cost)
+            )
+            .bright_black()
+        );
+        println!(
+            "{}",
+            format!("    Clients: {}", graph_result.summary.clients.join(", ")).bright_black()
+        );
+        println!(
+            "{}",
+            format!("    Models: {} models", graph_result.summary.models.len()).bright_black()
+        );
+        println!();
+
+        if graph_result.summary.total_tokens == 0 {
+            println!("{}", "  No usage data found to submit.\n".yellow());
+            return Ok(());
+        }
+
+        if dry_run {
+            println!("{}", "  Dry run - not submitting data.\n".yellow());
+            return Ok(());
+        }
+
+        let submit_device = device::resolve_submit_device()?;
+        let submit_payload =
+            to_ts_token_contribution_data(&graph_result, Some(&submit_device), scan_scope);
+        // Recheck after reqwest has serialized the request, just before it
+        // can send it. If the scope changed, rebuild and show corrected totals.
+        let sent = post_submission(
+            &rt,
+            &auth_token,
+            &submit_payload,
+            mode,
+            || {
+                let allowed = recheck_factory_submission_scope(
+                    &mut factory_session,
+                    factory_cloud::verified_local_subscription_identity,
+                );
+                if allowed {
+                    println!("{}", "  Submitting to server...".bright_black());
+                }
+                allowed
+            },
+            debug,
+        )?;
+        if sent {
+            break;
+        }
+        report_factory_scope_change();
     }
-
-    // Preserve local-calendar contributions here. The API validator owns the
-    // UTC+ timezone buffer; client-side UTC capping silently drops current-day
-    // usage for users east of UTC. See #318 and #360.
-    // Drop cost-only rows the server would reject (Cursor historical exports
-    // record per-request cost with empty token columns) and report what was
-    // left out, so a single legacy charge can't block the whole submission.
-    let excluded_rows = exclude_tokenless_cost_contributions(&mut graph_result);
-    report_excluded_tokenless_rows(&excluded_rows);
-    report_unpriced_submission_usage(&graph_result.unpriced_submission_usage);
-    // A declared parser generation is identity, not proof that every local
-    // source was read. Withhold full-history authority from any client whose
-    // discovered sources partly failed to open, so the receiver keeps its
-    // stored rows instead of treating a half-read history as the whole.
-    let incomplete_source_clients = incompletely_read_clients(&graph_result.source_reads);
-    report_incompletely_read_sources(&graph_result.source_reads);
-    let scan_scope = scan_scope.map(|mut scope| {
-        withhold_coverage_for_clients(&mut scope, &incomplete_source_clients);
-        scope
-    });
-
-    println!("{}", "  Data to submit:".white());
-    println!(
-        "{}",
-        format!(
-            "    Date range: {} to {}",
-            graph_result.meta.date_range_start, graph_result.meta.date_range_end,
-        )
-        .bright_black()
-    );
-    if let Some(note) = full_history_note(
-        scan_scope.as_ref(),
-        full_history_scan,
-        &graph_result.summary.clients,
-    ) {
-        println!("{}", format!("    {note}").bright_black());
-    }
-    println!(
-        "{}",
-        format!("    Active days: {}", graph_result.summary.active_days).bright_black()
-    );
-    println!(
-        "{}",
-        format!(
-            "    Total tokens: {}",
-            format_tokens_with_commas(graph_result.summary.total_tokens)
-        )
-        .bright_black()
-    );
-    println!(
-        "{}",
-        format!(
-            "    Total cost: {}",
-            format_currency(graph_result.summary.total_cost)
-        )
-        .bright_black()
-    );
-    println!(
-        "{}",
-        format!("    Clients: {}", graph_result.summary.clients.join(", ")).bright_black()
-    );
-    println!(
-        "{}",
-        format!("    Models: {} models", graph_result.summary.models.len()).bright_black()
-    );
-    println!();
-
-    if graph_result.summary.total_tokens == 0 {
-        println!("{}", "  No usage data found to submit.\n".yellow());
-        return Ok(());
-    }
-
-    if dry_run {
-        println!("{}", "  Dry run - not submitting data.\n".yellow());
-        return Ok(());
-    }
-
-    println!("{}", "  Submitting to server...".bright_black());
-
-    let submit_device = device::resolve_submit_device()?;
-    let submit_payload =
-        to_ts_token_contribution_data(&graph_result, Some(&submit_device), scan_scope);
-    post_submission(&rt, &auth_token, &submit_payload, mode)?;
 
     // Warm the TUI cache so the next `tokscale` launch is instant.
     // Detached subprocess so submit returns to the shell immediately on large
@@ -8084,20 +8287,21 @@ fn post_submission(
     auth_token: &auth::ApiTokenAuth,
     submit_payload: &TsTokenContributionData,
     mode: SubmitMode,
-) -> Result<()> {
+    ready_to_send: impl FnOnce() -> bool,
+    debug: bool,
+) -> Result<bool> {
     use colored::Colorize;
 
     let api_url = auth::get_api_base_url();
-
-    let response = rt.block_on(async {
-        tokscale_core::http::client()
-            .post(format!("{}/api/submit", api_url))
-            .header("Content-Type", "application/json")
-            .header("Authorization", format!("Bearer {}", auth_token.token))
-            .json(submit_payload)
-            .send()
-            .await
-    });
+    let request = tokscale_core::http::client()
+        .post(format!("{}/api/submit", api_url))
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", auth_token.token))
+        .json(submit_payload);
+    if !ready_to_send() {
+        return Ok(false);
+    }
+    let response = rt.block_on(async { request.send().await });
 
     match response {
         Ok(resp) => {
@@ -8193,7 +8397,7 @@ fn post_submission(
             if let Some(warnings) = body.warnings {
                 if !warnings.is_empty() {
                     println!("{}", "  Warnings:".yellow());
-                    for line in submission_warnings::compact(&warnings) {
+                    for line in submission_warnings::compact(&warnings, debug) {
                         println!("{}", format!("    {line}").bright_black());
                     }
                     println!();
@@ -8217,7 +8421,7 @@ fn post_submission(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 fn spawn_warm_tui_cache_detached() {
@@ -8403,7 +8607,11 @@ fn run_cursor_command(subcommand: CursorSubcommand) -> Result<()> {
         } => cursor::run_cursor_logout(name, all, purge_cache),
         CursorSubcommand::Status { name } => cursor::run_cursor_status(name),
         CursorSubcommand::Accounts { json } => cursor::run_cursor_accounts(json),
-        CursorSubcommand::Sync { json, timeout } => cursor::run_cursor_sync(json, timeout),
+        CursorSubcommand::Sync {
+            json,
+            timeout,
+            billing_since,
+        } => cursor::run_cursor_sync(json, timeout, billing_since),
         CursorSubcommand::Switch { name } => cursor::run_cursor_switch(&name),
     }
 }
@@ -8417,7 +8625,7 @@ fn run_codex_command(subcommand: CodexSubcommand) -> Result<()> {
         CodexSubcommand::Status { name, json } => {
             commands::usage::codex::run_codex_status(name, json)
         }
-        CodexSubcommand::Activity { json } => commands::codex_activity::run(json),
+        CodexSubcommand::Activity { thread, json } => commands::codex_activity::run(thread, json),
     }
 }
 
@@ -8667,6 +8875,7 @@ fn run_capture_command(
     args: &[String],
     output_path: &Path,
     timeout: Duration,
+    header: Option<&str>,
 ) -> Result<CaptureCommandOutcome> {
     use std::io::{Read, Write};
     use std::process::Command;
@@ -8686,12 +8895,31 @@ fn run_capture_command(
         .take()
         .ok_or_else(|| anyhow::anyhow!("Failed to capture stdout from command"))?;
 
-    let mut output_file = std::fs::File::create(output_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed to create output file '{}': {}",
-            output_path.display(),
-            e
-        )
+    let mut output_file = (|| -> Result<std::fs::File> {
+        let mut output_file = std::fs::File::create(output_path).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to create output file '{}': {}",
+                output_path.display(),
+                e
+            )
+        })?;
+        if let Some(header) = header {
+            output_file
+                .write_all(header.as_bytes())
+                .and_then(|()| output_file.write_all(b"\n"))
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to write capture header to '{}': {}",
+                        output_path.display(),
+                        e
+                    )
+                })?;
+        }
+        Ok(output_file)
+    })()
+    .inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
     })?;
 
     // The pump reports completion over a channel rather than only through its
@@ -8789,6 +9017,87 @@ fn run_capture_command(
     })
 }
 
+/// Explicit model/provider hints for a Codex headless capture, taken only
+/// from command flags before `--`. Only the parsed flag values are kept, so
+/// prompts, URLs and other arguments never reach the capture header.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HeadlessHints {
+    model: Option<String>,
+    provider: Option<String>,
+}
+
+fn extract_headless_hints(source: &str, args: &[String]) -> HeadlessHints {
+    if source != "codex" {
+        return HeadlessHints::default();
+    }
+    let mut model: Option<String> = None;
+    let mut local_provider: Option<String> = None;
+    let mut saw_oss = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            break;
+        }
+        let next_value = |index: usize| -> Option<String> {
+            args.get(index + 1).and_then(|value| {
+                (!value.starts_with('-') && !value.trim().is_empty())
+                    .then(|| value.trim().to_string())
+            })
+        };
+        if arg == "--oss" {
+            saw_oss = true;
+        } else if arg == "--model" || arg == "-m" {
+            if let Some(value) = next_value(index) {
+                model = Some(value);
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--model=") {
+            if !value.trim().is_empty() {
+                model = Some(value.trim().to_string());
+            }
+        } else if arg == "--local-provider" {
+            if let Some(value) = next_value(index) {
+                local_provider = Some(value);
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--local-provider=") {
+            if !value.trim().is_empty() {
+                local_provider = Some(value.trim().to_string());
+            }
+        }
+        index += 1;
+    }
+    HeadlessHints {
+        model,
+        provider: if saw_oss { local_provider } else { None },
+    }
+}
+
+fn headless_hints_header(hints: &HeadlessHints) -> Option<String> {
+    if hints.model.is_none() && hints.provider.is_none() {
+        return None;
+    }
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "type".to_string(),
+        serde_json::Value::String("tokscale_headless_hints".to_string()),
+    );
+    if let Some(model) = &hints.model {
+        object.insert(
+            "model".to_string(),
+            serde_json::Value::String(model.clone()),
+        );
+    }
+    if let Some(provider) = &hints.provider {
+        object.insert(
+            "model_provider".to_string(),
+            serde_json::Value::String(provider.clone()),
+        );
+    }
+    Some(serde_json::Value::Object(object).to_string())
+}
+
 fn run_headless_command(
     source: &str,
     args: Vec<String>,
@@ -8869,8 +9178,14 @@ fn run_headless_command(
     );
     println!();
 
-    let outcome =
-        run_capture_command(&source_lower, &final_args, Path::new(&output_path), timeout)?;
+    let hint_header = headless_capture_header(&source_lower, &final_args);
+    let outcome = run_capture_command(
+        &source_lower,
+        &final_args,
+        Path::new(&output_path),
+        timeout,
+        hint_header.as_deref(),
+    )?;
 
     if outcome.timed_out {
         eprintln!(
@@ -8895,6 +9210,27 @@ fn run_headless_command(
     Ok(())
 }
 
+fn codex_option_end(args: &[String]) -> usize {
+    args.iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len())
+}
+
+fn has_codex_json_flag(args: &[String]) -> bool {
+    args[..codex_option_end(args)]
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--json" | "--experimental-json"))
+}
+
+fn headless_capture_header(source: &str, args: &[String]) -> Option<String> {
+    // With --no-auto-flags the subprocess can emit plain text. Only add a
+    // JSONL header when the subprocess is itself emitting JSONL.
+    if source != "codex" || !has_codex_json_flag(args) {
+        return None;
+    }
+    headless_hints_header(&extract_headless_hints(source, args))
+}
+
 fn prepare_headless_args(
     source: &str,
     mut args: Vec<String>,
@@ -8905,8 +9241,8 @@ fn prepare_headless_args(
     }
 
     if source == "codex" {
-        if !args.iter().any(|arg| arg == "--json") {
-            args.push("--json".to_string());
+        if !has_codex_json_flag(&args) {
+            args.insert(codex_option_end(&args), "--json".to_string());
         }
         return Ok(args);
     }
@@ -8938,6 +9274,142 @@ mod tests {
         calculate_summary_v2, calculate_years_v2, ClientContributionV2, DailyContributionV2,
         DailyTotalsV2, GraphMeta, GraphResultV2, TokenBreakdown,
     };
+
+    #[test]
+    fn headless_capture_stops_child_on_output_setup_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("subprocess-survived");
+        // The fixture stays silent so closing stdout cannot stop it before
+        // it writes the marker.
+        let marker_path = marker.to_str().unwrap();
+        #[cfg(windows)]
+        let (command, args) = (
+            "powershell.exe",
+            [
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                format!(
+                    "Start-Sleep -Milliseconds 200; [IO.File]::WriteAllText('{}', 'survived')",
+                    marker_path.replace('\'', "''"),
+                ),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = (
+            "/bin/sh",
+            [
+                "-c".to_string(),
+                r#"sleep 0.2; printf survived > "$1""#.to_string(),
+                "sh".to_string(),
+                marker_path.to_string(),
+            ],
+        );
+        // Linux can fail the header write after a successful open. Elsewhere
+        // fail file creation to exercise the same child cleanup.
+        #[cfg(target_os = "linux")]
+        let (output, message) = (Path::new("/dev/full"), "Failed to write capture header");
+        #[cfg(not(target_os = "linux"))]
+        let (output, message) = (temp.path(), "Failed to create output file");
+        let result =
+            run_capture_command(command, &args, output, Duration::from_secs(5), Some("{}"));
+        assert!(matches!(result, Err(ref error) if error.to_string().contains(message)));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            !marker.exists(),
+            "the subprocess survived failed capture setup"
+        );
+    }
+
+    #[test]
+    fn headless_hints_do_not_change_raw_capture_output() {
+        let args = ["exec", "-m", "fixture", "--", "--json"].map(str::to_string);
+        let raw_args = prepare_headless_args("codex", args.to_vec(), true).unwrap();
+        assert_eq!(raw_args, args);
+        assert!(headless_capture_header("codex", &raw_args).is_none());
+
+        let json_args = prepare_headless_args("codex", args.to_vec(), false).unwrap();
+        assert_eq!(
+            json_args,
+            ["exec", "-m", "fixture", "--json", "--", "--json"]
+        );
+        assert!(headless_capture_header("codex", &json_args).is_some());
+
+        let experimental = ["exec", "-m", "fixture", "--experimental-json"].map(str::to_string);
+        let alias_args = prepare_headless_args("codex", experimental.to_vec(), false).unwrap();
+        assert_eq!(alias_args, experimental);
+        assert!(headless_capture_header("codex", &alias_args).is_some());
+    }
+
+    #[test]
+    fn headless_hints_use_only_explicit_oss_flags_before_double_dash() {
+        let args: Vec<String> = [
+            "exec",
+            "--ephemeral",
+            "--json",
+            "--oss",
+            "--local-provider",
+            "ollama",
+            "-m",
+            "muse-glimmer-1.5:latest",
+            "--",
+            "-m",
+            "should-not-win",
+            "--local-provider",
+            "should-not-win",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &args),
+            HeadlessHints {
+                model: Some("muse-glimmer-1.5:latest".to_string()),
+                provider: Some("ollama".to_string()),
+            }
+        );
+        let header = headless_hints_header(&extract_headless_hints("codex", &args)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&header).unwrap(),
+            serde_json::json!({
+                "type": "tokscale_headless_hints",
+                "model": "muse-glimmer-1.5:latest",
+                "model_provider": "ollama",
+            })
+        );
+        // Equals forms work, and --local-provider without --oss is ignored.
+        let eq_args: Vec<String> = [
+            "exec",
+            "--oss",
+            "--local-provider=ollama",
+            "--model=gpt-5.4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &eq_args),
+            HeadlessHints {
+                model: Some("gpt-5.4".to_string()),
+                provider: Some("ollama".to_string()),
+            }
+        );
+        let non_oss: Vec<String> = ["exec", "--local-provider", "ollama", "-m", "gpt-5.4"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            extract_headless_hints("codex", &non_oss),
+            HeadlessHints {
+                model: Some("gpt-5.4".to_string()),
+                provider: None,
+            }
+        );
+        assert_eq!(
+            extract_headless_hints("mcode", &args),
+            HeadlessHints::default()
+        );
+    }
 
     #[test]
     fn format_number_promotes_to_millions_at_the_rounding_boundary() {
@@ -9164,6 +9636,7 @@ mod tests {
             machine: None,
             model: "gemini-3-pro".to_string(),
             provider: "antigravity".to_string(),
+            codex_ollama_tokens: None,
             input: i64::MAX,
             output: 0,
             cache_read: i64::MAX,
@@ -9174,10 +9647,17 @@ mod tests {
             performance: tokscale_core::ModelPerformance::default(),
         };
         assert_eq!(model_entry_total_tokens(&entry), i64::MAX);
+        let entry = tokscale_core::ModelUsage {
+            input: i64::MAX - 1,
+            cache_read: 0,
+            reasoning: 2,
+            ..entry
+        };
+        assert_eq!(model_entry_total_tokens(&entry), i64::MAX);
     }
 
     #[test]
-    fn aggregate_model_report_performance_saturates_cross_entry_total() {
+    fn aggregate_model_report_saturates_cross_entry_total() {
         // model_entry_total_tokens already saturates each entry to i64::MAX;
         // folding two such entries with plain `.sum()` would still overflow.
         let make = || tokscale_core::ModelUsage {
@@ -9189,6 +9669,7 @@ mod tests {
             machine: None,
             model: "gemini-3-pro".to_string(),
             provider: "antigravity".to_string(),
+            codex_ollama_tokens: None,
             input: i64::MAX,
             output: 0,
             cache_read: i64::MAX,
@@ -9199,8 +9680,8 @@ mod tests {
             performance: tokscale_core::ModelPerformance::default(),
         };
         let entries = vec![make(), make()];
-        // Must not panic (debug overflow) — the saturating fold caps at i64::MAX.
-        let performance = aggregate_model_report_performance(&entries);
+        let (total, performance) = aggregate_model_report(&entries);
+        assert_eq!(total, i64::MAX);
         assert_eq!(performance.timed_tokens, 0);
     }
 
@@ -9798,6 +10279,102 @@ mod tests {
         assert!(Cli::try_parse_from(["tokscale", "--client", ""]).is_err());
     }
 
+    fn parse_with_placement<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Cli> {
+        Cli::parse_with_filter_placement(Cli::command().try_get_matches_from(args)?)
+    }
+
+    #[test]
+    fn global_flags_work_on_either_side_of_the_subcommand() {
+        for args in [
+            ["--no-spinner", "--offline", "--home", "fixture", "models"],
+            ["models", "--no-spinner", "--offline", "--home", "fixture"],
+        ] {
+            let cli = parse_with_placement(["tokscale"].into_iter().chain(args)).unwrap();
+            assert!(cli.no_spinner && cli.offline);
+            assert_eq!(cli.home.as_deref(), Some("fixture"));
+        }
+    }
+
+    #[test]
+    fn headless_source_filters_are_not_root_filters() {
+        let args = [
+            "--json",
+            "--group-by",
+            "model",
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "--offline",
+            "--home",
+            "/source",
+        ];
+        let cli = parse_with_placement(
+            ["tokscale", "--no-spinner", "headless", "codex", "--"]
+                .into_iter()
+                .chain(args),
+        )
+        .unwrap();
+        assert!(!cli.offline);
+        assert!(cli.home.is_none());
+        let Some(Commands::Headless {
+            args: forwarded, ..
+        }) = cli.command
+        else {
+            panic!()
+        };
+        assert_eq!(forwarded, args);
+    }
+
+    #[test]
+    fn submit_filter_placement() {
+        let error = parse_with_placement([
+            "tokscale",
+            "--no-spinner",
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "submit",
+            "--dry-run",
+        ])
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("--client"));
+        assert!(error.contains("--since"));
+        assert!(error.contains("after the subcommand"));
+
+        let after = parse_with_placement([
+            "tokscale",
+            "--no-spinner",
+            "submit",
+            "--client",
+            "codex",
+            "--since",
+            "2026-01-03",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Some(Commands::Submit {
+            clients,
+            date,
+            dry_run,
+            ..
+        }) = after.command
+        else {
+            panic!()
+        };
+        assert!(dry_run);
+        assert_eq!(
+            effective_submit_clients(build_submit_client_filter(clients)),
+            ["codex"]
+        );
+        let (since, until) = build_date_filter_for_date(&date, chrono::NaiveDate::MIN);
+        assert_eq!(since.as_deref(), Some("2026-01-03"));
+        assert_eq!(until, None);
+    }
+
     #[test]
     fn test_default_submit_clients_excludes_crush() {
         let clients = default_submit_clients();
@@ -9877,7 +10454,10 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Codex {
-                subcommand: CodexSubcommand::Activity { json: true }
+                subcommand: CodexSubcommand::Activity {
+                    thread: None,
+                    json: true
+                }
             })
         ));
     }
@@ -11024,6 +11604,65 @@ mod tests {
         assert_eq!(only_claude.summary.total_tokens, 70);
     }
 
+    #[test]
+    fn import_overlap_requires_matching_factory_lane_and_positive_local_tokens() {
+        use tokscale_core::sessions::factory_cloud::{CLIENT_ID, SUBSCRIPTION_MODEL};
+
+        let date = "2026-05-01";
+        for (local_day, retained_model, retained_tokens) in [
+            (
+                daily_contribution(date, 12, 0.5, CLIENT_ID, "claude-sonnet-4-5"),
+                SUBSCRIPTION_MODEL,
+                90,
+            ),
+            (
+                daily_contribution(date, 90, 0.0, CLIENT_ID, SUBSCRIPTION_MODEL),
+                "gpt-5.5",
+                40,
+            ),
+        ] {
+            let subscription =
+                client_contribution(CLIENT_ID, SUBSCRIPTION_MODEL, CLIENT_ID, 90, 0.0, 1);
+            let analytics = client_contribution(CLIENT_ID, "gpt-5.5", "openai", 40, 0.5, 1);
+            let mut imported = graph_result_with_contributions(vec![day_with_clients(
+                date,
+                130,
+                vec![subscription, analytics],
+            )]);
+            let local = graph_result_with_contributions(vec![local_day]);
+
+            assert_eq!(
+                drop_overlapping_rows(&mut imported, &local),
+                vec![(date.to_string(), CLIENT_ID.to_string())],
+            );
+            assert_eq!(imported.summary.total_tokens, retained_tokens);
+            assert_eq!(imported.contributions[0].clients.len(), 1);
+            assert_eq!(
+                imported.contributions[0].clients[0].model_id,
+                retained_model
+            );
+        }
+
+        let mut imported = graph_result_with_contributions(vec![daily_contribution(
+            date,
+            90,
+            0.0,
+            CLIENT_ID,
+            SUBSCRIPTION_MODEL,
+        )]);
+        let no_subscription = graph_result_with_contributions(vec![]);
+        assert!(drop_overlapping_rows(&mut imported, &no_subscription).is_empty());
+        let zero_subscription = graph_result_with_contributions(vec![daily_contribution(
+            date,
+            0,
+            0.0,
+            CLIENT_ID,
+            SUBSCRIPTION_MODEL,
+        )]);
+        assert!(drop_overlapping_rows(&mut imported, &zero_subscription).is_empty());
+        assert_eq!(imported.summary.total_tokens, 90);
+    }
+
     /// F1: tokenless-cost exclusion can empty every client of a day. The
     /// import submit path must drop that day and recompute the graph (what
     /// `drop_overlapping_rows` already does after overlap drops), so a mixed
@@ -11641,36 +12280,31 @@ mod tests {
         assert_eq!(intact.full_history_clients.len(), 2);
     }
 
-    /// A readable SQLite COUNT is not proof that every Devin row decoded.
-    /// Exercise the real source graph, then the same authority filtering and
-    /// serializer as submit; a partial graph must not authorize history repair.
-    #[test]
-    #[serial_test::serial]
-    fn partial_devin_graph_withholds_serialized_submission_authority() {
-        struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                for (key, previous) in self.0.drain(..).rev() {
-                    unsafe {
-                        match previous {
-                            Some(value) => std::env::set_var(key, value),
-                            None => std::env::remove_var(key),
-                        }
+    struct SubmitGraphEnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Drop for SubmitGraphEnvRestore {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..).rev() {
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
                     }
                 }
             }
         }
+    }
 
-        let home = tempfile::TempDir::new().unwrap();
-        let config = tempfile::TempDir::new().unwrap();
+    // Call only from serial tests; HOME and pricing settings are process-wide.
+    fn isolate_submit_graph_env(home: &Path, config: &Path) -> SubmitGraphEnvRestore {
         let values = [
-            ("HOME", home.path().as_os_str().to_owned()),
-            ("TOKSCALE_CONFIG_DIR", config.path().as_os_str().to_owned()),
+            ("HOME", home.as_os_str().to_owned()),
+            ("TOKSCALE_CONFIG_DIR", config.as_os_str().to_owned()),
             ("TOKSCALE_PRICING_CACHE_ONLY", "1".into()),
             ("TOKSCALE_EXTRA_DIRS", "".into()),
             ("TOKSCALE_HEADLESS_DIR", "".into()),
         ];
-        let _restore = EnvRestore(
+        let restore = SubmitGraphEnvRestore(
             values
                 .iter()
                 .map(|(key, _)| (*key, std::env::var_os(key)))
@@ -11679,6 +12313,81 @@ mod tests {
         for (key, value) in values {
             unsafe { std::env::set_var(key, value) };
         }
+        restore
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn copilot_submission_recounts_only_a_complete_native_snapshot() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _restore = isolate_submit_graph_env(home.path(), config.path());
+        let path = home
+            .path()
+            .join(".copilot/session-state/copilot-synthetic/events.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fixture =
+            include_str!("../../tokscale-core/tests/fixtures/copilot-native-inclusive.jsonl");
+        std::fs::write(&path, fixture).unwrap();
+        let clients = vec!["copilot".to_string()];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let scan = || {
+            let graph = rt
+                .block_on(tokscale_core::generate_source_graph_report_v2(
+                    tokscale_core::ReportOptions {
+                        home_dir: Some(home.path().to_string_lossy().into_owned()),
+                        use_env_roots: false,
+                        clients: Some(clients.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            let mut scope = submit_scan_scope(Some(&clients), true, true).unwrap();
+            withhold_coverage_for_clients(
+                &mut scope,
+                &incompletely_read_clients(&graph.source_reads),
+            );
+            serde_json::to_value(to_ts_token_contribution_data(&graph, None, Some(scope))).unwrap()
+        };
+        let payload = scan();
+        let scope = &payload["scanScope"];
+        assert_eq!(scope["parserVersions"]["copilot"], 3);
+        assert_eq!(scope["fullHistoryClients"], serde_json::json!(["copilot"]));
+        let day = payload["contributions"][0]["date"].as_str().unwrap();
+        let proof = &scope["recountProofs"]["copilot"][day]["gpt-6-luna"];
+        let contribution = &payload["contributions"][0]["clients"][0];
+        assert_eq!(proof["previous"]["tokens"]["output"], 802);
+        assert_eq!(proof["corrected"]["tokens"]["output"], 349);
+        assert_eq!(proof["corrected"]["tokens"], contribution["tokens"]);
+        assert_eq!(proof["corrected"]["tokens"]["reasoning"], 453);
+        assert_eq!(proof["previous"]["cost"], proof["corrected"]["cost"]);
+        assert!((contribution["cost"].as_f64().unwrap() - 0.002_863_95).abs() < 1e-12);
+        assert_eq!(payload["contributions"][0]["totals"]["tokens"], 52_647);
+
+        std::fs::write(
+            &path,
+            format!("{fixture}{{\"type\":\"session.usage_record\",\n"),
+        )
+        .unwrap();
+        let partial = scan();
+        assert_eq!(partial["contributions"][0]["totals"]["tokens"], 52_647);
+        assert_eq!(partial["scanScope"]["fullHistory"], false);
+        assert_eq!(
+            partial["scanScope"]["fullHistoryClients"],
+            serde_json::json!([])
+        );
+        assert!(partial["scanScope"].get("recountProofs").is_none());
+    }
+
+    /// A readable SQLite COUNT is not proof that every Devin row decoded.
+    /// Exercise the real source graph, then the same authority filtering and
+    /// serializer as submit; a partial graph must not authorize history repair.
+    #[test]
+    #[serial_test::serial]
+    fn partial_devin_graph_withholds_serialized_submission_authority() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _restore = isolate_submit_graph_env(home.path(), config.path());
 
         let db = home.path().join(".local/share/devin/cli/sessions.db");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -12223,6 +12932,82 @@ mod tests {
             Some(tokscale_core::ClientId::FactoryCloud)
         );
         assert!(!tokscale_core::ClientId::FactoryCloud.submit_default());
+    }
+
+    #[test]
+    fn factory_cloud_submit_recheck_never_adopts_a_replacement_scope() {
+        use tokscale_core::sessions::factory_cloud::{CLIENT_ID, SUBSCRIPTION_MODEL};
+
+        let initial = "user:owner:org:original";
+        let date = "2026-05-01";
+        let build_graph = |scope: Option<&str>| {
+            let mut rows = vec![client_contribution(
+                CLIENT_ID,
+                "claude-sonnet-4-5",
+                "anthropic",
+                15,
+                0.1,
+                1,
+            )];
+            if scope == Some(initial) {
+                rows.push(client_contribution(
+                    CLIENT_ID,
+                    SUBSCRIPTION_MODEL,
+                    CLIENT_ID,
+                    90,
+                    0.0,
+                    1,
+                ));
+            }
+            let tokens = rows.iter().map(|row| row.tokens.total()).sum();
+            graph_result_with_contributions(vec![day_with_clients(date, tokens, rows)])
+        };
+
+        let mut unchanged = Some(initial.to_owned());
+        assert!(recheck_factory_submission_scope(&mut unchanged, || Some(
+            initial.to_owned()
+        )));
+        assert_eq!(build_graph(unchanged.as_deref()).summary.total_tokens, 105);
+
+        for current in [
+            Some("user:owner:org:switched"),
+            Some("user:other:org:original"),
+            None,
+        ] {
+            let mut captured = Some(initial.to_owned());
+            let discarded = build_graph(captured.as_deref());
+            assert_eq!(discarded.summary.total_tokens, 105);
+            assert!(!recheck_factory_submission_scope(&mut captured, || current.map(str::to_owned)));
+            assert_eq!(captured, None);
+            let rebuilt = build_graph(captured.as_deref());
+            assert_eq!(rebuilt.summary.total_tokens, 15);
+            assert_eq!(rebuilt.contributions[0].clients.len(), 1);
+            assert_eq!(
+                rebuilt.contributions[0].clients[0].model_id,
+                "claude-sonnet-4-5"
+            );
+
+            // A signed-out/default/failed operation stays unscoped even if
+            // Droid later signs back in. It must not do another auth read.
+            assert!(recheck_factory_submission_scope(&mut captured, || panic!(
+                "must not look up"
+            )));
+        }
+        assert!(recheck_factory_submission_scope(&mut None, || panic!(
+            "must not look up"
+        )));
+    }
+
+    #[test]
+    fn factory_cloud_submit_does_not_claim_complete_coverage() {
+        let clients = vec!["factory-cloud".to_string(), "droid".to_string()];
+        for full_history in [true, false] {
+            let scope = submit_scan_scope(Some(&clients), full_history, true).unwrap();
+            assert!(scope.parser_versions.contains_key("factory-cloud"));
+            assert!(!scope.full_history);
+            assert_eq!(scope.full_history_clients, ["droid"]);
+            assert!(scope.complete_day_clients.is_empty());
+        }
     }
 
     #[test]

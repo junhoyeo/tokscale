@@ -41,6 +41,7 @@ pub use sessionize::{
 pub use sessions::{CostSource, SharedStr, UnifiedMessage};
 
 use rayon::prelude::*;
+use sessions::factory_cloud::SubscriptionScope as FactorySubscriptionScope;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -963,6 +964,51 @@ impl RecountProofEntry {
     }
 }
 
+#[derive(Default)]
+struct CopilotRecountBuilder {
+    proof: RecountProofBuilder,
+    changed_days: BTreeSet<String>,
+    // Shutdown deltas have no provider USD charge in this parser. Do not use
+    // them to lower credited history when the estimate could depend on the
+    // very token bucket being corrected.
+    days_without_reported_charge: BTreeSet<String>,
+}
+
+impl CopilotRecountBuilder {
+    fn record(
+        &mut self,
+        message: &UnifiedMessage,
+        duplicated_output: i64,
+        context: &FlushContext<'_>,
+    ) {
+        let Some((date, model)) = flushed_message_identity(message, context) else {
+            return;
+        };
+        let entry = self.proof.cell(&date, &model);
+        entry.corrected.add(message);
+        entry.previous.add(message);
+        entry.previous.tokens.output = entry
+            .previous
+            .tokens
+            .output
+            .saturating_add(duplicated_output);
+        if message.cost_source != CostSource::ProviderReported {
+            self.days_without_reported_charge.insert(date.clone());
+        }
+        if duplicated_output > 0 {
+            self.changed_days.insert(date);
+        }
+    }
+
+    fn finish(self) -> ClientRecountProof {
+        let mut proof = self.proof.finish();
+        proof.retain(|date, _| {
+            self.changed_days.contains(date) && !self.days_without_reported_charge.contains(date)
+        });
+        proof
+    }
+}
+
 /// Token-bearing usage submitted at zero cost because it cannot be priced
 /// authoritatively. The containing day is marked cost-incomplete so the server
 /// treats that amount as a floor rather than lowering a previously stored cost.
@@ -1023,6 +1069,46 @@ pub struct ReportOptions {
     pub scanner_settings: scanner::ScannerSettings,
 }
 
+/// CLI local reports scoped to the Droid session observed during preflight.
+/// `None` excludes subscription rows only; this request never uses the
+/// Factory cache's mutable identity sidecar as authority.
+#[doc(hidden)]
+pub struct ScopedLocalReport<'a> {
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'a>,
+}
+
+impl<'a> ScopedLocalReport<'a> {
+    pub fn new(options: ReportOptions, verified_factory_session: Option<&'a str>) -> Self {
+        Self {
+            options,
+            factory_subscription_scope: FactorySubscriptionScope::Verified(
+                verified_factory_session,
+            ),
+        }
+    }
+
+    pub async fn models(self) -> Result<ModelReportV2, String> {
+        get_model_report_v2_in_scope(self.options, self.factory_subscription_scope).await
+    }
+
+    pub async fn monthly(self) -> Result<MonthlyReportV2, String> {
+        get_monthly_report_v2_in_scope(self.options, self.factory_subscription_scope).await
+    }
+
+    pub async fn hourly(self) -> Result<HourlyReport, String> {
+        get_hourly_report_in_scope(self.options, self.factory_subscription_scope).await
+    }
+
+    pub async fn time_metrics(self) -> Result<TimeMetricsReport, String> {
+        get_time_metrics_report_in_scope(self.options, self.factory_subscription_scope).await
+    }
+
+    pub async fn graph(self) -> Result<GraphResultV2, String> {
+        generate_local_graph_report_v2_in_scope(self.options, self.factory_subscription_scope).await
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModelUsage {
     pub client: String,
@@ -1035,6 +1121,10 @@ pub struct ModelUsage {
     pub machine: Option<String>,
     pub model: String,
     pub provider: String,
+    /// Tokens from Codex messages attributed to Ollama. Present on every row
+    /// containing Codex usage, including when the subtotal is zero.
+    #[serde(rename = "codexOllamaTokens", skip_serializing_if = "Option::is_none")]
+    pub codex_ollama_tokens: Option<i64>,
     pub input: i64,
     pub output: i64,
     pub cache_read: i64,
@@ -1384,12 +1474,47 @@ fn opencode_json_superseded_by_sqlite(
 trait MessageSink {
     fn accept(&mut self, message: UnifiedMessage);
 
+    fn uses_observed_zed_usage(&self) -> bool {
+        false
+    }
+
+    fn factory_subscription_scope(&self) -> FactorySubscriptionScope<'_> {
+        FactorySubscriptionScope::LocalSidecar
+    }
+
     fn accept_with_estimate_source(
         &mut self,
         message: UnifiedMessage,
         _source: Option<EstimateSource>,
     ) {
         self.accept(message);
+    }
+}
+
+struct ScopedMessageSink<'a, S> {
+    sink: &'a mut S,
+    factory_subscription_scope: FactorySubscriptionScope<'a>,
+}
+
+impl<S: MessageSink> MessageSink for ScopedMessageSink<'_, S> {
+    fn factory_subscription_scope(&self) -> FactorySubscriptionScope<'_> {
+        self.factory_subscription_scope
+    }
+
+    fn uses_observed_zed_usage(&self) -> bool {
+        self.sink.uses_observed_zed_usage()
+    }
+
+    fn accept(&mut self, message: UnifiedMessage) {
+        self.sink.accept(message);
+    }
+
+    fn accept_with_estimate_source(
+        &mut self,
+        message: UnifiedMessage,
+        source: Option<EstimateSource>,
+    ) {
+        self.sink.accept_with_estimate_source(message, source);
     }
 }
 
@@ -1402,6 +1527,10 @@ struct GraphMessageCollector {
 }
 
 impl MessageSink for GraphMessageCollector {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         self.messages.push(message);
     }
@@ -1419,6 +1548,10 @@ impl MessageSink for GraphMessageCollector {
 }
 
 impl MessageSink for Vec<UnifiedMessage> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         self.push(message);
     }
@@ -1693,6 +1826,19 @@ fn matches_flush_filter(message: &UnifiedMessage, context: &FlushContext<'_>) ->
         )
 }
 
+// A gateway or sibling snapshot can resolve a provisional model. A source
+// estimate (e.g. Hermes SQLite) can also bypass catalog pricing entirely.
+fn needs_pricing_warning(message: &UnifiedMessage) -> bool {
+    use sessions::EstimateStatus::*;
+    !message.has_authoritative_cost()
+        && message.tokens.total() > 0
+        && match message.estimate_status {
+            PartialEstimate | StaleEstimate => true,
+            Unpriced => message.cost_source == CostSource::Unknown,
+            CurrentEstimate | Authoritative => false,
+        }
+}
+
 /// Apply the post-filter parse tail to a message whose source eligibility has
 /// already been decided. The OpenCodex overlay can alter model/provider without
 /// changing the original client or Synthetic selection.
@@ -1714,6 +1860,9 @@ fn flush_retained_message<S: MessageSink>(
         message.machine_label = Some(SharedStr::from(local));
     }
 
+    if needs_pricing_warning(&message) {
+        pricing::warn_incomplete_pricing(&message.model_id);
+    }
     sink.accept_with_estimate_source(message, estimate_source);
 }
 
@@ -1789,6 +1938,7 @@ fn parse_all_messages_with_pricing_with_cache_policy(
         use_env_roots,
         scanner_settings,
         cache_policy,
+        FactorySubscriptionScope::LocalSidecar,
     )
     .0
 }
@@ -1800,6 +1950,7 @@ fn parse_all_messages_with_coverage(
     use_env_roots: bool,
     scanner_settings: &scanner::ScannerSettings,
     cache_policy: SourceCachePolicy,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
 ) -> (Vec<UnifiedMessage>, Option<claude_desktop::Coverage>) {
     let mut messages: Vec<UnifiedMessage> = Vec::new();
     let outcome = parse_all_messages_streaming(
@@ -1809,7 +1960,10 @@ fn parse_all_messages_with_coverage(
         use_env_roots,
         scanner_settings,
         cache_policy,
-        &mut messages,
+        &mut ScopedMessageSink {
+            sink: &mut messages,
+            factory_subscription_scope,
+        },
     );
     // This established collection boundary never exposes deferred ownership.
     // Persist defensively if a future internal caller supplies that policy.
@@ -1841,7 +1995,11 @@ fn parse_all_messages_deferred(
         use_env_roots,
         scanner_settings,
         SourceCachePolicy::PersistentDeferred,
-        &mut messages,
+        &mut ScopedMessageSink {
+            sink: &mut messages,
+            // A background TUI result can outlive its Factory session.
+            factory_subscription_scope: FactorySubscriptionScope::Verified(None),
+        },
     );
     let timezone = bucket_tz::BucketTimezone::from_scanner_settings(scanner_settings);
     recovery::apply(
@@ -1949,12 +2107,19 @@ pub fn enable_codex_usage_debug() {
     CODEX_USAGE_DEBUG.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Bounded local path examples per reason, --debug only. Two keeps the
+/// stderr diagnostic readable while still pointing at real files to inspect.
+const CODEX_USAGE_GAP_EXAMPLES: usize = 2;
+
 #[derive(Default)]
 struct CodexUsageGaps {
     missing: usize,
     no_event: usize,
     event_without_supported_usage: usize,
     could_not_reinspect: usize,
+    no_event_examples: Vec<PathBuf>,
+    event_without_supported_usage_examples: Vec<PathBuf>,
+    could_not_reinspect_examples: Vec<PathBuf>,
 }
 
 impl CodexUsageGaps {
@@ -1966,14 +2131,63 @@ impl CodexUsageGaps {
         // This runs only for flagged files on request. Cached and cold scans
         // get the same diagnostic without reparsing normal files or changing cache data.
         let parsed = sessions::codex::parse_codex_file_incremental(path, 0, Default::default());
-        if !parsed.is_missing_usage() {
-            self.could_not_reinspect += 1;
+        let (count, examples) = if !parsed.is_missing_usage() {
+            (
+                &mut self.could_not_reinspect,
+                &mut self.could_not_reinspect_examples,
+            )
         } else if parsed.state.saw_own_usage_event {
-            self.event_without_supported_usage += 1;
+            (
+                &mut self.event_without_supported_usage,
+                &mut self.event_without_supported_usage_examples,
+            )
         } else {
-            self.no_event += 1;
+            (&mut self.no_event, &mut self.no_event_examples)
+        };
+        *count += 1;
+        if examples.len() < CODEX_USAGE_GAP_EXAMPLES {
+            examples.push(path.to_path_buf());
         }
     }
+}
+
+/// --debug detail lines for the Codex missing-usage warning: per reason, the
+/// recorded count plus up to two sorted, escaped local paths. Counts stay on
+/// the shared line; files are never named without --debug.
+fn codex_usage_gap_debug_lines(gaps: &CodexUsageGaps) -> Vec<String> {
+    [
+        (
+            gaps.no_event,
+            &gaps.no_event_examples,
+            "without a recognized usage event",
+        ),
+        (
+            gaps.event_without_supported_usage,
+            &gaps.event_without_supported_usage_examples,
+            "with a usage event but no supported counters",
+        ),
+        (
+            gaps.could_not_reinspect,
+            &gaps.could_not_reinspect_examples,
+            "that could not be confirmed on reinspection",
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, examples, _)| !examples.is_empty())
+    .map(|(count, examples, reason)| {
+        let mut shown = examples.clone();
+        shown.sort();
+        let listed = shown
+            .iter()
+            .map(|path| format!("{path:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Codex missing usage files {reason}, example{} of {count}: {listed}.",
+            if count == 1 { "" } else { "s" },
+        )
+    })
+    .collect()
 }
 
 fn emit_codex_scan_warnings(
@@ -1989,12 +2203,48 @@ fn emit_codex_scan_warnings(
                 "Codex missing usage: {} without a recognized usage event, {} with a usage event but no supported counters, {} could not be confirmed on reinspection.",
                 gaps.no_event, gaps.event_without_supported_usage, gaps.could_not_reinspect,
             ));
+            warnings.extend(codex_usage_gap_debug_lines(&gaps));
         }
     }
     if let Some(warning) = codex_archive_failure_warning(archive_failures) {
         warnings.push(warning);
     }
     tui_signal::update_codex_scan_warnings(warnings);
+}
+
+/// A live rollout can grow while its prefix is being hashed. Retry once from
+/// the original checkpoint so the first attempt never contributes duplicate
+/// messages. A rewrite or a second race still takes the full parser path.
+fn parse_codex_append(
+    path: &Path,
+    checkpoint: &message_cache::CodexIncrementalCache,
+    observed: message_cache::SourceFingerprint,
+) -> Option<(
+    sessions::codex::ParsedCodexFile,
+    message_cache::SourceFingerprint,
+)> {
+    let parse = |fingerprint| {
+        let verified = message_cache::codex_append_fingerprint(path, checkpoint, fingerprint)?;
+        let parsed = sessions::codex::parse_codex_file_incremental(
+            path,
+            checkpoint.consumed_offset,
+            checkpoint.state.clone(),
+        );
+        Some((parsed, verified))
+    };
+    let (parsed, verified) = parse(observed)?;
+    if message_cache::codex_snapshot_matches(path, &verified) {
+        return Some((parsed, verified));
+    }
+    let message_cache::FingerprintStatus::Changed(latest) =
+        message_cache::SourceFingerprint::check_path_samples_only(path, None)?
+    else {
+        return None;
+    };
+    if latest.size <= verified.size {
+        return None;
+    }
+    parse(latest)
 }
 
 fn parse_dsh_source(
@@ -2133,6 +2383,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             parsed.consumed_offset,
             parsed.state,
             parsed.fallback_timestamp_indices,
+            None,
         );
 
         (
@@ -2173,8 +2424,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
         consumed_offset: u64,
         state: sessions::codex::CodexParseState,
         fallback_timestamp_indices: Vec<usize>,
+        verified: Option<message_cache::SourceFingerprint>,
     ) -> Option<message_cache::CachedSourceEntry> {
-        let fingerprint = message_cache::SourceFingerprint::from_codex_path(path)?;
+        let fingerprint = match verified {
+            Some(fp) if message_cache::codex_snapshot_matches(path, &fp) => fp,
+            Some(_) => return None,
+            None => message_cache::SourceFingerprint::from_codex_path(path)?,
+        };
         let codex_incremental = if sessions::utils::is_zst_path(path) {
             message_cache::CodexIncrementalCache {
                 state,
@@ -2213,6 +2469,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
         /// leaves the totals — correct for a source whose file content is a
         /// faithful record of what the client did.
         LiveFileOnly,
+        /// Keep the last complete snapshot if its readable source fails temporarily.
+        PreserveOnReadFailure,
         /// Carry forward messages this exact file was previously observed to
         /// contain. For clients that rewrite a transcript in place.
         RetainObserved {
@@ -2296,19 +2554,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 SourceParse {
                     messages,
                     cacheable,
-                    claude_checkpoint: None,
+                    ..SourceParse::default()
                 }
             },
             None,
         )
     }
 
-    /// One parse of a source file, and the Claude checkpoint it ended in, if
-    /// any (see [`sessions::claudecode::ClaudeCheckpoint`]).
+    /// Messages and a matching source-specific checkpoint from one parse.
+    #[derive(Default)]
     struct SourceParse {
         messages: Vec<UnifiedMessage>,
         cacheable: bool,
         claude_checkpoint: Option<sessions::claudecode::ClaudeCheckpoint>,
+        droid_checkpoint: Option<sessions::droid::DroidCheckpoint>,
+        retire_cache: bool,
     }
 
     /// Continues a changed file's parse from the entry cached for it, or
@@ -2367,6 +2627,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
         let preserve_cached_on_failure = cached.as_ref().is_some_and(|entry| {
             entry.billing_identity_generation == 0
                 || matches!(history, HistoryRetention::RetainObserved { .. })
+                || (matches!(history, HistoryRetention::PreserveOnReadFailure)
+                    && !matches!(path.try_exists(), Ok(false)))
         });
         let Some(fingerprint_status) =
             fingerprint_from_path(path, cached.as_ref().map(|entry| &entry.fingerprint))
@@ -2442,6 +2704,8 @@ fn parse_all_messages_streaming<S: MessageSink>(
             mut messages,
             cacheable,
             mut claude_checkpoint,
+            droid_checkpoint,
+            retire_cache,
         } = resumed.unwrap_or_else(|| parse(path, Some(&fingerprint)));
         if !cacheable && preserve_cached_on_failure {
             if let Some(entry) = cached {
@@ -2455,7 +2719,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
 
-        if !cacheable {
+        if !cacheable || retire_cache {
             // Some lanes consume only messages/cache_entry. Retire the failed
             // entry here so no caller can accidentally retain it on disk.
             source_cache.invalidate(identity, path);
@@ -2496,14 +2760,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
             None
         } else {
             Some(match history {
-                HistoryRetention::LiveFileOnly => message_cache::CachedSourceEntry::new(
-                    identity,
-                    path,
-                    fingerprint,
-                    messages.clone(),
-                    Vec::new(),
-                    None,
-                ),
+                HistoryRetention::LiveFileOnly | HistoryRetention::PreserveOnReadFailure => {
+                    message_cache::CachedSourceEntry::new(
+                        identity,
+                        path,
+                        fingerprint,
+                        messages.clone(),
+                        Vec::new(),
+                        None,
+                    )
+                }
                 HistoryRetention::RetainObserved { .. } => {
                     message_cache::CachedSourceEntry::new_with_retained_message_keys(
                         identity,
@@ -2517,14 +2783,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
         };
         // The checkpoint describes the live messages, which come first in the
         // entry; retained history follows them.
-        let cache_entry = cache_entry.map(|entry| entry.with_claude_checkpoint(claude_checkpoint));
+        let cache_entry = cache_entry.map(|entry| {
+            let entry = entry.with_claude_checkpoint(claude_checkpoint);
+            if let Some(checkpoint) = droid_checkpoint {
+                return entry.with_droid_checkpoint(checkpoint);
+            }
+            entry
+        });
         apply_pricing_to_messages(&mut messages, pricing);
 
         CachedParseOutcome {
             messages,
             retained_message_keys,
             cache_entry,
-            invalidate_cache: !cacheable,
+            invalidate_cache: !cacheable || retire_cache,
         }
     }
 
@@ -2626,6 +2898,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             messages: parsed.messages,
             cacheable: true,
             claude_checkpoint: parsed.checkpoint,
+            ..SourceParse::default()
         })
     }
 
@@ -2697,8 +2970,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         F: Fn(&Path) -> Vec<UnifiedMessage> + Sync,
     {
         let cache_identity = message_cache::CacheIdentity::for_client(scan_client);
-        let outcomes: Vec<CachedParseOutcome> = scan_result
-            .get(scan_client)
+        let paths = scan_result.get(scan_client);
+        source_cache.preload_namespace(scan_client.as_str(), paths);
+        let outcomes: Vec<CachedParseOutcome> = paths
             .par_iter()
             .map(|path| {
                 let mut outcome =
@@ -3419,7 +3693,6 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 .clone(),
             message_cache::FingerprintStatus::Changed(fingerprint) => fingerprint,
         };
-        let fallback_timestamp = sessions::utils::file_modified_timestamp_ms(path);
 
         if let Some(cached) = cached {
             let reparse_from_start = |invalidate_cache: bool| {
@@ -3464,7 +3737,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                 pricing,
                                 is_headless,
                                 &cached.fallback_timestamp_indices,
-                                fallback_timestamp,
+                                fingerprint.modified_ms(),
                             ),
                             retained_message_keys: HashSet::new(),
                             cache_entry: None,
@@ -3481,14 +3754,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
 
             if !sessions::utils::is_zst_path(path) {
                 if let Some(codex_incremental) = cached.codex_incremental.as_ref() {
-                    if fingerprint.size > codex_incremental.consumed_offset
-                        && message_cache::codex_prefix_matches(path, codex_incremental)
+                    if let Some((parsed, verified)) =
+                        parse_codex_append(path, codex_incremental, fingerprint)
                     {
-                        let parsed = sessions::codex::parse_codex_file_incremental(
-                            path,
-                            codex_incremental.consumed_offset,
-                            codex_incremental.state.clone(),
-                        );
                         if parsed.parse_succeeded && !parsed.unresolved_model_events {
                             let mut raw_messages = cached.messages.clone();
                             let mut fallback_timestamp_indices =
@@ -3512,6 +3780,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                 parsed.consumed_offset,
                                 parsed.state,
                                 fallback_timestamp_indices.clone(),
+                                Some(verified),
                             );
                             if let Some(cache_entry) = cache_entry {
                                 let messages = finalize_codex_messages(
@@ -3519,7 +3788,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                                     pricing,
                                     is_headless,
                                     &fallback_timestamp_indices,
-                                    fallback_timestamp,
+                                    cache_entry.fingerprint.modified_ms(),
                                 );
 
                                 return (
@@ -3597,6 +3866,13 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // suppress legacy JSON overlap by message identity.
     let mut opencode_seen: HashSet<String> = HashSet::new();
     let mut opencode_sqlite_locations: HashMap<String, HashSet<String>> = HashMap::new();
+    source_cache.preload_namespace(
+        ClientId::OpenCode.as_str(),
+        scan_result
+            .opencode_dbs
+            .iter()
+            .chain(scan_result.get(ClientId::OpenCode)),
+    );
 
     for db_path in &scan_result.opencode_dbs {
         let CachedParseOutcome {
@@ -3714,8 +3990,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     let bb_claude_sessions = sessions::bb::claude_sessions_named(&bb_messages);
 
     let claude_home = PathBuf::from(home_dir);
-    let mut claude_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Claude)
+    let claude_paths = scan_result.get(ClientId::Claude);
+    source_cache.preload_namespace(ClientId::Claude.as_str(), claude_paths);
+    let mut claude_outcomes: Vec<CachedParseOutcome> = claude_paths
         .par_iter()
         .map(|path| {
             // Claude Code rewrites a transcript in place on resume/compact,
@@ -3749,8 +4026,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     );
                     SourceParse {
                         messages: parsed.messages,
-                        cacheable: true,
+                        cacheable: parsed.cacheable,
                         claude_checkpoint: parsed.checkpoint,
+                        ..SourceParse::default()
                     }
                 },
                 Some(&|path: &Path,
@@ -3885,8 +4163,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // and the flush filter decides — a `synthetic` request keeps the ones a
     // synthetic gateway served, whether or not codex was asked for by name.
     let mut recorded_codex_turns = RecordedCodexTurns::default();
-    let codex_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = scan_result
-        .get(ClientId::Codex)
+    let codex_paths = scan_result.get(ClientId::Codex);
+    source_cache.preload_namespace(ClientId::Codex.as_str(), codex_paths);
+    let codex_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = codex_paths
         .par_iter()
         .map(|path| {
             let mut outcome =
@@ -3895,7 +4174,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
             (path.clone(), outcome)
         })
         .collect();
-    let mut codex_seen: HashSet<String> = HashSet::new();
+    let mut codex_seen = HashMap::new();
     let inspected_codex_files = codex_outcomes.len();
     let include_codex_diagnostic = include_all || clients.iter().any(|client| client == "codex");
     let mut codex_usage_gaps = CodexUsageGaps::default();
@@ -3915,15 +4194,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     owned_thread = Some(message.session_id.to_string());
                 }
                 openclaw_owned_rollouts.push(message);
-            } else if should_keep_deduped_message(&mut codex_seen, &message) {
-                counted_under_codex |= flush_context.include_all
+            } else {
+                let selected = flush_context.include_all
                     || retain_for_requested_clients(
                         &message.client,
                         &message.model_id,
                         &message.provider_id,
                         &flush_context.requested,
                     );
-                all_messages.push(message);
+                counted_under_codex |=
+                    push_codex_usage(&mut codex_seen, &mut all_messages, message) && selected;
             }
         }
         if let Some(thread) = owned_thread {
@@ -3948,21 +4228,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // virtual combo or include an originally ineligible row.
     all_messages.retain(|message| matches_flush_filter(message, &flush_context));
 
-    // Correlate successful Responses-only OpenCodex combo attempts with
-    // physical models. This changes attribution, never token-counted rows.
-    let (opencodex_attributed, opencodex_claims) =
-        sessions::opencodex::attribute_codex_messages_with_claims(
-            home_dir,
-            use_env_roots,
-            &mut all_messages,
-        );
-    let magpie_attributed = sessions::magpie::attribute_codex_responses(
-        home_dir,
-        use_env_roots,
-        &mut all_messages,
-        &opencodex_claims,
-    );
-    if opencodex_attributed + magpie_attributed > 0 {
+    if attribute_codex_responses(home_dir, use_env_roots, &mut all_messages) > 0 {
         apply_pricing_to_messages(&mut all_messages, pricing);
     }
 
@@ -3984,11 +4250,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     for message in &mut all_messages {
         apply_pricing_if_available(message, pricing);
     }
-    let copilot_otel_sessions: HashSet<SharedStr> = all_messages
-        .iter()
-        .filter(|message| message.client == "copilot")
-        .map(|message| message.session_id.clone())
-        .collect();
+    let copilot_otel_coverage = sessions::copilot_session_state::OtelCoverage::new(&all_messages);
     let mut copilot_desktop_sessions: HashSet<SharedStr> = HashSet::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         let mut desktop_msgs = sessions::copilot_desktop::parse_copilot_desktop_db(db_path);
@@ -3996,7 +4258,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
         all_messages.extend(
             desktop_msgs
                 .into_iter()
-                .filter(|message| !copilot_otel_sessions.contains(&message.session_id))
+                .filter(|message| !copilot_otel_coverage.contains_session(&message.session_id))
                 .map(|mut message| {
                     copilot_desktop_sessions.insert(message.session_id.clone());
                     apply_pricing_if_available(&mut message, pricing);
@@ -4004,45 +4266,36 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 }),
         );
     }
-    let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
-    for file_path in &scan_result.copilot_session_state_files {
-        let mut state_msgs =
-            sessions::copilot_session_state::parse_copilot_session_state_file(file_path);
-        machine_labeler.label_messages(file_path, &mut state_msgs);
-        all_messages.extend(
-            state_msgs
-                .into_iter()
-                .filter(|message| {
-                    !copilot_otel_sessions.contains(&message.session_id)
-                        && !copilot_desktop_sessions.contains(&message.session_id)
-                })
-                .map(|mut message| {
-                    copilot_cli_turn_timestamps
-                        .entry(message.session_id.clone())
-                        .or_default()
-                        .push(message.timestamp);
-                    apply_pricing_if_available(&mut message, pricing);
-                    message
-                }),
-        );
-    }
-    let copilot_cli_turn_index =
-        sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
-    if let Some(db_path) = &scan_result.copilot_session_store_db {
-        let mut session_store_msgs =
-            sessions::copilot_session_store::parse_copilot_session_store_db(db_path);
-        machine_labeler.label_messages(db_path, &mut session_store_msgs);
-        for mut message in session_store_msgs {
-            if copilot_otel_sessions.contains(&message.session_id)
-                || copilot_desktop_sessions.contains(&message.session_id)
-            {
-                continue;
-            }
-            if copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp) {
-                continue;
-            }
+    // The native parsers below report partial reads. Other Copilot lanes do
+    // not yet do so; a mixed scan can submit growth but cannot prove a recount.
+    let mut copilot_proof = (scan_result.get(ClientId::Copilot).is_empty()
+        && scan_result.copilot_desktop_db.is_none()
+        && scan_result.copilot_vscode_sessions.is_empty())
+    .then(CopilotRecountBuilder::default);
+    let copilot_source_reads = copilot_otel_coverage.visit_native(
+        &scan_result.copilot_session_state_files,
+        scan_result.copilot_session_store_db.as_deref(),
+        &copilot_desktop_sessions,
+        |path, usage| {
+            let sessions::copilot_session_state::CopilotUsage {
+                mut message,
+                duplicated_output,
+            } = usage;
+            machine_labeler.label_messages(path, std::slice::from_mut(&mut message));
             apply_pricing_if_available(&mut message, pricing);
+            if let Some(proof) = &mut copilot_proof {
+                proof.record(&message, duplicated_output, &flush_context);
+            }
             all_messages.push(message);
+        },
+    );
+    if copilot_source_reads.discovered > 0 {
+        source_reads.insert(ClientId::Copilot.as_str().to_string(), copilot_source_reads);
+    }
+    if let Some(proof) = copilot_proof.filter(|_| copilot_source_reads.complete()) {
+        let proof = proof.finish();
+        if !proof.is_empty() {
+            recount_proofs.insert(ClientId::Copilot.as_str().to_string(), proof);
         }
     }
     {
@@ -4097,8 +4350,9 @@ fn parse_all_messages_streaming<S: MessageSink>(
         );
     }
 
-    let gemini_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
-        .get(ClientId::Gemini)
+    let gemini_paths = scan_result.get(ClientId::Gemini);
+    source_cache.preload_namespace(ClientId::Gemini.as_str(), gemini_paths);
+    let gemini_outcomes: Vec<(PathBuf, CachedParseOutcome)> = gemini_paths
         .par_iter()
         .map(|path| {
             let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
@@ -4136,6 +4390,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
     // so cold and warm scans can build the same proof from the same messages.
     if include_synthetic || clients.iter().any(|client| client == "cursor") {
         let cursor_paths = scan_result.get(ClientId::Cursor);
+        source_cache.preload_namespace(ClientId::Cursor.as_str(), cursor_paths);
         // Readability comes from the lane's own parse. A warm cache hit serves
         // the rows of an unchanged file, so no history is missing there; only a
         // parse can find a source that no longer reads. Probing every source
@@ -4198,15 +4453,21 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    parse_cached_lane_deduped(
+    // Cache source rows independently. A capture can appear or disappear
+    // without changing any of the files in its corresponding runtime session.
+    let mut mcode = Vec::new();
+    parse_cached_lane_deduped_with_fingerprint(
         &scan_result,
         &mut source_cache,
         pricing,
-        &mut all_messages,
+        &mut mcode,
         &machine_labeler,
         ClientId::Mcode,
+        |_| true,
+        message_cache::SourceFingerprint::check_mcode_path,
         sessions::mcode::parse_mcode_file,
     );
+    all_messages.extend(sessions::mcode::runtime::reconcile(mcode));
 
     parse_cached_lane(
         &scan_result,
@@ -4242,20 +4503,27 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::capy::parse_capy_file,
     );
 
-    parse_cached_lane_deduped_with_fingerprint(
-        &scan_result,
-        &mut source_cache,
-        pricing,
-        &mut all_messages,
-        &machine_labeler,
-        ClientId::FactoryCloud,
-        sessions::factory_cloud::usage_cache_is_eligible,
-        message_cache::SourceFingerprint::check_path_samples_only,
-        sessions::factory_cloud::parse_factory_cloud_file,
-    );
+    // Factory Cloud's daily summaries are scoped independently to an analytics
+    // credential and a Droid session. Reparse them on every report: either
+    // scope can change without modifying usage.json.
+    let mut factory_cloud_seen = HashSet::new();
+    for path in scan_result.get(ClientId::FactoryCloud) {
+        let mut messages = sessions::factory_cloud::parse_factory_cloud_file_with_scope(
+            path,
+            sink.factory_subscription_scope(),
+        );
+        apply_pricing_to_messages(&mut messages, pricing);
+        machine_labeler.label_messages(path, &mut messages);
+        all_messages.extend(
+            messages
+                .into_iter()
+                .filter(|message| should_keep_deduped_message(&mut factory_cloud_seen, message)),
+        );
+    }
 
-    let grok_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Grok)
+    let grok_paths = scan_result.get(ClientId::Grok);
+    source_cache.preload_namespace(ClientId::Grok.as_str(), grok_paths);
+    let grok_outcomes: Vec<CachedParseOutcome> = grok_paths
         .par_iter()
         .map(|path| {
             // Use a Grok-aware fingerprint: legacy output depends on session
@@ -4273,14 +4541,23 @@ fn parse_all_messages_streaming<S: MessageSink>(
             outcome
         })
         .collect();
-    let mut grok_messages = Vec::new();
+    let mut grok_files = Vec::with_capacity(grok_outcomes.len());
     for outcome in grok_outcomes {
-        grok_messages.extend(outcome.messages);
+        grok_files.push(outcome.messages);
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
     }
-    let mut selected_grok_messages = sessions::grok::prefer_unified_log_messages(grok_messages);
+    let grok_messages = sessions::grok::deduplicate_grok_messages(
+        sessions::grok::select_latest_agent_host_snapshots(grok_files),
+    );
+    // When a unified row replaces a legacy usage record or agent-host snapshot,
+    // the reported cost is split across the unified rows by their list-price
+    // estimates once the selector has attributed a model.
+    let mut selected_grok_messages =
+        sessions::grok::prefer_unified_log_messages_with_estimates(grok_messages, |message| {
+            apply_pricing_to_messages(std::slice::from_mut(message), pricing)
+        });
     apply_pricing_to_messages(&mut selected_grok_messages, pricing);
     all_messages.extend(selected_grok_messages);
 
@@ -4380,17 +4657,71 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    let droid_outcomes: Vec<CachedParseOutcome> = scan_result
-        .get(ClientId::Droid)
+    let droid_paths = scan_result.get(ClientId::Droid);
+    source_cache.preload_namespace(ClientId::Droid.as_str(), droid_paths);
+    let droid_outcomes: Vec<CachedParseOutcome> = droid_paths
         .par_iter()
         .map(|path| {
-            let mut outcome = load_or_parse_source_with_fingerprint(
+            fn parse(
+                path: &Path,
+                fingerprint: Option<&message_cache::SourceFingerprint>,
+                previous: Option<(&[UnifiedMessage], sessions::droid::DroidCheckpoint)>,
+            ) -> SourceParse {
+                let parsed = sessions::droid::parse_droid_snapshot(
+                    path,
+                    fingerprint.map_or(sessions::droid::TranscriptSize::Discover, |fingerprint| {
+                        sessions::droid::TranscriptSize::Fingerprinted(
+                            fingerprint.droid_transcript_size(),
+                        )
+                    }),
+                    previous,
+                );
+                let Some(parsed) = parsed else {
+                    // A partial settings write must leave the prior checkpoint
+                    // intact for the next scan with a complete snapshot.
+                    return SourceParse::default();
+                };
+                SourceParse {
+                    cacheable: parsed.cacheable,
+                    retire_cache: parsed.cacheable && parsed.messages.is_empty(),
+                    messages: parsed.messages,
+                    droid_checkpoint: parsed.checkpoint,
+                    ..SourceParse::default()
+                }
+            }
+            let mut outcome = load_or_parse_resumable_source(
                 message_cache::CacheIdentity::for_client(ClientId::Droid),
                 path,
                 &source_cache,
                 pricing,
+                HistoryRetention::PreserveOnReadFailure,
                 message_cache::SourceFingerprint::check_droid_path_samples_only,
-                sessions::droid::parse_droid_file,
+                |path, fingerprint| parse(path, fingerprint, None),
+                Some(&|path, entry, fingerprint| {
+                    if fingerprint.droid_transcript_size()? <= sessions::droid::MAX_TRANSCRIPT_BYTES
+                    {
+                        return None;
+                    }
+                    match entry
+                        .fingerprint
+                        .droid_transcript_prefix_matches(fingerprint)
+                    {
+                        Some(true) => {
+                            let checkpoint = entry.droid_checkpoint.or_else(|| {
+                                sessions::droid::recover_v10_checkpoint(
+                                    path,
+                                    entry.fingerprint.droid_transcript_size()?,
+                                    entry.messages.len(),
+                                )
+                            });
+                            Some(checkpoint.map_or_else(SourceParse::default, |checkpoint| {
+                                parse(path, Some(fingerprint), Some((&entry.messages, checkpoint)))
+                            }))
+                        }
+                        Some(false) => None,
+                        None => Some(SourceParse::default()),
+                    }
+                }),
             );
             machine_labeler.label_messages(path, &mut outcome.messages);
             outcome
@@ -4442,6 +4773,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
 
+        source_cache.preload_namespace(
+            ClientId::Codex.as_str(),
+            openclaw_codex_rollouts.iter().copied(),
+        );
         let rollout_outcomes: Vec<(PathBuf, CodexSourceOutcome)> = openclaw_codex_rollouts
             .par_iter()
             .map(|path| {
@@ -4485,7 +4820,14 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
 
-        let openclaw_db_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
+        source_cache.preload_namespace(
+            ClientId::OpenClaw.as_str(),
+            scan_result
+                .openclaw_dbs
+                .iter()
+                .chain(openclaw_transcripts.iter().copied()),
+        );
+        let mut openclaw_db_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
             .openclaw_dbs
             .par_iter()
             .map(|db_path| {
@@ -4509,7 +4851,7 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 (db_path.clone(), outcome)
             })
             .collect();
-        let openclaw_jsonl_outcomes: Vec<(PathBuf, CachedParseOutcome)> = openclaw_transcripts
+        let mut openclaw_jsonl_outcomes: Vec<(PathBuf, CachedParseOutcome)> = openclaw_transcripts
             .par_iter()
             .map(|path| {
                 let mut outcome = load_or_parse_source(
@@ -4523,9 +4865,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
                 ((*path).clone(), outcome)
             })
             .collect();
+        sessions::openclaw::apply_session_titles(
+            openclaw_db_outcomes
+                .iter_mut()
+                .map(|(path, outcome)| (path.as_path(), outcome.messages.as_mut_slice())),
+            openclaw_jsonl_outcomes
+                .iter_mut()
+                .map(|(path, outcome)| (path.as_path(), outcome.messages.as_mut_slice())),
+        );
         let mut openclaw_seen: HashSet<String> = HashSet::new();
-        // Codex thread id -> the OpenClaw session that mirrored it.
-        let mut mirrored_thread_sessions: HashMap<String, String> = HashMap::new();
+        // Codex thread id -> the OpenClaw session that mirrored it and its title.
+        let mut mirrored_thread_sessions = HashMap::new();
         for (path, outcome) in openclaw_db_outcomes
             .into_iter()
             .chain(openclaw_jsonl_outcomes)
@@ -4536,9 +4886,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
                     .as_deref()
                     .and_then(sessions::openclaw::codex_mirror_turn_from_dedup_key)
                 {
-                    mirrored_thread_sessions
+                    let (session_id, title) = mirrored_thread_sessions
                         .entry(mirror.thread.to_string())
-                        .or_insert_with(|| message.session_id.to_string());
+                        .or_insert_with(|| {
+                            (message.session_id.clone(), message.session_title.clone())
+                        });
+                    // Keep the first session ID, but only show a title all mirrors agree on.
+                    if *session_id != message.session_id || *title != message.session_title {
+                        *title = None;
+                    }
                     if recorded_codex_turns.covers(mirror.thread, mirror.turn) {
                         continue;
                     }
@@ -4554,11 +4910,11 @@ fn parse_all_messages_streaming<S: MessageSink>(
             }
         }
         for mut message in rollout_messages {
-            if let Some(session_id) = mirrored_thread_sessions
-                .get(message.session_id.as_str())
-                .cloned()
+            if let Some((session_id, title)) =
+                mirrored_thread_sessions.get(message.session_id.as_str())
             {
-                message.session_id = session_id.into();
+                message.session_id.clone_from(session_id);
+                message.session_title.clone_from(title);
             }
             if should_keep_deduped_message(&mut openclaw_seen, &message) {
                 all_messages.push(message);
@@ -4566,28 +4922,71 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
-    parse_cached_lane_deduped(
-        &scan_result,
-        &mut source_cache,
-        pricing,
-        &mut all_messages,
-        &machine_labeler,
-        ClientId::Aside,
-        sessions::aside::parse_aside_file,
-    );
+    {
+        let aside_identity = message_cache::CacheIdentity::for_client(ClientId::Aside);
+        let aside_outcomes: Vec<(PathBuf, CachedParseOutcome)> = scan_result
+            .get(ClientId::Aside)
+            .par_iter()
+            .map(|path| {
+                let mut outcome = load_or_parse_source_with_fingerprint_and_policy(
+                    aside_identity,
+                    path,
+                    &source_cache,
+                    pricing,
+                    HistoryRetention::LiveFileOnly,
+                    |path, cached| {
+                        if sessions::aside::is_bayside_sqlite_path(path) {
+                            message_cache::SourceFingerprint::check_sqlite_path(path, cached)
+                        } else {
+                            message_cache::SourceFingerprint::check_path_samples_only(path, cached)
+                        }
+                    },
+                    |path, _| {
+                        let scan = sessions::aside::scan_aside_file(path);
+                        (scan.messages, scan.complete)
+                    },
+                );
+                machine_labeler.label_messages(path, &mut outcome.messages);
+                (path.clone(), outcome)
+            })
+            .collect();
+        let mut aside_seen: HashSet<String> = HashSet::new();
+        for (path, outcome) in aside_outcomes {
+            all_messages.extend(
+                outcome
+                    .messages
+                    .into_iter()
+                    .filter(|message| should_keep_deduped_message(&mut aside_seen, message)),
+            );
+            if let Some(entry) = outcome.cache_entry {
+                source_cache.insert(entry);
+            } else if outcome.invalidate_cache {
+                source_cache.remove(aside_identity, &path);
+            }
+        }
+    }
 
     // Pi branch/fork copies prior assistant records into a new session file
     // (#1306). The parser stamps cross-session keys (`responseId` preferred);
     // this lane drops the copies — first-wins in scan order, same key survives
     // warm cache hits.
-    parse_cached_lane_deduped(
+    // Pi Roam keeps each session in a SQLite store instead of a JSONL file.
+    parse_cached_lane_deduped_with_fingerprint(
         &scan_result,
         &mut source_cache,
         pricing,
         &mut all_messages,
         &machine_labeler,
         ClientId::Pi,
-        sessions::pi::parse_pi_file,
+        |_| true,
+        |path, cached| {
+            if sessions::pi_roam::is_pi_roam_store(path) {
+                message_cache::SourceFingerprint::check_sqlite_path(path, cached)
+            } else {
+                message_cache::SourceFingerprint::check_path_samples_only(path, cached)
+            }
+        },
+        parse_pi_source,
     );
 
     let prime_agent_outcomes: Vec<(
@@ -5032,6 +5431,18 @@ fn parse_all_messages_streaming<S: MessageSink>(
         sessions::empryo::parse_empryo_file,
     );
 
+    // Code AF writes one append-only log. Deduplicate synced copies by
+    // stable row ID when present.
+    parse_cached_lane_deduped(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::Codeaf,
+        sessions::codeaf::parse_codeaf_file,
+    );
+
     // Muse Code `model_completed` records carry usage but never a cost, so
     // every message leaves the parser at 0.0 and pricing is its only cost
     // source. That makes the generic source cache safe here — unlike Junie
@@ -5368,12 +5779,17 @@ fn parse_all_messages_streaming<S: MessageSink>(
         .into_iter()
         .map(|db_path| {
             let mut messages =
-                parse_hermes_sqlite_with_pricing(&db_path, pricing, &hermes_bucket_timezone);
+                sessions::hermes::parse_hermes_sqlite_in(&db_path, &hermes_bucket_timezone);
             machine_labeler.label_messages(&db_path, &mut messages);
             messages
         })
         .collect();
-    all_messages.extend(select_best_covered_hermes_groups(hermes_databases));
+    // Compare replicas before catalog estimates can obscure their SQLite cost sources.
+    all_messages.extend(
+        select_best_covered_hermes_groups(hermes_databases)
+            .into_iter()
+            .map(|msg| apply_hermes_pricing(msg, pricing)),
+    );
 
     if let Some(db_path) = &scan_result.goose_db {
         let mut goose_messages: Vec<UnifiedMessage> = sessions::goose::parse_goose_sqlite(db_path)
@@ -5616,7 +6032,20 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }));
     }
 
+    let mut zed_observed_growth = false;
     for db_path in scan_result.zed_db_paths() {
+        if sink.uses_observed_zed_usage() {
+            let mut messages =
+                sessions::zed::load_observed_usage(&db_path, &mut source_cache, pricing);
+            machine_labeler.label_messages(&db_path, &mut messages);
+            zed_observed_growth |= messages.iter().any(|row| {
+                row.dedup_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with(sessions::zed::OBSERVED_GROWTH_PREFIX))
+            });
+            all_messages.extend(messages);
+            continue;
+        }
         let mut outcome = load_or_parse_sqlite_source(
             message_cache::CacheIdentity::for_client(ClientId::Zed),
             &db_path,
@@ -5629,6 +6058,10 @@ fn parse_all_messages_streaming<S: MessageSink>(
         if let Some(entry) = outcome.cache_entry {
             source_cache.insert(entry);
         }
+    }
+
+    if zed_observed_growth {
+        tui_signal::note_zed_observed_growth();
     }
 
     let kiro_outcomes: Vec<CachedParseOutcome> = scan_result
@@ -5661,9 +6094,15 @@ fn parse_all_messages_streaming<S: MessageSink>(
             source_cache.insert(entry);
         }
     }
-    all_messages.extend(sessions::kiro::suppress_snapshots_covered_by_executions(
-        kiro_file_messages,
-    ));
+    let mut kiro_merged =
+        sessions::kiro::suppress_snapshots_covered_by_executions(kiro_file_messages);
+    // A snapshot can identify an execution that had no model at first parse.
+    for message in &mut kiro_merged {
+        if message.estimate_status == sessions::EstimateStatus::Unpriced {
+            apply_pricing_if_available(message, pricing);
+        }
+    }
+    all_messages.extend(kiro_merged);
 
     if let Some(db_path) = &scan_result.kiro_db {
         let mut kiro_db_messages: Vec<UnifiedMessage> = sessions::kiro::parse_kiro_sqlite(db_path)
@@ -6429,6 +6868,7 @@ impl ModelUsageFold {
                 },
                 model: normalized.clone(),
                 provider: msg.provider_id.to_string(),
+                codex_ollama_tokens: None,
                 input: 0,
                 output: 0,
                 cache_read: 0,
@@ -6458,6 +6898,14 @@ impl ModelUsageFold {
             && !entry.provider.split(", ").any(|p| p == msg.provider_id)
         {
             entry.provider = format!("{}, {}", entry.provider, msg.provider_id);
+        }
+
+        if msg.client == "codex" {
+            let subtotal = entry.codex_ollama_tokens.get_or_insert(0);
+            // Codex's model-provider inference does not yield Ollama.
+            if msg.provider_id.trim().eq_ignore_ascii_case("ollama") {
+                *subtotal = subtotal.saturating_add(msg.tokens.total().max(0));
+            }
         }
 
         // saturating_add so clamped (i64::MAX) buckets from a corrupt source
@@ -6584,6 +7032,10 @@ impl<'a> ModelReportSink<'a> {
 }
 
 impl MessageSink for ModelReportSink<'_> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        true
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         if !message_passes_report_filter(&message, self.options) {
             return;
@@ -6601,6 +7053,13 @@ pub async fn get_model_report(options: ReportOptions) -> Result<ModelReport, Str
 
 /// Generate model totals together with undated usage and Desktop coverage.
 pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2, String> {
+    get_model_report_v2_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn get_model_report_v2_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<ModelReportV2, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -6627,6 +7086,7 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
             options.use_env_roots,
             &options.scanner_settings,
             SourceCachePolicy::Persistent,
+            factory_subscription_scope,
         );
         for message in all_messages {
             sink.accept(message);
@@ -6639,6 +7099,7 @@ pub async fn get_model_report_v2(options: ReportOptions) -> Result<ModelReportV2
             pricing.as_deref(),
             options.use_env_roots,
             &options.scanner_settings,
+            factory_subscription_scope,
             &mut sink,
         )
         .coverage
@@ -6731,6 +7192,13 @@ fn aggregate_monthly_usage_v2_entries(
 }
 
 pub async fn get_monthly_report_v2(options: ReportOptions) -> Result<MonthlyReportV2, String> {
+    get_monthly_report_v2_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn get_monthly_report_v2_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<MonthlyReportV2, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -6745,13 +7213,16 @@ pub async fn get_monthly_report_v2(options: ReportOptions) -> Result<MonthlyRepo
     });
 
     let pricing = load_pricing_for_local_parse().await;
-    let all_messages = parse_all_messages_with_pricing_with_env_strategy(
+    let all_messages = parse_all_messages_with_coverage(
         &home_dir,
         &clients,
         pricing.as_deref(),
         options.use_env_roots,
         &options.scanner_settings,
-    );
+        SourceCachePolicy::Persistent,
+        factory_subscription_scope,
+    )
+    .0;
 
     let filtered = filter_messages_for_report(all_messages, &options);
     let entries = aggregate_monthly_usage_v2_entries(filtered);
@@ -6860,6 +7331,13 @@ fn aggregate_hourly_usage_entries(
 /// Derives the hour slot from `UnifiedMessage.timestamp` (Unix ms).
 /// Falls back to date + "00:00" when timestamp is zero or missing.
 pub async fn get_hourly_report(options: ReportOptions) -> Result<HourlyReport, String> {
+    get_hourly_report_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn get_hourly_report_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<HourlyReport, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -6874,13 +7352,16 @@ pub async fn get_hourly_report(options: ReportOptions) -> Result<HourlyReport, S
     });
 
     let pricing = load_pricing_for_local_parse().await;
-    let all_messages = parse_all_messages_with_pricing_with_env_strategy(
+    let all_messages = parse_all_messages_with_coverage(
         &home_dir,
         &clients,
         pricing.as_deref(),
         options.use_env_roots,
         &options.scanner_settings,
-    );
+        SourceCachePolicy::Persistent,
+        factory_subscription_scope,
+    )
+    .0;
 
     let filtered = filter_messages_for_report(all_messages, &options);
 
@@ -6926,6 +7407,7 @@ async fn generate_graph_with_loaded_pricing(
     pricing: Option<&pricing::PricingService>,
     pricing_requirement: GraphPricingRequirement,
     date_filter_exempt_clients: Option<&BTreeSet<String>>,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
 ) -> Result<GraphResultV2, String> {
     let start = Instant::now();
     let captured_pricing = pricing.map(pricing::PricingService::with_cost_provenance_capture);
@@ -6969,6 +7451,7 @@ async fn generate_graph_with_loaded_pricing(
             pricing,
             options.use_env_roots,
             &options.scanner_settings,
+            factory_subscription_scope,
             &mut collector,
         );
         recovery::apply(
@@ -6989,6 +7472,7 @@ async fn generate_graph_with_loaded_pricing(
             pricing,
             options.use_env_roots,
             &options.scanner_settings,
+            factory_subscription_scope,
             &mut sink,
         )
     };
@@ -7197,6 +7681,10 @@ impl<'a> GraphSink<'a> {
 }
 
 impl MessageSink for GraphSink<'_> {
+    fn uses_observed_zed_usage(&self) -> bool {
+        matches!(self.requirement, GraphPricingRequirement::Lenient)
+    }
+
     fn accept(&mut self, message: UnifiedMessage) {
         let source = self
             .pricing
@@ -7258,6 +7746,7 @@ fn parse_all_messages_streaming_with_env_strategy<S: MessageSink>(
     pricing: Option<&pricing::PricingService>,
     use_env_roots: bool,
     scanner_settings: &scanner::ScannerSettings,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
     sink: &mut S,
 ) -> StreamingParseOutcome {
     parse_all_messages_streaming(
@@ -7267,7 +7756,10 @@ fn parse_all_messages_streaming_with_env_strategy<S: MessageSink>(
         use_env_roots,
         scanner_settings,
         SourceCachePolicy::Persistent,
-        sink,
+        &mut ScopedMessageSink {
+            sink,
+            factory_subscription_scope,
+        },
     )
 }
 
@@ -7355,6 +7847,9 @@ fn prepare_submission_pricing(
     let mut incomplete_cost_dates = BTreeSet::new();
 
     for mut message in messages {
+        if message.client == "hermes" && sessions::hermes::message_cost_day_is_ambiguous(&message) {
+            incomplete_cost_dates.insert(message.date.to_string());
+        }
         let is_unpriced = has_positive_token_usage(&message.tokens)
             && !message.has_authoritative_cost()
             && !pricing.covers_usage_context(&message.pricing_context(), &message.tokens);
@@ -7447,6 +7942,13 @@ pub struct TimeMetricsReport {
 }
 
 pub async fn get_time_metrics_report(options: ReportOptions) -> Result<TimeMetricsReport, String> {
+    get_time_metrics_report_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn get_time_metrics_report_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<TimeMetricsReport, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -7460,13 +7962,16 @@ pub async fn get_time_metrics_report(options: ReportOptions) -> Result<TimeMetri
         clients
     });
 
-    let all_messages = parse_all_messages_with_pricing_with_env_strategy(
+    let all_messages = parse_all_messages_with_coverage(
         &home_dir,
         &clients,
         None,
         options.use_env_roots,
         &options.scanner_settings,
-    );
+        SourceCachePolicy::Persistent,
+        factory_subscription_scope,
+    )
+    .0;
 
     let filtered = filter_messages_for_report(all_messages, &options);
 
@@ -7480,13 +7985,24 @@ pub async fn get_time_metrics_report(options: ReportOptions) -> Result<TimeMetri
 }
 
 /// Version of [`generate_graph`] that retains cost provenance.
+/// Factory subscription requires an explicitly verified session.
 pub async fn generate_graph_v2(options: ReportOptions) -> Result<GraphResultV2, String> {
+    generate_graph_v2_with_factory_session(options, None).await
+}
+
+/// Build a graph using the caller's verified Droid session, never the sidecar.
+#[doc(hidden)]
+pub async fn generate_graph_v2_with_factory_session(
+    options: ReportOptions,
+    verified_factory_session: Option<&str>,
+) -> Result<GraphResultV2, String> {
     let pricing = pricing::PricingService::get_or_init().await?;
     generate_graph_with_loaded_pricing(
         options,
         Some(&pricing),
         GraphPricingRequirement::Lenient,
         None,
+        FactorySubscriptionScope::Verified(verified_factory_session),
     )
     .await
 }
@@ -7502,12 +8018,25 @@ pub async fn generate_submission_graph_v2(
     options: ReportOptions,
     full_history_clients: &BTreeSet<String>,
 ) -> Result<GraphResultV2, String> {
+    generate_submission_graph_v2_with_factory_session(options, full_history_clients, None).await
+}
+
+/// Build the public graph with a Droid user/org identity verified for this
+/// invocation. The caller must resolve the identity from the current Droid
+/// session, not from a usage cache or its sidecar. `None` excludes only the
+/// Factory subscription lane; analytics retains its own credential checks.
+pub async fn generate_submission_graph_v2_with_factory_session(
+    options: ReportOptions,
+    full_history_clients: &BTreeSet<String>,
+    verified_factory_session: Option<&str>,
+) -> Result<GraphResultV2, String> {
     let pricing = pricing::PricingService::get_or_init().await?;
     generate_graph_with_loaded_pricing(
         options,
         Some(&pricing),
         GraphPricingRequirement::Submission,
         Some(full_history_clients),
+        FactorySubscriptionScope::Verified(verified_factory_session),
     )
     .await
 }
@@ -7516,28 +8045,44 @@ pub async fn generate_submission_graph_v2(
 pub async fn generate_local_graph_report_v2(
     options: ReportOptions,
 ) -> Result<GraphResultV2, String> {
+    generate_local_graph_report_v2_in_scope(options, FactorySubscriptionScope::LocalSidecar).await
+}
+
+async fn generate_local_graph_report_v2_in_scope(
+    options: ReportOptions,
+    factory_subscription_scope: FactorySubscriptionScope<'_>,
+) -> Result<GraphResultV2, String> {
     let pricing = load_pricing_for_local_parse().await;
     generate_graph_with_loaded_pricing(
         options,
         pricing.as_deref(),
         GraphPricingRequirement::Lenient,
         None,
+        factory_subscription_scope,
     )
     .await
 }
 
-/// Local graph built from source messages only: exactly what submission reads.
+/// Local graph of the source rows an unscoped submission can read.
 ///
-/// Identical to [`generate_local_graph_report_v2`] — same optional pricing, same
-/// lenient pricing rules — except that it never merges the local recovery
-/// overlay (`recovered-usage-v1.json`). That overlay is local-only and
-/// `tokscale submit` never sends it, so any caller that asks "does this machine
-/// already report this usage?" must not see it. Treating a recovery-only day as
-/// already reported drops the imported row for it while submission never
-/// uploads that day either, and the usage disappears (#1364).
+/// Uses the optional pricing of [`generate_local_graph_report_v2`], but does
+/// not admit Factory subscription rows without a verified session or merge the
+/// local recovery overlay (`recovered-usage-v1.json`). Those rows cannot prove
+/// local overlap for an import; dropping them on that basis loses history
+/// that the local scan does not send (#1364).
 /// Version of [`generate_source_graph_report`] that retains cost provenance.
 pub async fn generate_source_graph_report_v2(
     options: ReportOptions,
+) -> Result<GraphResultV2, String> {
+    generate_source_graph_report_v2_with_factory_session(options, None).await
+}
+
+/// Source-only graph with the caller's verified Droid session. The recovery
+/// overlay is never applied, and a missing session grants no subscription scope.
+#[doc(hidden)]
+pub async fn generate_source_graph_report_v2_with_factory_session(
+    options: ReportOptions,
+    verified_factory_session: Option<&str>,
 ) -> Result<GraphResultV2, String> {
     let pricing = load_pricing_for_local_parse().await;
     generate_graph_with_loaded_pricing(
@@ -7545,6 +8090,7 @@ pub async fn generate_source_graph_report_v2(
         pricing.as_deref(),
         GraphPricingRequirement::LenientSourceOnly,
         None,
+        FactorySubscriptionScope::Verified(verified_factory_session),
     )
     .await
 }
@@ -7801,9 +8347,6 @@ fn apply_pricing_if_available(
     let stale =
         message.cost > 0.0 || message.estimate_status == sessions::EstimateStatus::StaleEstimate;
     let Some(pricing) = pricing else {
-        if message.tokens.total() > 0 {
-            pricing::warn_incomplete_pricing();
-        }
         message.cost = 0.0;
         message.cost_source = CostSource::Unknown;
         message.estimate_status = if stale {
@@ -7813,7 +8356,7 @@ fn apply_pricing_if_available(
         };
         return;
     };
-    let estimate = pricing.estimate_message(message);
+    let estimate = pricing.estimate_before_reconciliation(message);
     message.cost = estimate.cost;
     message.estimate_status = if estimate.coverage {
         sessions::EstimateStatus::CurrentEstimate
@@ -7891,26 +8434,34 @@ fn merge_claude_cross_file_duplicate(
     apply_pricing_if_available(existing, pricing);
 }
 
-fn hermes_candidate_totals(messages: &[UnifiedMessage]) -> ([i128; 6], f64) {
-    let mut tokens = [0_i128; 6];
-    let mut cost = 0.0;
+fn hermes_candidate_totals(messages: &[UnifiedMessage]) -> [([i128; 6], f64); 3] {
+    let mut totals = [([0_i128; 6], 0.0); 3];
     for message in messages {
+        let index = match message.cost_source {
+            CostSource::Unknown => 0,
+            CostSource::ProviderReported => 1,
+            CostSource::Estimated => 2,
+        };
+        let (tokens, cost) = &mut totals[index];
         tokens[0] += message.tokens.input as i128;
         tokens[1] += message.tokens.output as i128;
         tokens[2] += message.tokens.cache_read as i128;
         tokens[3] += message.tokens.cache_write as i128;
         tokens[4] += message.tokens.cache_write_1h as i128;
         tokens[5] += message.tokens.reasoning as i128;
-        cost += message.cost;
+        *cost += message.cost;
     }
-    (tokens, cost)
+    totals
 }
 
 fn hermes_candidates_have_same_usage(a: &[UnifiedMessage], b: &[UnifiedMessage]) -> bool {
-    let (a_tokens, a_cost) = hermes_candidate_totals(a);
-    let (b_tokens, b_cost) = hermes_candidate_totals(b);
-    let cost_scale = a_cost.abs().max(b_cost.abs()).max(1.0);
-    a_tokens == b_tokens && (a_cost - b_cost).abs() <= 1e-9 * cost_scale
+    hermes_candidate_totals(a)
+        .into_iter()
+        .zip(hermes_candidate_totals(b))
+        .all(|((a_tokens, a_cost), (b_tokens, b_cost))| {
+            let cost_scale = a_cost.abs().max(b_cost.abs()).max(1.0);
+            a_tokens == b_tokens && (a_cost - b_cost).abs() <= 1e-9 * cost_scale
+        })
 }
 
 fn hermes_candidate_day_coverage(messages: &[UnifiedMessage]) -> usize {
@@ -7923,8 +8474,8 @@ fn hermes_candidate_day_coverage(messages: &[UnifiedMessage]) -> usize {
 
 /// Select one copy of each Hermes (session, model, provider) group when the
 /// same database is discovered through default and extra roots. A log-split
-/// copy beats a start-day fallback only when their authoritative token and cost
-/// totals agree. Among matching copies, the one covering the most distinct log
+/// copy beats a start-day fallback only when their tokens and costs agree
+/// separately for every recorded cost source. Among matching copies, the one covering the most distinct log
 /// days wins; ties keep the first database. Mismatched totals always keep the
 /// first database rather than replacing a complete row with a stale partial copy.
 ///
@@ -8013,6 +8564,17 @@ fn select_best_covered_hermes_groups(databases: Vec<Vec<UnifiedMessage>>) -> Vec
     selected
 }
 
+fn apply_hermes_pricing(
+    mut message: UnifiedMessage,
+    pricing: Option<&pricing::PricingService>,
+) -> UnifiedMessage {
+    if message.cost <= 0.0 {
+        apply_pricing_if_available(&mut message, pricing);
+    }
+    message
+}
+
+#[cfg(test)]
 fn parse_hermes_sqlite_with_pricing(
     db_path: &Path,
     pricing: Option<&pricing::PricingService>,
@@ -8020,12 +8582,7 @@ fn parse_hermes_sqlite_with_pricing(
 ) -> Vec<UnifiedMessage> {
     sessions::hermes::parse_hermes_sqlite_in(db_path, bucket_timezone)
         .into_iter()
-        .map(|mut msg| {
-            if msg.cost <= 0.0 {
-                apply_pricing_if_available(&mut msg, pricing);
-            }
-            msg
-        })
+        .map(|msg| apply_hermes_pricing(msg, pricing))
         .collect()
 }
 
@@ -8108,7 +8665,18 @@ fn parse_local_unified_messages_deferred_resolved(
     Ok((filter_unified_messages(messages, &options), pending_save))
 }
 
+/// A local client scan without a verified subscription scope; Factory
+/// analytics remain independent of the subscription lane.
 pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages, String> {
+    parse_local_clients_with_codex_rollouts(options, None)
+}
+
+/// Optionally collect local rollout IDs from the same scan, including files
+/// with no usage messages. These IDs never participate in usage accounting.
+pub fn parse_local_clients_with_codex_rollouts(
+    options: LocalParseOptions,
+    rollout_ids: Option<&mut HashSet<String>>,
+) -> Result<ParsedMessages, String> {
     let start = Instant::now();
 
     let home_dir = get_home_dir_string(&options.home_dir)?;
@@ -8356,8 +8924,8 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     // the ones a synthetic gateway served whether or not codex was named.
     let mut openclaw_owned_rollouts: Vec<UnifiedMessage> = Vec::new();
     let mut recorded_codex_turns = RecordedCodexTurns::default();
-    let mut codex_seen: HashSet<String> = HashSet::new();
-    let mut codex_msgs: Vec<ParsedMessage> = Vec::new();
+    let mut codex_seen = HashMap::new();
+    let mut codex_msgs = Vec::new();
     let inspected_codex_files = codex_files.len();
     let include_codex_diagnostic = include_all || requested.contains("codex");
     let mut codex_usage_gaps = CodexUsageGaps::default();
@@ -8377,17 +8945,16 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
                     owned_thread = Some(message.session_id.to_string());
                 }
                 openclaw_owned_rollouts.push(message);
-            } else if should_keep_deduped_message(&mut codex_seen, &message)
-                && (include_all
+            } else {
+                let selected = include_all
                     || retain_for_requested_clients(
                         &message.client,
                         &message.model_id,
                         &message.provider_id,
                         &requested,
-                    ))
-            {
-                counted_under_codex = true;
-                codex_msgs.push(unified_to_parsed(&message));
+                    );
+                counted_under_codex |=
+                    push_codex_usage(&mut codex_seen, &mut codex_msgs, message) && selected;
             }
         }
         if let Some(thread) = owned_thread {
@@ -8398,9 +8965,22 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
             }
         }
     }
+    // Keep the original source filter and the same gateway precedence as
+    // the priced lane. Local client counts must agree with warm reports.
+    codex_msgs.retain(|message| {
+        include_all
+            || retain_for_requested_clients(
+                &message.client,
+                &message.model_id,
+                &message.provider_id,
+                &requested,
+            )
+    });
+    attribute_codex_responses(&home_dir, options.use_env_roots, &mut codex_msgs);
     let codex_count = codex_msgs.len() as i32;
     counts.set(ClientId::Codex, codex_count);
-    messages.extend(codex_msgs);
+    messages.extend(codex_msgs.iter().map(unified_to_parsed));
+    drop(codex_msgs);
 
     let mut copilot_unified_msgs: Vec<_> = scan_result
         .get(ClientId::Copilot)
@@ -8412,53 +8992,24 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         })
         .collect();
     copilot_unified_msgs = sessions::copilot::merge_copilot_messages(copilot_unified_msgs);
-    let copilot_otel_sessions: HashSet<SharedStr> = copilot_unified_msgs
-        .iter()
-        .map(|message| message.session_id.clone())
-        .collect();
+    let copilot_otel_coverage =
+        sessions::copilot_session_state::OtelCoverage::new(&copilot_unified_msgs);
     let mut copilot_desktop_sessions: HashSet<SharedStr> = HashSet::new();
     if let Some(db_path) = &scan_result.copilot_desktop_db {
         for message in sessions::copilot_desktop::parse_copilot_desktop_db(db_path)
             .into_iter()
-            .filter(|message| !copilot_otel_sessions.contains(&message.session_id))
+            .filter(|message| !copilot_otel_coverage.contains_session(&message.session_id))
         {
             copilot_desktop_sessions.insert(message.session_id.clone());
             copilot_unified_msgs.push(message);
         }
     }
-    let mut copilot_cli_turn_timestamps: HashMap<SharedStr, Vec<i64>> = HashMap::new();
-    for file_path in &scan_result.copilot_session_state_files {
-        for message in sessions::copilot_session_state::parse_copilot_session_state_file(file_path)
-            .into_iter()
-            .filter(|message| {
-                !copilot_otel_sessions.contains(&message.session_id)
-                    && !copilot_desktop_sessions.contains(&message.session_id)
-            })
-        {
-            copilot_cli_turn_timestamps
-                .entry(message.session_id.clone())
-                .or_default()
-                .push(message.timestamp);
-            copilot_unified_msgs.push(message);
-        }
-    }
-    let copilot_cli_turn_index =
-        sessions::copilot_session_state::SessionStateTurnIndex::new(copilot_cli_turn_timestamps);
-    if let Some(db_path) = &scan_result.copilot_session_store_db {
-        let session_store_msgs =
-            sessions::copilot_session_store::parse_copilot_session_store_db(db_path);
-        for message in session_store_msgs {
-            if copilot_otel_sessions.contains(&message.session_id)
-                || copilot_desktop_sessions.contains(&message.session_id)
-            {
-                continue;
-            }
-            if copilot_cli_turn_index.overlaps(&message.session_id, message.timestamp) {
-                continue;
-            }
-            copilot_unified_msgs.push(message);
-        }
-    }
+    copilot_otel_coverage.visit_native(
+        &scan_result.copilot_session_state_files,
+        scan_result.copilot_session_store_db.as_deref(),
+        &copilot_desktop_sessions,
+        |_, usage| copilot_unified_msgs.push(usage.message),
+    );
     {
         let existing_dedup_keys: HashSet<String> = copilot_unified_msgs
             .iter()
@@ -8597,6 +9148,17 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
                 sessions::openclaw::OpenClawJsonlKind::CodexHomeOther => {}
             }
         }
+        // The scanner gives OpenClaw exclusive ownership of rollouts in its
+        // agents tree. They still confirm local coverage of a shared index.
+        if let Some(ids) = rollout_ids {
+            ids.extend(
+                scan_result
+                    .get(ClientId::Codex)
+                    .iter()
+                    .chain(openclaw_codex_rollouts.iter().copied())
+                    .filter_map(|path| sessions::codex::index_thread_id_from_rollout_path(path)),
+            );
+        }
         let mut rollout_messages: Vec<UnifiedMessage> = openclaw_owned_rollouts;
         let location_rollouts: Vec<(
             Vec<UnifiedMessage>,
@@ -8712,7 +9274,7 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     let pi_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Pi)
         .par_iter()
-        .flat_map(|path| sessions::pi::parse_pi_file(path))
+        .flat_map(|path| parse_pi_source(path))
         .collect();
     let mut pi_seen: HashSet<String> = HashSet::new();
     let pi_msgs: Vec<ParsedMessage> = pi_msgs_raw
@@ -9036,6 +9598,21 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::Empryo, empryo_count);
     messages.extend(empryo_msgs);
 
+    let codeaf_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::Codeaf)
+        .par_iter()
+        .flat_map(|path| sessions::codeaf::parse_codeaf_file(path))
+        .collect();
+    let mut codeaf_seen: HashSet<String> = HashSet::new();
+    let codeaf_msgs: Vec<ParsedMessage> = codeaf_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut codeaf_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    let codeaf_count = summed_parsed_message_count(&codeaf_msgs);
+    counts.set(ClientId::Codeaf, codeaf_count);
+    messages.extend(codeaf_msgs);
+
     let muse_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Muse)
         .par_iter()
@@ -9072,9 +9649,12 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
         .flat_map(|path| sessions::mcode::parse_mcode_file(path))
         .collect();
     let mut mcode_seen = HashSet::new();
-    let mcode_msgs: Vec<ParsedMessage> = mcode_raw
+    let mcode = mcode_raw
         .into_iter()
         .filter(|message| should_keep_deduped_message(&mut mcode_seen, message))
+        .collect();
+    let mcode_msgs: Vec<ParsedMessage> = sessions::mcode::runtime::reconcile(mcode)
+        .into_iter()
         .map(|message| unified_to_parsed(&message))
         .collect();
     let mcode_count = summed_parsed_message_count(&mcode_msgs);
@@ -9219,14 +9799,10 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     let fx_msgs: Vec<ParsedMessage> = scan_result
         .get(ClientId::Fx)
         .par_iter()
-        .flat_map(|path| {
-            sessions::fx::parse_fx_file(path)
-                .into_iter()
-                .map(|mut msg| {
-                    msg.refresh_derived_fields();
-                    unified_to_parsed(&msg)
-                })
-                .collect::<Vec<_>>()
+        .flat_map(|path| sessions::fx::parse_fx_file(path))
+        .map(|mut msg| {
+            msg.refresh_derived_fields();
+            unified_to_parsed(&msg)
         })
         .collect();
     let fx_count = summed_parsed_message_count(&fx_msgs);
@@ -9414,7 +9990,12 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     let factory_cloud_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::FactoryCloud)
         .par_iter()
-        .flat_map(|path| sessions::factory_cloud::parse_factory_cloud_file(path))
+        .flat_map(|path| {
+            sessions::factory_cloud::parse_factory_cloud_file_with_scope(
+                path,
+                FactorySubscriptionScope::Verified(None),
+            )
+        })
         .collect();
     let mut factory_cloud_seen: HashSet<String> = HashSet::new();
     let factory_cloud_msgs: Vec<ParsedMessage> = factory_cloud_msgs_raw
@@ -9598,11 +10179,15 @@ pub fn parse_local_clients(options: LocalParseOptions) -> Result<ParsedMessages,
     counts.set(ClientId::WorkBuddy, workbuddy_count);
     messages.extend(workbuddy_msgs);
 
-    let grok_messages: Vec<UnifiedMessage> = scan_result
-        .get(ClientId::Grok)
-        .par_iter()
-        .flat_map(|path| sessions::grok::parse_grok_file(path))
-        .collect();
+    let grok_messages = sessions::grok::deduplicate_grok_messages(
+        sessions::grok::select_latest_agent_host_snapshots(
+            scan_result
+                .get(ClientId::Grok)
+                .par_iter()
+                .map(|path| sessions::grok::parse_grok_file(path))
+                .collect(),
+        ),
+    );
     let grok_msgs: Vec<ParsedMessage> = sessions::grok::prefer_unified_log_messages(grok_messages)
         .into_iter()
         .map(|msg| unified_to_parsed(&msg))
@@ -9712,6 +10297,33 @@ pub async fn parse_local_unified_messages_with_pricing(
     )
 }
 
+/// Parse pricing explanations without treating a Factory sidecar as authority.
+#[doc(hidden)]
+pub async fn parse_local_unified_messages_for_pricing_diagnostics(
+    options: LocalParseOptions,
+    pricing: Option<&pricing::PricingService>,
+) -> Result<Vec<UnifiedMessage>, String> {
+    parse_local_messages_with_session(options, pricing, None)
+}
+
+fn parse_local_messages_with_session(
+    options: LocalParseOptions,
+    pricing: Option<&pricing::PricingService>,
+    verified_factory_session: Option<&str>,
+) -> Result<Vec<UnifiedMessage>, String> {
+    let (home_dir, clients) = resolve_local_parse_request(&options)?;
+    let (messages, _) = parse_all_messages_with_coverage(
+        &home_dir,
+        &clients,
+        pricing,
+        options.use_env_roots,
+        &options.scanner_settings,
+        SourceCachePolicy::Persistent,
+        FactorySubscriptionScope::Verified(verified_factory_session),
+    );
+    Ok(filter_unified_messages(messages, &options))
+}
+
 /// Parse local messages without reading or writing the persistent source cache.
 ///
 /// A fresh in-memory cache is still shared by every source parsed during this
@@ -9746,6 +10358,17 @@ pub async fn parse_local_unified_messages(
     )
 }
 
+/// Parse a session report under the caller's verified Factory identity. Pass
+/// `None` for TUI views: only independent analytics rows may enter those totals.
+#[doc(hidden)]
+pub async fn parse_local_unified_messages_with_factory_session(
+    options: LocalParseOptions,
+    verified_factory_session: Option<&str>,
+) -> Result<Vec<UnifiedMessage>, String> {
+    let pricing = load_pricing_for_local_parse().await;
+    parse_local_messages_with_session(options, pricing.as_deref(), verified_factory_session)
+}
+
 /// Parse and filter local messages while deferring only the durable source-cache write.
 ///
 /// This is an internal integration surface for the TUI. The returned messages
@@ -9758,6 +10381,15 @@ pub async fn parse_local_unified_messages_deferred(
     let (home_dir, clients) = resolve_local_parse_request(&options)?;
     let pricing = load_pricing_for_local_parse().await;
     parse_local_unified_messages_deferred_resolved(options, &home_dir, &clients, pricing.as_deref())
+}
+
+/// Parse one file of the Pi scan: a Pi Roam session store or a Pi transcript.
+fn parse_pi_source(path: &Path) -> Vec<UnifiedMessage> {
+    if sessions::pi_roam::is_pi_roam_store(path) {
+        sessions::pi_roam::parse_pi_roam_store(path)
+    } else {
+        sessions::pi::parse_pi_file(path)
+    }
 }
 
 fn unified_to_parsed(msg: &UnifiedMessage) -> ParsedMessage {
@@ -9794,6 +10426,38 @@ fn should_keep_deduped_message(seen_keys: &mut HashSet<String>, message: &Unifie
         .dedup_key
         .as_ref()
         .is_none_or(|key| seen_keys.insert(key.clone()))
+}
+
+/// Preserve the first usage row as before. A copied rollout that disagrees
+/// about the response cannot supply reliable gateway evidence in either order.
+fn push_codex_usage(
+    seen: &mut HashMap<String, usize>,
+    messages: &mut Vec<UnifiedMessage>,
+    message: UnifiedMessage,
+) -> bool {
+    if let Some(key) = &message.dedup_key {
+        if let Some(&index) = seen.get(key) {
+            let kept = &mut messages[index];
+            if kept.codex_response_id != message.codex_response_id || kept.tokens != message.tokens
+            {
+                kept.codex_response_id = None;
+            }
+            return false;
+        }
+        seen.insert(key.clone(), messages.len());
+    }
+    messages.push(message);
+    true
+}
+
+fn attribute_codex_responses(
+    home: &str,
+    use_env_roots: bool,
+    messages: &mut [UnifiedMessage],
+) -> usize {
+    let (attributed, claims) =
+        sessions::opencodex::attribute_codex_messages_with_claims(home, use_env_roots, messages);
+    attributed + sessions::magpie::attribute_codex_responses(home, use_env_roots, messages, &claims)
 }
 
 fn reconcile_omp_responses(
@@ -9836,6 +10500,35 @@ fn reconcile_omp_responses(
     let mut seen = HashSet::new();
     messages.retain(|message| should_keep_deduped_message(&mut seen, message));
     messages
+}
+
+/// Orca can copy a conversation from the default CLI home and then
+/// append to it. Keep every database, including divergent tails and
+/// unreadable replicas that must block incomplete recount proofs.
+fn orca_replica_names(scan: &scanner::ScanResult) -> HashSet<&std::ffi::OsStr> {
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    let mut orca = HashSet::new();
+    for path in scan.get(ClientId::AntigravityCli) {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if !seen.insert(name) {
+            duplicates.insert(name);
+        }
+        if path.ancestors().nth(3).is_some_and(|p| {
+            p.parent().is_some_and(|parent| parent.ends_with("orca"))
+                && p.file_name().is_some_and(|name| {
+                    scanner::ORCA_ANTIGRAVITY_SESSION_CONTAINERS
+                        .iter()
+                        .any(|container| name == *container)
+                })
+        }) {
+            orca.insert(name);
+        }
+    }
+    orca.retain(|name| duplicates.contains(name));
+    orca
 }
 
 type AntigravitySourceParser = fn(&Path) -> Vec<UnifiedMessage>;
@@ -9889,13 +10582,20 @@ fn parse_antigravity_family_messages(
         ),
     ];
 
+    let replicas = orca_replica_names(scan_result);
     let mut db_messages = Vec::new();
     for (client, parse) in db_sources {
         let mut source_messages: Vec<UnifiedMessage> = scan_result
             .get(client)
             .par_iter()
             .flat_map_iter(|path| {
-                let mut messages = parse(path);
+                let mut messages = if client == ClientId::AntigravityCli
+                    && path.file_name().is_some_and(|name| replicas.contains(name))
+                {
+                    sessions::antigravity_cli::parse_cli_replica(path, false).0
+                } else {
+                    parse(path)
+                };
                 machine_labeler.label_messages(path, &mut messages);
                 messages
             })
@@ -9908,12 +10608,96 @@ fn parse_antigravity_family_messages(
         db_messages.extend(source_messages);
     }
 
+    let covered_session_ids: HashSet<SharedStr> = antigravity_authoritative
+        .iter()
+        .chain(db_messages.iter())
+        .chain(antigravity_fallback.iter())
+        .map(|message| message.session_id.clone())
+        .collect();
+    let transcript_fallback = parse_uncovered_antigravity_transcripts(
+        scan_result,
+        covered_session_ids,
+        pricing,
+        machine_labeler,
+    );
+
     let mut messages = Vec::new();
     messages.extend(antigravity_authoritative);
     messages.extend(db_messages);
+    messages.extend(transcript_fallback.messages);
     messages.extend(antigravity_fallback);
 
     dedupe_antigravity_family_messages(messages)
+}
+
+struct AntigravityTranscriptFallback {
+    messages: Vec<UnifiedMessage>,
+    client_reads: Vec<(ClientId, usize, usize)>,
+}
+
+fn parse_uncovered_antigravity_transcripts(
+    scan_result: &scanner::ScanResult,
+    mut covered_session_ids: HashSet<SharedStr>,
+    pricing: Option<&pricing::PricingService>,
+    machine_labeler: &machine_label::MachineLabeler,
+) -> AntigravityTranscriptFallback {
+    let mut all_messages = Vec::new();
+    let mut client_reads = Vec::new();
+
+    for (client, transcript_paths) in [
+        (
+            ClientId::AntigravityCli,
+            &scan_result.antigravity_cli_transcripts,
+        ),
+        (
+            ClientId::AntigravityExtension,
+            &scan_result.antigravity_extension_transcripts,
+        ),
+    ] {
+        let uncovered_paths: Vec<&PathBuf> = transcript_paths
+            .iter()
+            .filter(|path| {
+                sessions::antigravity_cli::antigravity_transcript_session_id(path)
+                    .is_none_or(|id| !covered_session_ids.contains(id.as_str()))
+            })
+            .collect();
+        if uncovered_paths.is_empty() {
+            continue;
+        }
+        let parsed_transcripts: Vec<(Vec<UnifiedMessage>, bool)> = uncovered_paths
+            .par_iter()
+            .map(|path| {
+                let (mut msgs, ok) = sessions::antigravity_cli::parse_antigravity_transcript_file(
+                    path,
+                    client.as_str(),
+                );
+                machine_labeler.label_messages(path, &mut msgs);
+                (msgs, ok)
+            })
+            .collect();
+        let failed = parsed_transcripts.iter().filter(|(_, ok)| !*ok).count();
+        client_reads.push((client, uncovered_paths.len(), failed));
+
+        let mut source_messages = Vec::new();
+        for (msgs, _) in parsed_transcripts {
+            source_messages.extend(msgs);
+        }
+
+        if let Some(pricing) = pricing {
+            for message in &mut source_messages {
+                apply_pricing_if_available(message, Some(pricing));
+            }
+        }
+        for message in &source_messages {
+            covered_session_ids.insert(message.session_id.clone());
+        }
+        all_messages.extend(source_messages);
+    }
+
+    AntigravityTranscriptFallback {
+        messages: all_messages,
+        client_reads,
+    }
 }
 
 fn parse_antigravity_family_messages_with_recount_proofs(
@@ -9983,13 +10767,20 @@ fn parse_antigravity_family_messages_with_recount_proofs(
     ];
 
     let mut db_messages = Vec::new();
+    let replicas = orca_replica_names(scan_result);
     let mut db_v1_messages = Vec::new();
     for (client, parse) in db_sources {
         let paths = scan_result.get(client);
         let parsed_triplets: Vec<(Vec<UnifiedMessage>, Vec<UnifiedMessage>, bool)> = paths
             .par_iter()
             .map(|path| {
-                let (mut current, mut v1, ok) = parse(path);
+                let (mut current, mut v1, ok) = if client == ClientId::AntigravityCli
+                    && path.file_name().is_some_and(|name| replicas.contains(name))
+                {
+                    sessions::antigravity_cli::parse_cli_replica(path, true)
+                } else {
+                    parse(path)
+                };
                 machine_labeler.label_messages(path, &mut current);
                 machine_labeler.label_messages(path, &mut v1);
                 (current, v1, ok)
@@ -10024,9 +10815,48 @@ fn parse_antigravity_family_messages_with_recount_proofs(
         db_v1_messages.extend(source_v1_messages);
     }
 
+    let covered_session_ids: HashSet<SharedStr> = antigravity_authoritative
+        .iter()
+        .chain(db_messages.iter())
+        .chain(antigravity_fallback.iter())
+        .map(|message| message.session_id.clone())
+        .collect();
+    let transcript_fallback = parse_uncovered_antigravity_transcripts(
+        scan_result,
+        covered_session_ids,
+        pricing,
+        machine_labeler,
+    );
+    for (client, discovered, failed) in transcript_fallback.client_reads {
+        let summary = source_reads
+            .entry(client.as_str().to_string())
+            .or_insert_with(|| SourceReadSummary {
+                discovered: 0,
+                unreadable: 0,
+            });
+        summary.discovered += discovered;
+        summary.unreadable += failed;
+        let read_ok = client_read_ok
+            .entry(client.as_str().to_string())
+            .or_insert(true);
+        *read_ok &= failed == 0;
+    }
+
+    // Earlier versions did not read these transcripts. A SQLite recount is
+    // only a proof on days the fallback did not add to this client's snapshot.
+    let mut transcript_days = BTreeMap::<String, BTreeSet<String>>::new();
+    for message in &transcript_fallback.messages {
+        if let Some((date, _)) = flushed_message_identity(message, flush_context) {
+            transcript_days
+                .entry(message.client.to_string())
+                .or_default()
+                .insert(date);
+        }
+    }
     let mut messages = Vec::new();
     messages.extend(antigravity_authoritative);
     messages.extend(db_messages);
+    messages.extend(transcript_fallback.messages);
     messages.extend(antigravity_fallback);
 
     let mut v1_messages = Vec::new();
@@ -10059,7 +10889,10 @@ fn parse_antigravity_family_messages_with_recount_proofs(
         if !client_read_ok.get(&client).copied().unwrap_or(false) {
             continue;
         }
-        let proof = builder.finish();
+        let mut proof = builder.finish();
+        if let Some(dates) = transcript_days.get(&client) {
+            proof.retain(|date, _| !dates.contains(date));
+        }
         let has_diff = proof
             .values()
             .flat_map(|models| models.values())
@@ -10072,9 +10905,8 @@ fn parse_antigravity_family_messages_with_recount_proofs(
     (messages, proofs)
 }
 
-/// Deduplicate only response IDs within the Antigravity family. Missing IDs
-/// stay separate because identical token counts and timestamps are not proof
-/// that two independent generations are the same call.
+/// Use response IDs across the family and exact generation identities
+/// within Orca replicas. Equal counts and timestamps alone are insufficient.
 fn dedupe_antigravity_family_messages(messages: Vec<UnifiedMessage>) -> Vec<UnifiedMessage> {
     let mut seen_response_ids = HashSet::new();
     messages
@@ -10155,7 +10987,10 @@ pub fn parsed_to_unified(msg: &ParsedMessage, cost: f64) -> UnifiedMessage {
         pricing_model_id: msg.pricing_model_id.clone(),
         estimate_status: msg.estimate_status,
         copilot_context: None,
+        copilot_request: None,
         claude_entry_uuid: Default::default(),
+        codex_response_id: None,
+        grok_snapshot_updated_at: None,
         machine_label: None,
     }
 }
@@ -10175,12 +11010,13 @@ mod tests {
         parse_local_unified_messages, parse_local_unified_messages_deferred, parsed_to_unified,
         paths, prepare_submission_pricing, pricing, retain_for_requested_clients, scanner,
         select_best_covered_hermes_groups, select_local_parse_pricing, sessions, unified_to_parsed,
-        validate_priced_messages, ClientId, GraphPricingRequirement, GraphSink, GroupBy,
-        LocalParseOptions, MessageSink, MonthlyReportV2, MonthlyUsage, MonthlyUsageV2,
-        ReportOptions, SourceCachePolicy, TokenBreakdown, UnifiedMessage, UnpricedSubmissionUsage,
-        AMBIGUOUS_MODEL_PRICING_REASON, GRAPH_SINK_BATCH, INCOMPLETE_MODEL_PRICING_REASON,
-        MISSING_MODEL_PRICING_REASON, ROUTING_LABEL_UNPRICED_REASON, UNKNOWN_WORKSPACE_LABEL,
-        UNVERIFIED_MODEL_IDENTITY_REASON, UNVERIFIED_PROVIDER_IDENTITY_REASON,
+        validate_priced_messages, ClientId, FactorySubscriptionScope, GraphPricingRequirement,
+        GraphSink, GroupBy, LocalParseOptions, MessageSink, MonthlyReportV2, MonthlyUsage,
+        MonthlyUsageV2, ReportOptions, SourceCachePolicy, TokenBreakdown, UnifiedMessage,
+        UnpricedSubmissionUsage, AMBIGUOUS_MODEL_PRICING_REASON, GRAPH_SINK_BATCH,
+        INCOMPLETE_MODEL_PRICING_REASON, MISSING_MODEL_PRICING_REASON,
+        ROUTING_LABEL_UNPRICED_REASON, UNKNOWN_WORKSPACE_LABEL, UNVERIFIED_MODEL_IDENTITY_REASON,
+        UNVERIFIED_PROVIDER_IDENTITY_REASON,
     };
     // Kept as its own statement rather than folded into the list above: that list
     // is edited by nearly every PR that touches this file, and sharing it made
@@ -10366,6 +11202,278 @@ mod tests {
                 &transcript,
             )
             .is_some());
+    }
+
+    #[test]
+    fn antigravity_orca_replicas_preserve_both_tails_and_recount_coverage() {
+        for container in scanner::ORCA_ANTIGRAVITY_SESSION_CONTAINERS {
+            assert_antigravity_orca_replica_coverage(container);
+        }
+    }
+
+    fn assert_antigravity_orca_replica_coverage(container: &str) {
+        use crate::sessions::antigravity_cli::write_test_conversation_for_cache;
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join(".gemini/antigravity-cli/conversations");
+        let orca = dir
+            .path()
+            .join(format!(".config/orca/{container}/abc/conversations"));
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::create_dir_all(&orca).unwrap();
+        let model = Some("gemini-3-flash-a");
+        let common = [(model, None, "shared"), (model, None, "")];
+        let mut original = common.to_vec();
+        original.push((model, None, "old-tail"));
+        original.push((model, None, ""));
+        write_test_conversation_for_cache(&default.join("same.db"), &original);
+
+        let mut migrated = common.to_vec();
+        migrated.push((model, None, "new-tail"));
+        // Different blob at the same position, and a repeated blob at a
+        // new position, must both survive without a response ID.
+        migrated.push((Some("other-model"), None, ""));
+        migrated.push((model, None, ""));
+        write_test_conversation_for_cache(&orca.join("same.db"), &migrated);
+        write_test_conversation_for_cache(&orca.join("independent.db"), &[(model, None, "")]);
+        let mut scan = scanner::scan_all_clients_with_scanner_settings(
+            dir.path().to_str().unwrap(),
+            &["antigravity-cli".into()],
+            false,
+            &Default::default(),
+        );
+        let labeler = machine_label::MachineLabeler::default();
+        assert_eq!(scan.get(ClientId::AntigravityCli).len(), 3);
+        let report = parse_antigravity_family_messages(&scan, None, &labeler);
+        assert_eq!(report.len(), 8);
+        assert_eq!(report.iter().map(|m| m.tokens.input).sum::<i64>(), 4000);
+        assert!(report
+            .iter()
+            .any(|m| m.session_id == "independent" && m.dedup_key.is_none()));
+
+        let context = FlushContext {
+            pricing: None,
+            include_all: true,
+            requested: HashSet::new(),
+            include_synthetic: true,
+            timezone: Some(crate::bucket_tz::BucketTimezone::Local),
+            local_machine_label: None,
+        };
+        let mut reads = BTreeMap::new();
+        let (submitted, _) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan, None, &labeler, &context, &mut reads,
+        );
+        assert_eq!(submitted.len(), report.len());
+        assert_eq!(reads["antigravity-cli"].discovered, 3);
+        assert_eq!(reads["antigravity-cli"].unreadable, 0);
+        scan.get_mut(ClientId::AntigravityCli)
+            .push(orca.join("missing.db"));
+        let (partial, proofs) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan, None, &labeler, &context, &mut reads,
+        );
+        assert_eq!(partial.len(), report.len());
+        assert_eq!(reads["antigravity-cli"].unreadable, 1);
+        assert!(!proofs.contains_key("antigravity-cli"));
+    }
+
+    #[test]
+    fn antigravity_transcript_fallback_covers_missing_and_empty_dbs_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        fn enc_varint(field: u64, mut value: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut tag = field << 3;
+            while tag >= 0x80 {
+                out.push((tag as u8 & 0x7f) | 0x80);
+                tag >>= 7;
+            }
+            out.push(tag as u8);
+            while value >= 0x80 {
+                out.push((value as u8 & 0x7f) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+            out
+        }
+
+        fn enc_len(field: u64, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut tag = (field << 3) | 2;
+            while tag >= 0x80 {
+                out.push((tag as u8 & 0x7f) | 0x80);
+                tag >>= 7;
+            }
+            out.push(tag as u8);
+            let mut len = payload.len();
+            while len >= 0x80 {
+                out.push((len as u8 & 0x7f) | 0x80);
+                len >>= 7;
+            }
+            out.push(len as u8);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Conv A: DB has gen_metadata rows AND a transcript -> the DB wins.
+        let db_a = root.join("conversations/conv-a.db");
+        std::fs::create_dir_all(db_a.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_a).unwrap();
+            conn.execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, size integer);")
+                .unwrap();
+            for (idx, (time, input)) in
+                [("2026-12-05T06:00:00Z", 100), ("2026-12-07T06:00:00Z", 50)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let ts = chrono::DateTime::parse_from_rfc3339(time)
+                    .unwrap()
+                    .timestamp() as u64;
+                let gen9 = enc_len(4, &enc_varint(1, ts));
+                let mut usage = enc_varint(1, 1132); // v1 wrongly adds the model enum to input.
+                usage.extend(enc_varint(2, input));
+                usage.extend(enc_varint(9, 20));
+                usage.extend(enc_varint(10, 20));
+                usage.extend(enc_len(11, format!("resp-a-{idx}").as_bytes()));
+                let mut chat_model = enc_len(4, &usage);
+                chat_model.extend(enc_len(9, &gen9));
+                chat_model.extend(enc_len(19, b"gemini-4-neon"));
+                conn.execute(
+                    "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, 0)",
+                    rusqlite::params![idx, enc_len(1, &chat_model)],
+                )
+                .unwrap();
+            }
+        }
+        let tr_a = root.join("brain/conv-a/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_a.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_a,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T05:00:00Z","model":"gemini-4-neon","input_tokens":100,"cache_read_tokens":0,"output_tokens":50}"#,
+        )
+        .unwrap();
+
+        // Conv B: empty DB (0 gen_metadata rows) -> falls back to transcript.
+        let db_b = root.join("conversations/conv-b.db");
+        {
+            let conn = rusqlite::Connection::open(&db_b).unwrap();
+            conn.execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, size integer);")
+                .unwrap();
+        }
+        let tr_b = root.join("brain/conv-b/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_b.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_b,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T06:00:00Z","model":"gemini-4-neon","input_tokens":200,"cache_read_tokens":20,"cache_write_tokens":10,"output_tokens":30}"#,
+        )
+        .unwrap();
+
+        // Conv C: no DB at all -> falls back to transcript.
+        let tr_c = root.join("brain/conv-c/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_c.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_c,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-08T07:00:00Z","model":"gemini-3.5-flash-lite","input_tokens":300,"cache_read_tokens":0,"output_tokens":40}"#,
+        )
+        .unwrap();
+
+        // Conv D: covered by antigravity-cache -> cache wins, transcript skipped.
+        let cache_d = root.join("cache-d.jsonl");
+        std::fs::write(
+            &cache_d,
+            r#"{"type":"usage","sessionId":"conv-d","modelId":"claude-sonnet-4.6","timestamp":1711200000000,"input":400,"output":60,"reasoning":0,"responseId":"resp-d"}"#,
+        )
+        .unwrap();
+        let tr_d = root.join("brain/conv-d/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_d.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr_d,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-07T08:00:00Z","model":"claude-sonnet-4.6","input_tokens":400,"cache_read_tokens":0,"output_tokens":60}"#,
+        )
+        .unwrap();
+
+        let mut scan_result = scanner::ScanResult::default();
+        scan_result.get_mut(ClientId::Antigravity).push(cache_d);
+        scan_result.get_mut(ClientId::AntigravityCli).push(db_a);
+        scan_result.get_mut(ClientId::AntigravityCli).push(db_b);
+        scan_result.antigravity_cli_transcripts = vec![tr_a, tr_b, tr_c, tr_d];
+
+        let machine_labeler = machine_label::MachineLabeler::default();
+        let direct = parse_antigravity_family_messages(&scan_result, None, &machine_labeler);
+        assert_eq!(direct.len(), 5);
+        let direct_inputs: i64 = direct.iter().map(|m| m.tokens.input).sum();
+        assert_eq!(direct_inputs, 100 + 50 + 200 + 300 + 400);
+
+        let flush_context = FlushContext {
+            pricing: None,
+            include_all: true,
+            requested: HashSet::new(),
+            include_synthetic: true,
+            timezone: Some(crate::bucket_tz::BucketTimezone::Pinned(chrono_tz::UTC)),
+            local_machine_label: None,
+        };
+        let mut source_reads = BTreeMap::new();
+        let (recount_msgs, proofs) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan_result,
+            None,
+            &machine_labeler,
+            &flush_context,
+            &mut source_reads,
+        );
+        assert_eq!(recount_msgs.len(), 5);
+        assert_eq!(
+            recount_msgs.iter().map(|m| m.tokens.input).sum::<i64>(),
+            100 + 50 + 200 + 300 + 400
+        );
+        let proof = &proofs["antigravity-cli"];
+        assert_eq!(
+            proof.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["2026-12-05"]
+        );
+        let old_db_row = &proof["2026-12-05"].values().next().unwrap();
+        assert_eq!(old_db_row.previous.tokens.input, 1232);
+        assert_eq!(old_db_row.corrected.tokens.input, 100);
+        assert!(recount_msgs
+            .iter()
+            .any(|msg| msg.session_id == "conv-b" && msg.tokens.cache_write == 10));
+        assert_eq!(source_reads["antigravity-cli"].discovered, 4);
+        assert_eq!(source_reads["antigravity-cli"].unreadable, 0);
+
+        // Missing transcript propagates unreadable count into source_reads.
+        let tr_missing = root.join("brain/conv-missing/.system_generated/logs/transcript.jsonl");
+        scan_result.antigravity_cli_transcripts.push(tr_missing);
+        use std::io::Write as _;
+        let tr_partial = root.join("brain/conv-partial/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(tr_partial.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(&tr_partial).unwrap();
+        writeln!(
+            file,
+            "{{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":900,\"content\":\"{}\"}}",
+            "x".repeat(16 * 1024 * 1024),
+        )
+        .unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"PLANNER_RESPONSE","model":"gemini-3.5-flash-lite","input_tokens":50}}"#,
+        )
+        .unwrap();
+        drop(file);
+        scan_result.antigravity_cli_transcripts.push(tr_partial);
+        let mut reads_with_missing = BTreeMap::new();
+        let (partial, proofs) = parse_antigravity_family_messages_with_recount_proofs(
+            &scan_result,
+            None,
+            &machine_labeler,
+            &flush_context,
+            &mut reads_with_missing,
+        );
+        assert_eq!(partial.len(), 6);
+        assert!(partial
+            .iter()
+            .any(|m| m.session_id == "conv-partial" && m.tokens.input == 50));
+        assert!(!proofs.contains_key("antigravity-cli"));
+        assert_eq!(reads_with_missing["antigravity-cli"].discovered, 6);
+        assert_eq!(reads_with_missing["antigravity-cli"].unreadable, 2);
     }
 
     #[test]
@@ -11382,6 +12490,153 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn copilot_partial_otel_preserves_native_requests_in_both_scan_paths() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let copilot_dir = source_home.path().join(".copilot");
+        let event_dir = copilot_dir.join("session-state/mixed");
+        let otel_dir = copilot_dir.join("otel");
+        std::fs::create_dir_all(&event_dir).unwrap();
+        std::fs::create_dir_all(&otel_dir).unwrap();
+        std::fs::write(
+            event_dir.join("events.jsonl"),
+            concat!(
+                r#"{"type":"session.start","data":{"sessionId":"mixed"}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:00:00Z","data":{"usage":{"model":"gpt-4o","inputTokens":10,"serviceRequestId":"before","copilotUsage":{"totalNanoAiu":50000000000}}}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00.100Z","data":{"usage":{"model":"gpt-4.1","inputTokens":20,"serviceRequestId":"overlap"}}}"#, "\n",
+                r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":30,"serviceRequestId":"parallel"}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let span = |session, trace, input, request_id| {
+            serde_json::json!({
+                "type": "span", "name": "chat", "traceId": trace, "spanId": "chat",
+                "startTime": [1793534459, 0], "endTime": [1793534460, 0],
+                "attributes": {
+                    "gen_ai.operation.name": "chat", "gen_ai.conversation.id": session,
+                    "gen_ai.response.model": "gpt-4.1", "gen_ai.usage.input_tokens": input,
+                    "github.copilot.service_request_id": request_id
+                }
+            })
+        };
+        let exact = r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":35,"serviceRequestId":"exact"}}}"#;
+        let parallel = r#"{"type":"session.usage_record","timestamp":"2026-11-01T12:01:00Z","data":{"usage":{"model":"gpt-4.1","inputTokens":35}}}"#;
+        for (session, first, second) in [
+            ("exact-first", exact, parallel),
+            ("exact-last", parallel, exact),
+        ] {
+            std::fs::write(
+                copilot_dir.join(format!("session-state/{session}.jsonl")),
+                format!("{first}\n{second}\n"),
+            )
+            .unwrap();
+        }
+        // The summary covers only the middle turn. The earlier native request
+        // must survive even though a later chat shares this session.
+        let summary = serde_json::json!({
+            "type": "span", "name": "invoke_agent", "traceId": "trace-summary", "spanId": "agent",
+            "startTime": [1793534429, 0], "endTime": [1793534431, 0],
+            "attributes": {
+                "gen_ai.operation.name": "invoke_agent", "gen_ai.conversation.id": "aggregate",
+                "gen_ai.response.model": "gpt-4.1", "gen_ai.usage.input_tokens": 12
+            }
+        });
+        let spans = [
+            span("mixed", "trace-a", 30, "overlap"),
+            span("store-only", "trace-b", 40, "store-overlap"),
+            span("exact-first", "trace-first", 35, "exact"),
+            span("exact-last", "trace-last", 35, "exact"),
+            summary,
+            span("aggregate", "trace-chat", 13, "chat"),
+        ];
+        std::fs::write(
+            otel_dir.join("partial.jsonl"),
+            spans.map(|row| row.to_string()).join("\n"),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(copilot_dir.join("session-store.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, created_at TEXT);
+             CREATE TABLE assistant_usage_events (
+                 id INTEGER PRIMARY KEY, session_id TEXT, turn_index INTEGER,
+                 model TEXT, copilot_usage_model TEXT, input_tokens INTEGER,
+                 output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                 reasoning_tokens INTEGER, total_nano_aiu INTEGER, duration_ms INTEGER,
+                 created_at TEXT
+             );
+             INSERT INTO assistant_usage_events (session_id, model, input_tokens, created_at)
+             VALUES ('mixed', 'gpt-4.1', 20, '2026-11-01T12:01:00.105Z'),
+                    ('aggregate', 'gpt-4.1', 11, '2026-11-01T12:00:00Z'),
+                    ('aggregate', 'gpt-4.1', 12, '2026-11-01T12:00:30Z'),
+                    ('aggregate', 'gpt-4.1', 13, '2026-11-01T12:01:00Z'),
+                    ('store-only', 'gpt-4.1', 40, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 40, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 50, '2026-11-01T12:01:00.003Z'),
+                    ('store-only', 'gpt-4.1', 60, '2026-11-01T12:02:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let expected = vec![
+            ("aggregate".into(), "gpt-4.1".into(), 11),
+            ("aggregate".into(), "gpt-4.1".into(), 12),
+            ("aggregate".into(), "gpt-4.1".into(), 13),
+            ("exact-first".into(), "gpt-4.1".into(), 35),
+            ("exact-first".into(), "gpt-4.1".into(), 35),
+            ("exact-last".into(), "gpt-4.1".into(), 35),
+            ("exact-last".into(), "gpt-4.1".into(), 35),
+            ("mixed".into(), "gpt-4.1".into(), 30),
+            ("mixed".into(), "gpt-4.1".into(), 30),
+            ("mixed".into(), "gpt-4o".into(), 10),
+            ("store-only".into(), "gpt-4.1".into(), 40),
+            ("store-only".into(), "gpt-4.1".into(), 40),
+            ("store-only".into(), "gpt-4.1".into(), 50),
+            ("store-only".into(), "gpt-4.1".into(), 60),
+        ];
+        let clients = ["copilot".to_string()];
+        for pass in ["cold", "warm"] {
+            let messages = parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &clients,
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            );
+            let mut rows: Vec<_> = messages
+                .iter()
+                .map(|m| (m.session_id.clone(), m.model_id.clone(), m.tokens.input))
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(rows, expected, "{pass}");
+            assert!(messages
+                .iter()
+                .any(|m| m.model_id == "gpt-4o" && m.cost == 0.5));
+        }
+
+        let direct = parse_local_clients(LocalParseOptions {
+            home_dir: Some(source_home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(clients.to_vec()),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: scanner::ScannerSettings::default(),
+        })
+        .unwrap();
+        let mut rows: Vec<_> = direct
+            .messages
+            .into_iter()
+            .map(|m| (m.session_id, m.model_id, m.input))
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "direct");
+        assert_eq!(direct.counts.get(ClientId::Copilot), expected.len() as i32);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn copilot_store_turns_only_overlap_file_turns_in_both_scan_paths() {
         let cache_home = tempfile::TempDir::new().unwrap();
         let source_home = tempfile::TempDir::new().unwrap();
@@ -11569,8 +12824,8 @@ mod tests {
         let sess_a_dir = copilot_dir.join("session-state/sess-a");
         std::fs::create_dir_all(&sess_a_dir).unwrap();
         let sess_a_content = r#"{"type":"session.start","data":{"sessionId":"sess-a","context":{"cwd":"/repo-a"}},"id":"start-a","timestamp":"2026-11-01T10:00:00.000Z"}
-{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":1000,"outputTokens":100,"cacheReadTokens":500,"cacheWriteTokens":200,"reasoningTokens":50,"cost":1.0,"copilotUsage":{"totalNanoAiu":50000000000}}},"id":"ev-a1","timestamp":"2026-11-01T10:01:00.000Z"}
-{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":500,"outputTokens":50,"cacheReadTokens":200,"cacheWriteTokens":0,"reasoningTokens":10,"cost":1.0,"copilotUsage":{"totalNanoAiu":10000000000}}},"id":"ev-a2","timestamp":"2026-11-01T10:02:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-6.1-sol","inputTokens":1000,"outputTokens":100,"cacheReadTokens":500,"cacheWriteTokens":200,"reasoningTokens":50,"cost":1.0,"copilotUsage":{"totalNanoAiu":50000000000,"tokenDetails":[{"tokenType":"output","tokenCount":100}]}}},"id":"ev-a1","timestamp":"2026-11-01T10:01:00.000Z"}
+{"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":500,"outputTokens":50,"cacheReadTokens":200,"cacheWriteTokens":0,"reasoningTokens":10,"cost":1.0,"copilotUsage":{"totalNanoAiu":10000000000,"tokenDetails":[{"tokenType":"output","tokenCount":50}]}}},"id":"ev-a2","timestamp":"2026-11-01T10:02:00.000Z"}
 {"type":"session.usage_checkpoint","data":{"accountingSnapshot":{"tokenDetails":{"input":{"tokenCount":9999}}}},"id":"chk-1","timestamp":"2026-11-01T10:02:30.000Z"}
 {"type":"session.shutdown","data":{"modelMetrics":{"gpt-6.1-sol":{"usage":{"inputTokens":1000,"outputTokens":100,"cacheReadTokens":500,"cacheWriteTokens":200,"reasoningTokens":50}}}},"id":"shut-1","timestamp":"2026-11-01T10:03:00.000Z"}
 {"type":"session.usage_record","data":{"usage":{"model":"gpt-6-luna","inputTokens":
@@ -11709,10 +12964,11 @@ mod tests {
             .collect();
         assert_eq!(a_msgs.len(), 2);
         assert_eq!(a_msgs[0].tokens.input, 300);
-        assert_eq!(a_msgs[0].tokens.output, 100);
+        assert_eq!(a_msgs[0].tokens.output, 50); // 100 - 50 reasoning
         assert_eq!(a_msgs[0].tokens.reasoning, 50);
         assert_eq!(a_msgs[1].tokens.input, 300);
-        assert_eq!(a_msgs[1].tokens.output, 50);
+        assert_eq!(a_msgs[1].tokens.output, 40); // 50 - 10 reasoning
+        assert_eq!(a_msgs[1].tokens.reasoning, 10);
 
         let b_msgs: Vec<_> = messages
             .iter()
@@ -13420,6 +14676,91 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn tencent_buddy_prompt_overlap_keeps_cold_and_warm_totals_and_cost_in_sync() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = redirect_cache_home(home.path());
+        let pricing = pricing::PricingService::new_with_custom(
+            pricing::custom::CustomPricing::load_from_str(
+                r#"{"models":{"audit-buddy-model":{"input_cost_per_token":0,"output_cost_per_token":0,"cache_read_input_token_cost":1}}}"#,
+                Path::new("synthetic.json"),
+            ),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        for (client, stale_version) in [(ClientId::CodeBuddy, 3), (ClientId::WorkBuddy, 5)] {
+            let dir = home
+                .path()
+                .join(format!(".{}/projects/proj", client.as_str()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("session.jsonl");
+            std::fs::write(&path,
+                r#"{"id":"a","timestamp":1780000000100,"type":"message","role":"assistant","status":"completed","sessionId":"session","providerData":{"model":"audit-buddy-model","messageId":"a"},"message":{"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5,"cache_read_input_tokens":4}}}
+{"id":"b","timestamp":1780000000200,"type":"message","role":"assistant","status":"completed","sessionId":"session","providerData":{"model":"audit-buddy-model","messageId":"b"},"message":{"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,"cache_read_input_tokens":3}}}"#,
+            ).unwrap();
+            let identity =
+                message_cache::CacheIdentity::for_client_at_version(client, stale_version);
+            let mut stale = UnifiedMessage::new(
+                client.as_str(),
+                "audit-buddy-model",
+                "tencent",
+                "session",
+                1780000000100,
+                TokenBreakdown {
+                    input: -1,
+                    output: 2,
+                    cache_read: 4,
+                    ..TokenBreakdown::default()
+                },
+                4.0,
+            );
+            stale.mark_estimated_cost();
+            message_cache::write_test_source_shard(identity, &path, vec![stale]);
+            let scan = || {
+                parse_all_messages_with_pricing_with_cache_policy(
+                    home.path().to_str().unwrap(),
+                    &[client.as_str().to_string()],
+                    Some(&pricing),
+                    false,
+                    &scanner::ScannerSettings::default(),
+                    SourceCachePolicy::Persistent,
+                )
+            };
+            let cold = scan();
+            let cache = message_cache::SourceMessageCache::load();
+            let persisted = cache
+                .get(message_cache::CacheIdentity::for_client(client), &path)
+                .unwrap();
+            assert!(persisted
+                .messages
+                .iter()
+                .map(|row| &row.tokens)
+                .eq(cold.iter().map(|row| &row.tokens)));
+            let warm = scan();
+            assert_eq!(cold, warm, "{client:?}");
+            assert_eq!(warm.len(), 2, "{client:?}");
+            let models = aggregate_model_usage_entries(warm.clone(), &GroupBy::Model);
+            assert_eq!(models[0].input, 7);
+            assert_eq!(models[0].cache_read, 6);
+            assert_eq!(models[0].output, 4);
+            assert_eq!(models[0].cost, 6.0);
+            let sessions = crate::aggregator::aggregate_by_session_v2(warm.clone());
+            assert_eq!(sessions[0].totals.tokens, 17);
+            let graph = build_graph_from_messages(
+                warm,
+                Some(&pricing),
+                GraphPricingRequirement::Submission,
+                std::time::Instant::now(),
+                &crate::bucket_tz::BucketTimezone::Local,
+            )
+            .unwrap();
+            assert_eq!(graph.summary.total_tokens, 17);
+            assert_eq!(graph.summary.total_cost, 6.0);
+            assert!(graph.incomplete_cost_dates.is_empty());
+        }
+    }
+
+    #[test]
     fn workbuddy_counts_a_copied_provider_call_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut detailed = Vec::new();
@@ -13727,6 +15068,333 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_hermes_graph_preserves_sqlite_cost_provenance() {
+        use crate::CostProvenanceKind;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let model = "claude-sonnet-4-5";
+        for (session, actual) in [
+            ("modern-actual", 1.25),
+            ("modern-estimate", 0.0),
+            ("modern-mixed", 1.25),
+            ("legacy-actual", 1.25),
+            ("legacy-estimate", 0.0),
+            ("legacy-zero", 0.0),
+        ] {
+            insert_hermes_session(&conn, session, model, 2, 100, 25, actual);
+        }
+        conn.execute_batch(
+            "UPDATE session_model_usage SET estimated_cost_usd = 0.75;
+             INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task,
+                 input_tokens, output_tokens, estimated_cost_usd
+             ) VALUES ('modern-mixed', 'claude-sonnet-4-5', 'anthropic', 'aux', 100, 25, 0.75);
+             DELETE FROM session_model_usage WHERE session_id LIKE 'legacy-%';
+             UPDATE sessions SET estimated_cost_usd = 0.75 WHERE id LIKE 'legacy-%';
+             UPDATE sessions SET actual_cost_usd = NULL WHERE id = 'legacy-estimate';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let timezone = crate::bucket_tz::BucketTimezone::Local;
+        let messages = super::parse_hermes_sqlite_with_pricing(&db_path, None, &timezone);
+        for row in &messages {
+            assert_eq!(
+                super::needs_pricing_warning(row),
+                row.session_id == "legacy-zero"
+            );
+        }
+        let sessions = crate::aggregator::aggregate_by_session_v2(messages.clone());
+        for (id, kind, cost, tokens) in [
+            (
+                "modern-actual",
+                CostProvenanceKind::ProviderReported,
+                1.25,
+                125,
+            ),
+            ("modern-estimate", CostProvenanceKind::Estimated, 0.75, 125),
+            ("modern-mixed", CostProvenanceKind::Mixed, 2.0, 250),
+            (
+                "legacy-actual",
+                CostProvenanceKind::ProviderReported,
+                1.25,
+                125,
+            ),
+            ("legacy-estimate", CostProvenanceKind::Estimated, 0.75, 125),
+            ("legacy-zero", CostProvenanceKind::Unknown, 0.0, 125),
+        ] {
+            let graph = build_graph_from_messages(
+                messages
+                    .iter()
+                    .filter(|message| message.session_id.as_str() == id)
+                    .cloned()
+                    .collect(),
+                None,
+                GraphPricingRequirement::Lenient,
+                std::time::Instant::now(),
+                &timezone,
+            )
+            .unwrap();
+            assert_eq!(graph.summary.total_tokens, tokens, "{id}");
+            assert_eq!(graph.summary.total_cost, cost, "{id}");
+            assert_eq!(graph.summary.cost_provenance().kind, kind, "{id}");
+            assert_eq!(graph.contributions.len(), 1, "{id}");
+            let day = &graph.contributions[0];
+            assert_eq!(day.totals.cost_provenance().kind, kind, "{id}");
+            assert_eq!(day.clients.len(), 1, "{id}");
+            assert_eq!(day.clients[0].cost_provenance().kind, kind, "{id}");
+
+            let session = sessions
+                .iter()
+                .find(|session| session.session_id == id)
+                .unwrap();
+            assert_eq!(session.totals.tokens, tokens, "{id}");
+            assert_eq!(session.totals.messages, 2, "{id}");
+            assert_eq!(session.totals.cost, cost, "{id}");
+            assert_eq!(
+                session.totals.cost_provenance.as_ref().unwrap().kind,
+                kind,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn hermes_unpriced_task_keeps_actual_cost_and_marks_day_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let model = "audit-unpriced-hermes-model";
+        insert_hermes_session(&conn, "partial", model, 2, 1_500, 150, 1.25);
+        conn.execute(
+            "INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task, input_tokens,
+                 output_tokens, actual_cost_usd, estimated_cost_usd
+             ) VALUES ('partial', ?1, 'anthropic', 'aux', 1500, 150, 0, 0)",
+            [model],
+        )
+        .unwrap();
+        drop(conn);
+        let tz = crate::bucket_tz::BucketTimezone::from_pinned_name(Some("UTC"));
+        let unrelated = pricing::PricingService::new(unrelated_litellm_dataset(), HashMap::new());
+        let calculate = |pricing: &pricing::PricingService| {
+            let messages = super::parse_hermes_sqlite_with_pricing(&db_path, Some(pricing), &tz);
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages.iter().map(|row| row.message_count).sum::<i32>(), 2);
+            build_graph_from_messages(
+                messages,
+                Some(pricing),
+                GraphPricingRequirement::Submission,
+                std::time::Instant::now(),
+                &tz,
+            )
+            .unwrap()
+        };
+        let partial = calculate(&unrelated);
+        assert_eq!(partial.summary.total_tokens, 3_300);
+        assert_eq!(partial.summary.total_cost, 1.25);
+        assert_eq!(
+            partial.summary.cost_provenance().kind,
+            crate::CostProvenanceKind::Mixed
+        );
+        assert_eq!(partial.unpriced_submission_usage.len(), 1);
+        assert_eq!(partial.unpriced_submission_usage[0].total_tokens, 1_650);
+        assert_eq!(
+            partial.incomplete_cost_dates,
+            BTreeSet::from([partial.contributions[0].date.clone()])
+        );
+
+        let custom = pricing::custom::CustomPricing::from_models(HashMap::from([(
+            model.to_string(),
+            pricing::ModelPricing {
+                input_cost_per_token: Some(0.001),
+                output_cost_per_token: Some(0.001),
+                ..Default::default()
+            },
+        )]));
+        let covered =
+            pricing::PricingService::new_with_custom(custom, HashMap::new(), HashMap::new());
+        let complete = calculate(&covered);
+        assert_eq!(complete.summary.total_tokens, 3_300);
+        assert!((complete.summary.total_cost - 2.90).abs() < 1e-12);
+        assert!(complete.incomplete_cost_dates.is_empty());
+    }
+
+    #[test]
+    fn hermes_split_days_keep_task_sources_and_group_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db_path);
+        let session = "cross-day-cost-sources";
+        insert_hermes_session(&conn, session, "claude-sonnet-4", 6, 100, 25, 1.25);
+        conn.execute_batch(
+            "INSERT INTO session_model_usage (
+                 session_id, model, billing_provider, task, input_tokens,
+                 output_tokens, estimated_cost_usd
+             ) VALUES ('cross-day-cost-sources', 'claude-sonnet-4', 'anthropic', 'aux', 60, 15, 0.75),
+                      ('cross-day-cost-sources', 'claude-sonnet-4', 'anthropic', 'title', 40, 10, 0);",
+        ).unwrap();
+        drop(conn);
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("agent.log"),
+            format!(
+                "{}\n{}\n",
+                hermes_api_call_log_line(session, 1, "2026-04-05 12:00:00,000", 120),
+                hermes_api_call_log_line(session, 2, "2026-04-06 12:00:00,000", 80),
+            ),
+        )
+        .unwrap();
+        let messages = sessions::hermes::parse_hermes_sqlite(&db_path);
+        assert_eq!(messages.len(), 6);
+        let keys: HashSet<_> = messages
+            .iter()
+            .map(|msg| msg.dedup_key.as_deref())
+            .collect();
+        assert_eq!(keys.len(), messages.len());
+        assert_eq!(messages.iter().map(|msg| msg.message_count).sum::<i32>(), 6);
+        let mut by_source = BTreeMap::new();
+        for msg in &messages {
+            let source = match msg.cost_source {
+                crate::CostSource::Unknown => "unknown",
+                crate::CostSource::Estimated => "estimated",
+                crate::CostSource::ProviderReported => "reported",
+            };
+            let totals = by_source.entry(source).or_insert((0, 0.0));
+            totals.0 += msg.tokens.total();
+            totals.1 += msg.cost;
+            assert_eq!(
+                sessions::hermes::message_logged_day(msg),
+                Some(msg.date.as_str())
+            );
+        }
+        assert_eq!(by_source["unknown"], (50, 0.0));
+        assert_eq!(by_source["estimated"], (75, 0.75));
+        assert_eq!(by_source["reported"], (125, 1.25));
+        let days = aggregate_by_date_v2(messages);
+        assert_eq!(
+            days.iter().map(|day| day.totals.tokens).collect::<Vec<_>>(),
+            [150, 100]
+        );
+    }
+
+    #[test]
+    fn hermes_day_cost_follows_its_source_and_guards_ambiguous_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let conn = create_hermes_sqlite_db(&db);
+        // A user-supplied ID containing the marker must not mark a clear day uncertain.
+        let session = "cross-day-cost:__hermes_ambiguous_cost_day_v1__:custom-id";
+        let model = "audit-hermes-unknown-model";
+        insert_hermes_session(&conn, session, model, 2, 0, 100, 2.0);
+        conn.execute(
+            "INSERT INTO session_model_usage (session_id, model, billing_provider, task, input_tokens)
+             VALUES (?1, ?2, 'anthropic', 'title', 100)",
+            [session, model],
+        ).unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let start = "2026-04-05";
+        let end = "2026-04-06";
+        let write_logs = |buckets: [(i64, i64); 2]| {
+            let lines: String = [start, end].into_iter().zip(buckets).enumerate().map(|(i, (day, (input, output)))| {
+                format!("{day} 12:00:00,000 INFO [{session}] agent.conversation_loop: API call #{}: model={model} provider=anthropic in={input} out={output} total={} latency=1s cache=0/{input} (0%) id=gen-{}\n", i + 1, input + output, i + 1)
+            }).collect();
+            std::fs::write(logs.join("agent.log"), lines).unwrap();
+        };
+        let pricing = pricing::PricingService::new(unrelated_litellm_dataset(), HashMap::new());
+        let tz = crate::bucket_tz::BucketTimezone::Local;
+        let graph = || {
+            let messages = super::parse_hermes_sqlite_with_pricing(&db, Some(&pricing), &tz);
+            build_graph_from_messages(
+                messages,
+                Some(&pricing),
+                GraphPricingRequirement::Submission,
+                std::time::Instant::now(),
+                &tz,
+            )
+            .unwrap()
+        };
+
+        write_logs([(100, 0), (0, 100)]);
+        let disjoint = graph();
+        assert_eq!(
+            disjoint.incomplete_cost_dates,
+            BTreeSet::from([start.to_string()])
+        );
+        assert_eq!(disjoint.unpriced_submission_usage[0].total_tokens, 100);
+        let day_costs = disjoint
+            .contributions
+            .iter()
+            .map(|day| (day.date.as_str(), day.totals.tokens, day.totals.cost))
+            .collect::<Vec<_>>();
+        assert_eq!(day_costs, [(start, 100, 0.0), (end, 100, 2.0)]);
+
+        conn.execute("UPDATE session_model_usage SET input_tokens = 199, output_tokens = 0 WHERE actual_cost_usd > 0", []).unwrap();
+        conn.execute(
+            "UPDATE session_model_usage SET input_tokens = 1 WHERE task = 'title'",
+            [],
+        )
+        .unwrap();
+        write_logs([(100, 0), (100, 0)]);
+        let ambiguous = graph();
+        assert_eq!(ambiguous.summary.total_tokens, 200);
+        assert_eq!(ambiguous.summary.total_cost, 2.0);
+        assert_eq!(ambiguous.unpriced_submission_usage[0].total_tokens, 1);
+        assert_eq!(
+            ambiguous.incomplete_cost_dates,
+            BTreeSet::from([start.to_string(), end.to_string()])
+        );
+    }
+
+    #[test]
+    fn hermes_replica_cannot_replace_missing_cost_with_extra_log_days() {
+        let mut charged = UnifiedMessage::new(
+            "hermes",
+            "audit-hermes-unknown-model",
+            "anthropic",
+            "session",
+            1775390400000,
+            TokenBreakdown {
+                input: 100,
+                ..Default::default()
+            },
+            2.0,
+        );
+        charged.mark_provider_reported_cost();
+        let mut unpriced = charged.clone();
+        unpriced.cost = 0.0;
+        unpriced.cost_source = crate::CostSource::Unknown;
+        unpriced.estimate_status = sessions::EstimateStatus::Unpriced;
+        let mut logged_day_a = charged.clone();
+        let mut logged_day_b = charged.clone();
+        logged_day_a.cost = 1.0;
+        logged_day_b.cost = 1.0;
+        logged_day_a.dedup_key = Some("hermes:session:__hermes_logged_day_v1__:2026-04-05".into());
+        logged_day_b.dedup_key = Some("hermes:session:__hermes_logged_day_v1__:2026-04-06".into());
+        let selected = select_best_covered_hermes_groups(vec![
+            vec![charged, unpriced],
+            vec![logged_day_a, logged_day_b],
+        ]);
+        let pricing = pricing::PricingService::new(unrelated_litellm_dataset(), HashMap::new());
+        let graph = build_graph_from_messages(
+            selected,
+            Some(&pricing),
+            GraphPricingRequirement::Submission,
+            std::time::Instant::now(),
+            &crate::bucket_tz::BucketTimezone::Local,
+        )
+        .unwrap();
+        assert_eq!(graph.summary.total_tokens, 200);
+        assert_eq!(graph.summary.total_cost, 2.0);
+        assert_eq!(graph.incomplete_cost_dates.len(), 1);
+        assert_eq!(graph.unpriced_submission_usage[0].total_tokens, 100);
     }
 
     #[test]
@@ -14150,6 +15818,7 @@ mod tests {
             ("openai/gpt-5.4(high)", "gpt-5.4"),
             ("x-ai/grok-4.7", "grok-4.7"),
             ("Google/Gemini-3.8-Flash", "gemini-3.8-flash"),
+            ("nodecode/nodecode-cyber-v1", "nodecode-cyber-v1"),
         ] {
             assert_eq!(normalize_syntactic(raw), canonical, "{raw}");
         }
@@ -14168,6 +15837,8 @@ mod tests {
             // reseller or nested path
             "openrouter/anthropic/claude-opus-5-5",
             "anthropic/claude/opus-5-5",
+            "nodecode/cyber-v1",
+            "nano-gpt/nodecode/cyber-v1",
             // nothing after the prefix
             "anthropic/",
         ] {
@@ -14185,6 +15856,7 @@ mod tests {
             "google/ungeminied-1",
             "xai/ungrokked",
             "anthropic/preclaude-3",
+            "nodecode/prenodecoded",
         ] {
             assert_eq!(normalize_syntactic(raw), raw, "{raw}");
         }
@@ -16100,6 +17772,53 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn test_claude_compressed_transcript_matches_plain_and_counts_once() {
+        let fixture = tempfile::TempDir::new().unwrap();
+        let scan_home = fixture.path().join("home");
+        let project = client_scan_root(&scan_home, ClientId::Claude).join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let plain = project.join("conversation.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        // Omit the optional IDs so cross-file message dedup cannot hide a
+        // duplicate or an altered filename-based session identity.
+        let content = concat!(
+            r#"{"type":"assistant","timestamp":"2024-12-01T10:00:00Z","message":{"model":"claude-3-5-sonnet","usage":{"input_tokens":100,"output_tokens":50}}}"#,
+            "\n"
+        );
+        let cache = fixture.path().join("profile");
+        std::fs::create_dir(&cache).unwrap();
+        let _cache_env = redirect_cache_home(&cache);
+        let clients = [String::from("claude")];
+        let scan = || {
+            let messages = parse_all_messages_with_pricing_with_env_strategy(
+                scan_home.to_str().unwrap(),
+                &clients,
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            );
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].session_id, "conversation");
+            assert_eq!(messages[0].tokens.input, 100);
+            assert_eq!(messages[0].tokens.output, 50);
+        };
+        std::fs::write(&plain, content).unwrap();
+        scan();
+        std::fs::write(
+            &compressed,
+            zstd::encode_all(content.as_bytes(), 0).unwrap(),
+        )
+        .unwrap();
+        scan();
+        std::fs::remove_file(&plain).unwrap();
+        scan();
+        scan();
+        std::fs::write(project.join("invalid.jsonl.zst"), b"not a zstd frame").unwrap();
+        scan();
+    }
+
     /// Claude Code rewrites a session transcript in place on resume/compact:
     /// the file keeps its path and session id but loses already-written
     /// assistant turns. Because the source cache tracks live file content, a
@@ -17368,6 +19087,487 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn test_parse_all_messages_grok_three_sources_cold_warm_and_local_parity() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let backup_root = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+
+        let usage_json = r#"{"sessionId":"sess-e2e","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":950,"outputTokens":100,"cachedReadTokens":150,"reasoningTokens":20,"totalTokens":1050,"modelCalls":4,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:00:05Z","turnId":"t-covered","inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2,"primaryModelId":"grok-4.7"},{"turnNumber":2,"endedAt":"2026-12-04T13:05:00Z","turnId":"t-remainder","inputTokens":600,"outputTokens":60,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":660,"modelCalls":2,"costUsdTicks":15000000000,"primaryModelId":"grok-4.7"}]}"#;
+
+        let ah_dir = source_home
+            .path()
+            .join(".grok/agent-host/sessions/sess-e2e");
+        std::fs::create_dir_all(&ah_dir).unwrap();
+        std::fs::write(ah_dir.join("usage.json"), usage_json).unwrap();
+
+        // Copied usage.json mirror under extraScanPaths must dedup rather than double-count.
+        let backup_ah_dir = backup_root.path().join("agent-host/sessions/sess-e2e");
+        std::fs::create_dir_all(&backup_ah_dir).unwrap();
+        std::fs::write(backup_ah_dir.join("usage.json"), usage_json).unwrap();
+
+        let legacy_dir = source_home
+            .path()
+            .join(".grok/sessions/%2Ftmp%2Fproject/sess-e2e");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("updates.jsonl"),
+            r#"{"method":"session/update","params":{"sessionId":"sess-e2e","update":{"sessionUpdate":"turn_completed","promptId":"p-covered","usage":{"inputTokens":350,"outputTokens":40,"cachedReadTokens":50,"reasoningTokens":10,"totalTokens":390,"modelCalls":2,"costUsdTicks":80000000000}},"_meta":{"agentTimestampMs":1796389208000,"modelId":"grok-4.7"}}}"#,
+        )
+        .unwrap();
+
+        let logs_dir = source_home.path().join(".grok/logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("unified.jsonl"),
+            concat!(
+                r#"{"ts":"2026-12-04T13:00:01Z","pid":11,"sid":"sess-e2e","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":120,"cached_prompt_tokens":20,"completion_tokens":14,"reasoning_tokens":4}}"#,
+                "\n",
+                r#"{"ts":"2026-12-04T13:00:03Z","pid":11,"sid":"sess-e2e","msg":"shell.turn.inference_done","ctx":{"loop_index":2,"prompt_tokens":230,"cached_prompt_tokens":30,"completion_tokens":26,"reasoning_tokens":6}}"#,
+            ),
+        )
+        .unwrap();
+
+        let mut litellm = HashMap::new();
+        litellm.insert(
+            "grok-4.7".to_string(),
+            pricing::ModelPricing {
+                input_cost_per_token: Some(0.000002),
+                output_cost_per_token: Some(0.00001),
+                cache_read_input_token_cost: Some(0.0000005),
+                ..Default::default()
+            },
+        );
+        let pricing = pricing::PricingService::new(litellm, HashMap::new());
+        let scanner_settings: scanner::ScannerSettings =
+            serde_json::from_value(serde_json::json!({
+                "extraScanPaths": { "grok": [backup_root.path()] }
+            }))
+            .unwrap();
+
+        let assert_priced = |msgs: &[sessions::UnifiedMessage]| {
+            assert_eq!(msgs.len(), 3);
+            assert_eq!(msgs.iter().map(|m| m.tokens.total()).sum::<i64>(), 1_050);
+            assert_eq!(msgs.iter().map(|m| m.message_count).sum::<i32>(), 4);
+            assert!(msgs.iter().all(|m| m.has_authoritative_cost()));
+            assert!((msgs.iter().map(|m| m.cost).sum::<f64>() - 9.5).abs() < 1e-12);
+        };
+
+        // Cold scan + warm cache scan must match identically.
+        let cold = parse_all_messages_with_pricing_with_env_strategy(
+            source_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            Some(&pricing),
+            false,
+            &scanner_settings,
+        );
+        assert_priced(&cold);
+
+        let warm = parse_all_messages_with_pricing_with_env_strategy(
+            source_home.path().to_str().unwrap(),
+            &["grok".to_string()],
+            Some(&pricing),
+            false,
+            &scanner_settings,
+        );
+        assert_priced(&warm);
+
+        // `parse_local_clients` parity (same deduplicated message/token/call counts).
+        let local = parse_local_clients(LocalParseOptions {
+            home_dir: Some(source_home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(vec!["grok".to_string()]),
+            scanner_settings,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(local.messages.len(), 3);
+        assert_eq!(
+            local
+                .messages
+                .iter()
+                .map(|m| m.input + m.output + m.cache_read + m.cache_write + m.reasoning)
+                .sum::<i64>(),
+            1_050
+        );
+        assert_eq!(
+            local.messages.iter().map(|m| m.message_count).sum::<i32>(),
+            4
+        );
+        assert!((local.messages.iter().map(|m| m.cost).sum::<f64>() - 9.5).abs() < 1e-12);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_parse_all_messages_grok_uses_only_the_newest_agent_host_snapshot() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let backup_root = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+
+        let write_usage = |dir: std::path::PathBuf, body: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("usage.json"), body).unwrap();
+        };
+        // Live snapshots: turn t1 finished (110 tokens); session s2 has two finished turns.
+        write_usage(
+            source_home.path().join(".grok/agent-host/sessions/s1"),
+            r#"{"sessionId":"s1","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"startedAt":"2026-12-04T13:00:00Z","endedAt":"2026-12-04T13:05:00Z","turnId":"t1","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+        );
+        write_usage(
+            source_home.path().join(".grok/agent-host/sessions/s2"),
+            r#"{"sessionId":"s2","updatedAt":"2026-12-04T14:02:00Z","session":{"inputTokens":300,"outputTokens":30,"totalTokens":330,"modelCalls":3,"primaryModelId":"grok-4.7"},"turns":[{"turnId":"t1","endedAt":"2026-12-04T14:00:00Z","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"},{"turnId":"t2","endedAt":"2026-12-04T14:02:00Z","inputTokens":200,"outputTokens":20,"totalTokens":220,"modelCalls":2,"primaryModelId":"grok-4.7"}]}"#,
+        );
+        // A newer mirror corrects the bill without changing usage or the turn clock.
+        for (root, updated_at, cost_ticks) in [
+            (
+                source_home.path().join(".grok"),
+                "2026-12-04T15:01:00Z",
+                5_000_000_000_i64,
+            ),
+            (
+                backup_root.path().to_path_buf(),
+                "2026-12-04T15:02:00Z",
+                2_000_000_000_i64,
+            ),
+        ] {
+            let json = serde_json::json!({
+                "sessionId": "s3",
+                "updatedAt": updated_at,
+                "turns": [{"turnId": "t1", "endedAt": "2026-12-04T15:00:00Z",
+                    "inputTokens": 100, "totalTokens": 100, "modelCalls": 1,
+                    "primaryModelId": "grok-4.7", "costUsdTicks": cost_ticks}],
+            });
+            write_usage(root.join("agent-host/sessions/s3"), &json.to_string());
+        }
+
+        // Backups taken earlier: s1 while t1 was still running, s2 before t2's calls were
+        // attributed to a turn (they sit in a session gap).
+        write_usage(
+            backup_root.path().join("agent-host/sessions/s1"),
+            r#"{"sessionId":"s1","updatedAt":"2026-12-04T13:02:00Z","session":{"inputTokens":36,"outputTokens":4,"totalTokens":40,"modelCalls":1,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"startedAt":"2026-12-04T13:00:00Z","turnId":"t1","inputTokens":36,"outputTokens":4,"totalTokens":40,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+        );
+        write_usage(
+            backup_root.path().join("agent-host/sessions/s2"),
+            r#"{"sessionId":"s2","updatedAt":"2026-12-04T14:01:30Z","session":{"inputTokens":300,"outputTokens":30,"totalTokens":330,"modelCalls":3,"primaryModelId":"grok-4.7"},"turns":[{"turnId":"t1","endedAt":"2026-12-04T14:00:00Z","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+        );
+
+        let scanner_settings: scanner::ScannerSettings =
+            serde_json::from_value(serde_json::json!({
+                "extraScanPaths": { "grok": [backup_root.path()] }
+            }))
+            .unwrap();
+        let assert_live_only = |msgs: &[sessions::UnifiedMessage]| {
+            assert_eq!(msgs.len(), 4, "{msgs:?}");
+            assert_eq!(msgs.iter().map(|m| m.tokens.total()).sum::<i64>(), 540);
+            assert_eq!(msgs.iter().map(|m| m.message_count).sum::<i32>(), 5);
+            let corrected = msgs.iter().find(|m| m.session_id == "s3").unwrap();
+            assert!(corrected.has_authoritative_cost());
+            assert!((corrected.cost - 0.2).abs() < 1e-12);
+        };
+        for _ in ["cold", "warm"] {
+            let msgs = parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &["grok".to_string()],
+                None,
+                false,
+                &scanner_settings,
+            );
+            assert_live_only(&msgs);
+        }
+
+        let local = parse_local_clients(LocalParseOptions {
+            home_dir: Some(source_home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(vec!["grok".to_string()]),
+            scanner_settings,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(local.messages.len(), 4);
+        assert_eq!(
+            local
+                .messages
+                .iter()
+                .map(|m| m.input + m.output + m.cache_read + m.cache_write + m.reasoning)
+                .sum::<i64>(),
+            540
+        );
+        assert_eq!(
+            local.messages.iter().map(|m| m.message_count).sum::<i32>(),
+            5
+        );
+        let corrected = local
+            .messages
+            .iter()
+            .find(|m| m.session_id == "s3")
+            .unwrap();
+        assert!((corrected.cost - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_parse_all_messages_grok_deduplicates_mirrored_unified_and_legacy_copies() {
+        let unified_line = concat!(
+            r#"{"ts":"2026-12-04T13:04:59Z","pid":7,"sid":"s-mirror","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"completion_tokens":10}}"#,
+            "\n"
+        );
+        let usage_json = r#"{"sessionId":"s-mirror","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7","costUsdTicks":5000000000},"turns":[{"turnId":"t1","endedAt":"2026-12-04T13:05:00Z","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7","costUsdTicks":5000000000}]}"#;
+        let legacy_partial_line = concat!(
+            r#"{"ts":"2026-12-04T13:59:59Z","params":{"update":{"sessionUpdate":"turn_completed","promptId":"p1","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1},"modelId":"grok-4.7"}}}"#,
+            "\n"
+        );
+        let legacy_full_line = concat!(
+            r#"{"ts":"2026-12-04T14:00:00Z","params":{"update":{"sessionUpdate":"turn_completed","promptId":"p1","usage":{"inputTokens":200,"outputTokens":20,"totalTokens":220,"modelCalls":2,"costUsdTicks":2500000000},"modelId":"grok-4.7"}}}"#,
+            "\n"
+        );
+
+        // Verify both scan orders: even when the primary home holds the stale/partial copy
+        // (scanned first) and the extra root holds the richer retransmission for `promptId: p1`,
+        // merging by completeness/cost keeps the 220-token / 2-call / $0.25 record.
+        for primary_has_partial in [false, true] {
+            let cache_home = tempfile::TempDir::new().unwrap();
+            let source_home = tempfile::TempDir::new().unwrap();
+            let backup_root = tempfile::TempDir::new().unwrap();
+            let _cache_env = redirect_cache_home(cache_home.path());
+
+            let (primary_legacy, backup_legacy) = if primary_has_partial {
+                (legacy_partial_line, legacy_full_line)
+            } else {
+                (legacy_full_line, legacy_partial_line)
+            };
+
+            for (root, legacy_line) in [
+                (source_home.path().join(".grok"), primary_legacy),
+                (backup_root.path().to_path_buf(), backup_legacy),
+            ] {
+                std::fs::create_dir_all(root.join("logs")).unwrap();
+                std::fs::create_dir_all(root.join("agent-host/sessions/s-mirror")).unwrap();
+                std::fs::create_dir_all(root.join("sessions/%2Ftmp%2Fproj/s-legacy")).unwrap();
+                std::fs::write(root.join("logs/unified.jsonl"), unified_line).unwrap();
+                std::fs::write(
+                    root.join("agent-host/sessions/s-mirror/usage.json"),
+                    usage_json,
+                )
+                .unwrap();
+                std::fs::write(
+                    root.join("sessions/%2Ftmp%2Fproj/s-legacy/updates.jsonl"),
+                    legacy_line,
+                )
+                .unwrap();
+            }
+
+            let scanner_settings: scanner::ScannerSettings =
+                serde_json::from_value(serde_json::json!({
+                    "extraScanPaths": { "grok": [backup_root.path()] }
+                }))
+                .unwrap();
+            for _ in ["cold", "warm"] {
+                let msgs = parse_all_messages_with_pricing_with_env_strategy(
+                    source_home.path().to_str().unwrap(),
+                    &["grok".to_string()],
+                    None,
+                    false,
+                    &scanner_settings,
+                );
+                assert_eq!(msgs.len(), 2, "{msgs:?}");
+                assert_eq!(msgs.iter().map(|m| m.tokens.total()).sum::<i64>(), 330);
+                assert_eq!(msgs.iter().map(|m| m.message_count).sum::<i32>(), 3);
+                assert!((msgs.iter().map(|m| m.cost).sum::<f64>() - 0.75).abs() < 1e-12);
+            }
+
+            let local = parse_local_clients(LocalParseOptions {
+                home_dir: Some(source_home.path().to_str().unwrap().to_string()),
+                use_env_roots: false,
+                clients: Some(vec!["grok".to_string()]),
+                scanner_settings,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(local.messages.len(), 2, "{:?}", local.messages);
+            assert_eq!(
+                local
+                    .messages
+                    .iter()
+                    .map(|m| m.input + m.output + m.cache_read + m.cache_write + m.reasoning)
+                    .sum::<i64>(),
+                330
+            );
+            assert_eq!(
+                local.messages.iter().map(|m| m.message_count).sum::<i32>(),
+                3
+            );
+            assert!((local.messages.iter().map(|m| m.cost).sum::<f64>() - 0.75).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_parse_all_messages_grok_skips_legacy_usage_json_cold_warm_and_local_parity() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let backup_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+
+        // Legacy Grok 1.x session with cancelled + completed turns plus an incomplete
+        // subagent turn, alongside its companion `usage.json` that rolls up the cancelled
+        // turn, diverges on the incomplete turn, and emits `grok-4.6-build`.
+        let legacy_dir = source_home
+            .path()
+            .join(".grok/sessions/%2Ftmp%2Fproject/sess-legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("summary.json"),
+            r#"{"current_model_id":"grok-4.6","updated_at":"2026-09-10T12:10:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            legacy_dir.join("updates.jsonl"),
+            concat!(
+                r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-cancel","stopReason":"cancelled","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"reasoningTokens":2,"totalTokens":110,"modelCalls":1,"costUsdTicks":1000000000}},"_meta":{"agentTimestampMs":1789041600000,"modelId":"grok-4.6"}}}"#,
+                "\n",
+                r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-end","stopReason":"end_turn","usage":{"inputTokens":200,"outputTokens":20,"cachedReadTokens":40,"reasoningTokens":4,"totalTokens":220,"modelCalls":2,"costUsdTicks":2000000000}},"_meta":{"agentTimestampMs":1789041660000,"modelId":"grok-4.6"}}}"#,
+                "\n",
+                r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-incomplete","stopReason":"end_turn","usage":{"inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":2,"costUsdTicks":3000000000,"usageIsIncomplete":true}},"_meta":{"agentTimestampMs":1789041720000,"modelId":"grok-4.6"}}}"#,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            legacy_dir.join("usage.json"),
+            r#"{"sessionId":"sess-legacy","updatedAt":"2026-09-10T12:03:00Z","session":{"inputTokens":800,"outputTokens":80,"cachedReadTokens":160,"reasoningTokens":16,"totalTokens":880,"modelCalls":7,"costUsdTicks":8000000000,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":2,"endedAt":"2026-09-10T12:01:00Z","inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"turnCount":1,"costUsdTicks":3000000000,"primaryModelId":"grok-4.6-build"},{"turnNumber":3,"endedAt":"2026-09-10T12:02:00Z","inputTokens":500,"outputTokens":50,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":550,"modelCalls":4,"turnCount":1,"costUsdTicks":5000000000,"primaryModelId":"grok-4.6-build"}]}"#,
+        )
+        .unwrap();
+
+        // Real Grok 2.x agent-host session.
+        let ah_usage_json = r#"{"sessionId":"sess-ah","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":400,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":440,"modelCalls":2,"costUsdTicks":4000000000,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:05:00Z","turnId":"ah-t1","inputTokens":400,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":440,"modelCalls":2,"costUsdTicks":4000000000,"primaryModelId":"grok-4.7"}]}"#;
+        let ah_dir = source_home.path().join(".grok/agent-host/sessions/sess-ah");
+        std::fs::create_dir_all(&ah_dir).unwrap();
+        std::fs::write(
+            ah_dir.join("meta.json"),
+            r#"{"workspacePaths":["/tmp/project-ah"]}"#,
+        )
+        .unwrap();
+        std::fs::write(ah_dir.join("grok-session-model"), "grok-4.7\n").unwrap();
+        std::fs::write(ah_dir.join("usage.json"), ah_usage_json).unwrap();
+
+        // Alternate Grok home under `extraScanPaths.grok` containing both a legacy
+        // paired session and a mirror of `sess-ah`.
+        let backup_legacy_dir = backup_home
+            .path()
+            .join("sessions/%2Ftmp%2Fbackup/sess-backup-legacy");
+        std::fs::create_dir_all(&backup_legacy_dir).unwrap();
+        std::fs::write(
+            backup_legacy_dir.join("summary.json"),
+            r#"{"current_model_id":"grok-4.6","updated_at":"2026-09-11T12:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            backup_legacy_dir.join("updates.jsonl"),
+            r#"{"method":"session/update","params":{"sessionId":"sess-backup-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-backup","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"reasoningTokens":2,"totalTokens":110,"modelCalls":1,"costUsdTicks":1000000000}},"_meta":{"agentTimestampMs":1789128000000,"modelId":"grok-4.6"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            backup_legacy_dir.join("usage.json"),
+            r#"{"sessionId":"sess-backup-legacy","updatedAt":"2026-09-11T12:00:00Z","session":{"inputTokens":250,"outputTokens":25,"cachedReadTokens":50,"reasoningTokens":5,"totalTokens":275,"modelCalls":3,"costUsdTicks":2500000000,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":1,"endedAt":"2026-09-11T12:00:00Z","inputTokens":250,"outputTokens":25,"cachedReadTokens":50,"reasoningTokens":5,"totalTokens":275,"modelCalls":3,"costUsdTicks":2500000000,"primaryModelId":"grok-4.6-build"}]}"#,
+        )
+        .unwrap();
+        let backup_ah_dir = backup_home.path().join("agent-host/sessions/sess-ah");
+        std::fs::create_dir_all(&backup_ah_dir).unwrap();
+        std::fs::write(backup_ah_dir.join("usage.json"), ah_usage_json).unwrap();
+
+        let scanner_settings: scanner::ScannerSettings =
+            serde_json::from_value(serde_json::json!({
+                "extraScanPaths": { "grok": [backup_home.path()] }
+            }))
+            .unwrap();
+
+        let assert_messages = |msgs: &[sessions::UnifiedMessage], label: &str| {
+            assert_eq!(msgs.len(), 5, "{label}: {msgs:?}");
+            assert_eq!(
+                msgs.iter().map(|m| m.tokens.total()).sum::<i64>(),
+                1_210,
+                "{label}"
+            );
+            assert_eq!(
+                msgs.iter().map(|m| m.message_count).sum::<i32>(),
+                8,
+                "{label}"
+            );
+            // Incomplete turn (`usageIsIncomplete: true`) fails closed on reported
+            // cost, leaving 0.10 + 0.20 + 0.10 + 0.40 = 0.80 across the other four.
+            assert!(
+                (msgs.iter().map(|m| m.cost).sum::<f64>() - 0.8).abs() < 1e-12,
+                "{label}: got {}",
+                msgs.iter().map(|m| m.cost).sum::<f64>()
+            );
+            assert_eq!(
+                msgs.iter().filter(|m| m.has_authoritative_cost()).count(),
+                4,
+                "{label}"
+            );
+            assert!(
+                msgs.iter().all(|m| !m.model_id.ends_with("-build")),
+                "{label}: unexpected -build model: {msgs:?}"
+            );
+            assert_eq!(
+                msgs.iter()
+                    .filter(|m| m.model_id == "grok-4.6")
+                    .map(|m| m.tokens.total())
+                    .sum::<i64>(),
+                770,
+                "{label}"
+            );
+            assert_eq!(
+                msgs.iter()
+                    .filter(|m| m.model_id == "grok-4.7")
+                    .map(|m| m.tokens.total())
+                    .sum::<i64>(),
+                440,
+                "{label}"
+            );
+        };
+
+        for label in ["cold", "warm"] {
+            let msgs = parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &["grok".to_string()],
+                None,
+                false,
+                &scanner_settings,
+            );
+            assert_messages(&msgs, label);
+        }
+
+        let local = parse_local_clients(LocalParseOptions {
+            home_dir: Some(source_home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(vec!["grok".to_string()]),
+            scanner_settings,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(local.messages.len(), 5);
+        assert_eq!(
+            local
+                .messages
+                .iter()
+                .map(|m| m.input + m.output + m.cache_read + m.cache_write + m.reasoning)
+                .sum::<i64>(),
+            1_210
+        );
+        assert_eq!(
+            local.messages.iter().map(|m| m.message_count).sum::<i32>(),
+            8
+        );
+        assert!((local.messages.iter().map(|m| m.cost).sum::<f64>() - 0.8).abs() < 1e-12);
+        assert!(local
+            .messages
+            .iter()
+            .all(|m| !m.model_id.ends_with("-build")));
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_parse_all_messages_keeps_conflicted_grok_scoped_model_change_unpriced_cold_and_warm() {
         let cache_home = tempfile::TempDir::new().unwrap();
         let source_home = tempfile::TempDir::new().unwrap();
@@ -18052,12 +20252,62 @@ mod tests {
                 .map(|m| &m.client)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(fx[0].input, 1539);
-        assert_eq!(fx[0].output, 441);
+        assert_eq!(fx[0].input, 463);
+        assert_eq!(fx[0].output, 438);
         assert_eq!(fx[0].workspace_key.as_deref(), Some("/Users/alice/repo"));
         // fx records `request_count` as the row's message count, so the client
         // count is the summed count and not the row count.
         assert_eq!(parsed.counts.get(ClientId::Fx), 2);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn local_fx_report_counts_a_converted_session_in_both_stores() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let root = home.path().join(".fx/sessions");
+        let legacy = root.join("same");
+        let native = root.join("v2/same");
+        let other = root.join("unrelated");
+        for dir in [&legacy, &native, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            legacy.join("usage-v2.json"),
+            r#"{"session_id":"same","snapshot":{"models":[{"model":"legacy-model","input_tokens":3}]}}"#,
+        )
+        .unwrap();
+        let log = concat!(
+            r#"{"v":1,"seq":1,"ts":1780000000000,"kind":"session_created","workspace":"/tmp/project"}"#,
+            "\n",
+            r#"{"v":1,"seq":2,"ts":1780000000100,"kind":"snapshot","state":{"usage":{"input_tokens":4,"output_tokens":2}}}"#,
+            "\n",
+            r#"{"v":1,"seq":3,"ts":1780000000200,"kind":"set","key":"usage","value":{"input_tokens":11,"output_tokens":5,"cache_read_tokens":7,"reasoning_tokens":2}}"#,
+            "\n",
+            r#"{"v":1,"seq":4,"ts":1780000000300,"kind":"set","key":"usage","value":"#,
+        );
+        std::fs::write(native.join("log.jsonl"), log).unwrap();
+        std::fs::write(other.join("log.jsonl"), log).unwrap();
+
+        let parsed = parse_local_clients(LocalParseOptions {
+            home_dir: Some(home.path().to_str().unwrap().to_string()),
+            use_env_roots: false,
+            clients: Some(vec!["fx".to_string()]),
+            since: None,
+            until: None,
+            year: None,
+            scanner_settings: scanner::ScannerSettings::default(),
+        })
+        .unwrap();
+        let mut rows: Vec<_> = parsed
+            .messages
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.input, m.output))
+            .collect();
+        rows.sort_unstable();
+        // fx converts a session without its usage, so each store holds its own.
+        assert_eq!(rows, [("fx-unknown", 4, 3), ("legacy-model", 3, 0)]);
     }
 
     #[test]
@@ -18971,6 +21221,24 @@ mod tests {
         keys
     }
 
+    fn create_openclaw_titled_node(conn: &rusqlite::Connection, session_id: &str, entry: &str) {
+        conn.execute_batch(
+            "CREATE TABLE session_nodes (
+               session_key TEXT PRIMARY KEY,
+               current_session_id TEXT NOT NULL,
+               entry_json TEXT NOT NULL
+             );
+             CREATE INDEX idx_agent_session_nodes_current_session_id
+               ON session_nodes(current_session_id);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_nodes VALUES ('agent:main:main', ?1, ?2)",
+            [session_id, entry],
+        )
+        .unwrap();
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_parse_all_messages_counts_openclaw_sqlite_only_usage_across_agents() {
@@ -19042,6 +21310,183 @@ mod tests {
         assert_eq!(parsed.counts.get(ClientId::OpenClaw), 2);
         assert_eq!(parsed.messages.len(), 2);
         assert!(parsed.messages.iter().all(|m| m.client == "openclaw"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_titles_resolve_across_mixed_sqlite_and_legacy_usage() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+        let mirrored = openclaw_assistant_event("a1", 10, 2, 1_756_548_001_000);
+        let db = seed_openclaw_agent_db(
+            home,
+            "main",
+            "cleared",
+            None,
+            std::slice::from_ref(&mirrored),
+        );
+        let conn = rusqlite::Connection::open(db).unwrap();
+        create_openclaw_titled_node(&conn, "cleared", "{}");
+        conn.execute_batch(
+            "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+             INSERT INTO session_windows (session_id, session_key, created_at, updated_at, display_name)
+               VALUES ('archived', 'agent:main:main', 1, 1, 'Saved historical title');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let root = home.join(".openclaw/agents");
+        let main = root.join("main/sessions");
+        let other = root.join("other/sessions");
+        for dir in [&main, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            main.join("sessions.json"),
+            r#"{
+              "agent:main:main":{"sessionId":"cleared","label":"Stale legacy title"},
+              "agent:main:legacy":{"sessionId":"legacy","label":"Legacy-only title"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("cleared.jsonl"),
+            [
+                mirrored,
+                openclaw_assistant_event("a2", 20, 2, 1_756_548_002_000),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("archived.jsonl.reset.2026-08-30T10-00-00.000Z"),
+            openclaw_assistant_event("b1", 30, 2, 1_756_548_003_000),
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("legacy.jsonl"),
+            openclaw_assistant_event("c1", 40, 2, 1_756_548_004_000),
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("sessions.json"),
+            r#"{"agent:other:main":{"sessionId":"cleared","label":"Other agent title"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("cleared.jsonl"),
+            openclaw_assistant_event("d1", 50, 2, 1_756_548_005_000),
+        )
+        .unwrap();
+
+        let settings = scanner::ScannerSettings {
+            extra_scan_paths: std::collections::BTreeMap::from([(
+                "openclaw".to_string(),
+                vec![root.join("other/../main/sessions")],
+            )]),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut messages = Vec::new();
+            crate::parse_all_messages_streaming(
+                home.to_str().unwrap(),
+                &["openclaw".into()],
+                None,
+                false,
+                &settings,
+                SourceCachePolicy::Persistent,
+                &mut messages,
+            );
+            messages.sort_by_key(|message| message.tokens.input);
+            let rows: Vec<_> = messages
+                .iter()
+                .map(|message| (message.tokens.input, message.session_title.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (10, None),
+                    (20, None),
+                    (30, Some("Saved historical title")),
+                    (40, Some("Legacy-only title")),
+                    (50, Some("Other agent title")),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_titles_keep_sqlite_stores_separate_when_sessions_are_shared() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+        for (agent, title, input) in [("first", "First title", 11), ("second", "Second title", 22)]
+        {
+            let event = openclaw_assistant_event(agent, input, 2, 1_756_548_001_000);
+            let db = seed_openclaw_agent_db(home, agent, agent, None, &[event]);
+            let conn = rusqlite::Connection::open(db).unwrap();
+            create_openclaw_titled_node(
+                &conn,
+                agent,
+                &serde_json::json!({"title": title}).to_string(),
+            );
+            if agent == "first" {
+                conn.execute_batch(
+                    "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+                     INSERT INTO session_windows (session_id, session_key, created_at, updated_at, display_name)
+                       VALUES ('old', 'agent:first:main', 1, 1, 'First historical title');",
+                )
+                .unwrap();
+            }
+        }
+        let root = home.join(".openclaw/agents");
+        let shared = root.join("first/sessions");
+        let linked = root.join("second/sessions");
+        std::fs::create_dir_all(&shared).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&shared, &linked).unwrap();
+        #[cfg(not(unix))]
+        std::os::windows::fs::symlink_dir(&shared, &linked).unwrap();
+        std::fs::write(
+            shared.join("legacy.jsonl"),
+            openclaw_assistant_event("legacy", 33, 2, 1_756_548_001_000),
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("sessions.json"),
+            r#"{"agent:first:main":{"sessionId":"legacy","label":"Shared legacy title"}}"#,
+        )
+        .unwrap();
+        let archive = root.join("first/session-sqlite-import-archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(
+            archive.join("archive-tier.old.jsonl.imported-2026-08-30T10-00-00.000Z"),
+            openclaw_assistant_event("old", 44, 2, 1_756_548_001_000),
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            let mut messages =
+                parse_all_messages_with_pricing(home.to_str().unwrap(), &["openclaw".into()], None);
+            messages.sort_by_key(|message| message.tokens.input);
+            let rows: Vec<_> = messages
+                .iter()
+                .map(|message| (message.tokens.input, message.session_title.as_deref()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (11, Some("First title")),
+                    (22, Some("Second title")),
+                    (33, None),
+                    (44, Some("First historical title")),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -19181,6 +21626,11 @@ mod tests {
         // Keep every commit in the WAL, the way a running gateway between
         // checkpoints does, so the main file never changes.
         conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        create_openclaw_titled_node(
+            &conn,
+            "sess-a",
+            r#"{"label":" First title ","displayName":"Generated title"}"#,
+        );
         insert_session_window(
             &conn,
             "sess-a",
@@ -19188,6 +21638,12 @@ mod tests {
             Some("claude-opus-4-6"),
             None,
         );
+        conn.execute_batch(
+            "ALTER TABLE session_windows ADD COLUMN display_name TEXT;
+             UPDATE session_windows SET display_name = 'Saved window title'
+             WHERE session_id = 'sess-a';",
+        )
+        .unwrap();
         insert_event(
             &conn,
             "sess-a",
@@ -19212,8 +21668,39 @@ mod tests {
             openclaw_dedup_keys(&first),
             vec!["openclaw:a1:1756548001000:100:50"]
         );
+        assert_eq!(first[0].session_title.as_deref(), Some("First title"));
         let main_len_before = std::fs::metadata(&db_path).unwrap().len();
 
+        // A title-only commit must invalidate the warm parse as well.
+        conn.execute(
+            "UPDATE session_nodes SET entry_json = ?",
+            [r#"{"displayName":"Generated title"}"#],
+        )
+        .unwrap();
+        let renamed = parse_all_messages_with_pricing(
+            home.to_str().unwrap(),
+            &["openclaw".to_string()],
+            None,
+        );
+        assert_eq!(openclaw_dedup_keys(&renamed), openclaw_dedup_keys(&first));
+        assert_eq!(renamed[0].session_title.as_deref(), Some("Generated title"));
+
+        conn.execute("UPDATE session_nodes SET entry_json = '{}'", [])
+            .unwrap();
+        let cleared = parse_all_messages_with_pricing(
+            home.to_str().unwrap(),
+            &["openclaw".to_string()],
+            None,
+        );
+        assert_eq!(openclaw_dedup_keys(&cleared), openclaw_dedup_keys(&first));
+        assert!(cleared[0].session_title.is_none());
+
+        // Resetting the logical key gives the new window its own title.
+        conn.execute(
+            "UPDATE session_nodes SET current_session_id = 'sess-b', entry_json = ?",
+            [r#"{"title":"New window title"}"#],
+        )
+        .unwrap();
         insert_event(
             &conn,
             "sess-a",
@@ -19241,6 +21728,9 @@ mod tests {
                 "openclaw:a2:1756548002000:20:10"
             ]
         );
+        assert!(refreshed
+            .iter()
+            .all(|row| row.session_title.as_deref() == Some("Saved window title")));
         drop(conn);
     }
 
@@ -19415,7 +21905,7 @@ mod tests {
         )
         .unwrap();
 
-        seed_openclaw_agent_db(
+        let db_path = seed_openclaw_agent_db(
             home,
             "main",
             "sess-codex",
@@ -19432,6 +21922,11 @@ mod tests {
                 // A turn this session ran on OpenClaw's own runtime afterwards.
                 openclaw_assistant_event("a2", 30, 10, 1_756_548_009_000),
             ],
+        );
+        create_openclaw_titled_node(
+            &rusqlite::Connection::open(&db_path).unwrap(),
+            "sess-codex",
+            r#"{"title":"OpenClaw session","label":"Old label"}"#,
         );
 
         let expected = vec![
@@ -19466,6 +21961,11 @@ mod tests {
             None,
         );
         assert_eq!(openclaw_usage_by_client_session(&warm), expected);
+        for rows in [&cold, &warm] {
+            assert!(rows
+                .iter()
+                .all(|message| message.session_title.as_deref() == Some("OpenClaw session")));
+        }
 
         let parsed = parse_local_clients(LocalParseOptions {
             home_dir: Some(home.to_str().unwrap().to_string()),
@@ -19493,6 +21993,56 @@ mod tests {
                 ("sess-codex".to_string(), 400, 300),
             ]
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_openclaw_rollout_drops_conflicting_titles_from_covered_mirrors() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = source_home.path();
+
+        let rollout_dir = home.join(".openclaw/agents/main/agent/codex-home/sessions/2026/08/30");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout_path = rollout_dir.join(format!(
+            "rollout-2026-08-30T10-00-00-{OPENCLAW_CODEX_THREAD}.jsonl"
+        ));
+        std::fs::write(
+            rollout_path,
+            openclaw_codex_rollout_with_turns(
+                OPENCLAW_CODEX_THREAD,
+                "openclaw",
+                &[
+                    ("turn-1", &[(1000, 700, 50)]),
+                    ("turn-2", &[(500, 100, 40)]),
+                ],
+            ),
+        )
+        .unwrap();
+        for (agent, turn, entry) in [
+            ("main", "turn-1", r#"{"title":"First title"}"#),
+            ("other", "turn-2", r#"{"title":"Second title"}"#),
+        ] {
+            let event =
+                openclaw_codex_mirror_event(agent, OPENCLAW_CODEX_THREAD, turn, 1_756_548_005_000);
+            let db = seed_openclaw_agent_db(home, agent, "shared", Some("codex"), &[event]);
+            let conn = rusqlite::Connection::open(db).unwrap();
+            create_openclaw_titled_node(&conn, "shared", entry);
+        }
+
+        let expected = vec![
+            ("openclaw".to_string(), "shared".to_string(), 300, 700, 50),
+            ("openclaw".to_string(), "shared".to_string(), 400, 100, 40),
+        ];
+        for _ in 0..2 {
+            let messages =
+                parse_all_messages_with_pricing(home.to_str().unwrap(), &["openclaw".into()], None);
+            assert_eq!(openclaw_usage_by_client_session(&messages), expected);
+            assert!(messages
+                .iter()
+                .all(|message| message.session_title.is_none()));
+        }
     }
 
     #[test]
@@ -21141,6 +23691,81 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn test_parse_all_messages_dedupes_across_default_and_orca_opencode_dbs() {
+        let cache_home = tempfile::TempDir::new().unwrap();
+        let source_home = tempfile::TempDir::new().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+
+        let default_dir = source_home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        let default_conn = create_opencode_sqlite_db(&default_dir.join("opencode.db"));
+        for (id, ts, input) in [
+            ("msg_shared", 1_780_000_000_000.0, 100),
+            ("msg_default_old", 1_779_900_000_000.0, 250),
+        ] {
+            default_conn
+                .execute(
+                    "INSERT INTO message (id, session_id, data) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        id,
+                        "ses_default",
+                        build_opencode_sqlite_payload(ts, ts + 500.0, input, 10, 0, 0, 0, 0.01)
+                    ],
+                )
+                .unwrap();
+        }
+        drop(default_conn);
+
+        let orca_dir = source_home.path().join(
+            "Library/Application Support/orca/managed-data-accounts/opencode/acct-1/data/opencode",
+        );
+        std::fs::create_dir_all(&orca_dir).unwrap();
+        let orca_conn = create_opencode_sqlite_db(&orca_dir.join("opencode.db"));
+        for (id, ts, input) in [
+            ("msg_shared", 1_780_000_000_000.0, 100),
+            ("msg_orca_nov", 1_795_400_000_000.0, 400),
+        ] {
+            orca_conn
+                .execute(
+                    "INSERT INTO message (id, session_id, data) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        id,
+                        "ses_orca",
+                        build_opencode_sqlite_payload(ts, ts + 500.0, input, 20, 0, 0, 0, 0.02)
+                    ],
+                )
+                .unwrap();
+        }
+        drop(orca_conn);
+
+        for pass in ["cold", "warm"] {
+            let messages = parse_all_messages_with_pricing_with_env_strategy(
+                source_home.path().to_str().unwrap(),
+                &["opencode".to_string()],
+                None,
+                false,
+                &scanner::ScannerSettings::default(),
+            );
+            assert_eq!(messages.len(), 3, "{pass} pass");
+            assert_eq!(
+                messages.iter().map(|m| m.tokens.input).sum::<i64>(),
+                750,
+                "{pass} pass"
+            );
+            let keys: HashSet<&str> = messages
+                .iter()
+                .filter_map(|m| m.dedup_key.as_deref())
+                .collect();
+            assert_eq!(
+                keys,
+                HashSet::from(["msg_shared", "msg_default_old", "msg_orca_nov"]),
+                "{pass} pass"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_parse_local_clients_keeps_unmigrated_opencode_json_when_skipping_migrated() {
         // Same guard for the counting lane, which filters legacy paths against
         // its own `seen` set.
@@ -21733,6 +24358,99 @@ mod tests {
 
     #[test]
     #[serial]
+    fn magpie_confirmed_codex_rows_survive_cache_without_changing_replay_identity() {
+        let cache = tempfile::tempdir().unwrap();
+        let _guard = redirect_cache_home(cache.path());
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_str().unwrap();
+        let sessions = temp.path().join(".codex/sessions");
+        let ledger = temp.path().join(".config/magpie/usage.jsonl");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        let source = sessions.join("rollout.jsonl");
+        let transcript = concat!(
+            r#"{"type":"session_meta","payload":{"id":"session","model_provider":"openai"}}"#,
+            "\n",
+            r#"{"type":"turn_context","payload":{"turn_id":"t","model":"group/auto"}}"#,
+            "\n",
+            r#"{"type":"token_usage_record","payload":{"turn_id":"t","thread_id":"session","response_id":"resp-ok","usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"event_msg","timestamp":"2026-10-01T00:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"cached_input_tokens":200,"output_tokens":40,"reasoning_output_tokens":10}}}}"#,
+            "\n"
+        );
+        std::fs::write(&source, transcript).unwrap();
+        let clients = vec!["codex".to_string()];
+        let scan = || {
+            parse_all_messages_with_pricing_with_env_strategy(
+                home,
+                &clients,
+                None,
+                false,
+                &Default::default(),
+            )
+        };
+        let cold = scan();
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].model_id, "group/auto");
+        let original_key = cold[0].dedup_key.clone();
+        assert!(!original_key.as_deref().unwrap().contains("resp-ok"));
+        let loaded = message_cache::SourceMessageCache::load();
+        let cached = loaded
+            .get(
+                message_cache::CacheIdentity::for_client(ClientId::Codex),
+                &source,
+            )
+            .unwrap();
+        assert_eq!(
+            cached.messages[0].codex_response_id.as_deref(),
+            Some("resp-ok")
+        );
+        assert!(!serde_json::to_string(&cached.messages[0])
+            .unwrap()
+            .contains("resp-ok"));
+
+        let row = serde_json::json!({"agent":"codex", "response_id":"resp-ok", "provider":"openai",
+            "req":"group/auto", "served":"gpt-fixture", "in":300, "out":40, "cache_read":200,
+            "reasoning":10, "status":200});
+        std::fs::write(&ledger, format!("{row}\n")).unwrap();
+        let warm = scan();
+        assert_eq!(warm.len(), 1);
+        assert_eq!(warm[0].tokens.total(), 540);
+        assert_eq!(warm[0].dedup_key, original_key);
+        assert_eq!(warm[0].model_id, "gpt-fixture");
+        let local = parse_local_clients(LocalParseOptions {
+            home_dir: Some(home.to_owned()),
+            use_env_roots: false,
+            clients: Some(clients.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(local.messages.len(), 1);
+        assert_eq!(local.messages[0].model_id, "gpt-fixture");
+        for (key, value) in [
+            ("cache_read", serde_json::json!(199)),
+            ("req", serde_json::json!(null)),
+            ("req", serde_json::json!("other")),
+            ("err", serde_json::json!("failed")),
+        ] {
+            let mut invalid = row.clone();
+            invalid[key] = value;
+            std::fs::write(&ledger, format!("{invalid}\n")).unwrap();
+            assert_eq!(scan()[0].model_id, "group/auto");
+        }
+        std::fs::write(&ledger, format!("{row}\n")).unwrap();
+        let copy = sessions.join("copy.jsonl");
+        std::fs::write(&copy, transcript).unwrap();
+        assert_eq!(scan().len(), 1);
+        std::fs::write(&copy, transcript.replace("resp-ok", "resp-no")).unwrap();
+        let conflict = scan();
+        assert_eq!(conflict.len(), 1);
+        assert_eq!(conflict[0].model_id, "group/auto");
+        assert_eq!(conflict[0].tokens.total(), 540);
+    }
+
+    #[test]
+    #[serial]
     fn magpie_attributes_codex_compaction_without_changing_token_totals() {
         let cache_home = tempfile::TempDir::new().unwrap();
         let source_home = tempfile::TempDir::new().unwrap();
@@ -22255,7 +24973,7 @@ mod tests {
                     .iter()
                     .map(|message| message.input)
                     .sum::<i64>(),
-                100,
+                95,
             );
             assert_eq!(
                 parsed
@@ -22274,6 +24992,226 @@ mod tests {
                 5,
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn droid_oversized_cached_scan_keeps_accrued_days_and_reconciles_late_replies() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let home = tempfile::TempDir::new().unwrap();
+        let cache = tempfile::TempDir::new().unwrap();
+        let _env = redirect_cache_home(cache.path());
+        let root = client_scan_root(home.path(), ClientId::Droid).join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("example.settings.json");
+        let transcript = root.join("example.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&transcript)
+            .unwrap();
+        let date = |day| format!("2026-08-{day:02}");
+        let write_settings = |day, input| {
+            let file = std::fs::File::create(&settings).unwrap();
+            let timestamp =
+                chrono::DateTime::parse_from_rfc3339(&format!("{}T18:00:00Z", date(day))).unwrap();
+            serde_json::to_writer(
+                &file,
+                &serde_json::json!({
+                    "model": "gemini-2.5-pro",
+                    "tokenUsage": {
+                        "inputTokens": input,
+                        "outputTokens": input * 2,
+                        "cacheReadTokens": input * 3,
+                        "cacheCreationTokens": input * 4,
+                        "thinkingTokens": input * 5,
+                    }
+                }),
+            )
+            .unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(timestamp.into()))
+                .unwrap();
+        };
+        let reply = |day, model| {
+            serde_json::json!({
+                "type": "message",
+                "timestamp": format!("{}T12:00:00Z", date(day)),
+                "message": {"role": "assistant", "modelId": model}
+            })
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let report = |since| {
+            runtime
+                .block_on(generate_graph_with_loaded_pricing(
+                    ReportOptions {
+                        home_dir: Some(home.path().to_string_lossy().into_owned()),
+                        clients: Some(vec!["droid".into()]),
+                        since,
+                        scanner_settings: scanner::ScannerSettings {
+                            bucket_timezone: Some("UTC".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    None,
+                    GraphPricingRequirement::LenientSourceOnly,
+                    None,
+                    FactorySubscriptionScope::Verified(None),
+                ))
+                .unwrap()
+        };
+        let rows = |since, expected: &[(i32, i64)]| {
+            let graph = report(since);
+            let days: Vec<_> = graph
+                .contributions
+                .iter()
+                .map(|day| (day.date.as_str(), day.token_breakdown.input))
+                .collect();
+            let expected_days: Vec<_> = expected
+                .iter()
+                .map(|&(day, input)| (date(day), input))
+                .collect();
+            assert_eq!(
+                days,
+                expected_days
+                    .iter()
+                    .map(|(day, tokens)| (day.as_str(), *tokens))
+                    .collect::<Vec<_>>()
+            );
+            let sum: i64 = expected.iter().map(|(_, input)| input).sum();
+            assert_eq!(graph.summary.total_tokens, sum * 15);
+        };
+
+        write!(file, "{}", reply(1, "gpt-4o")).unwrap();
+        write_settings(1, 100);
+        rows(None, &[(1, 100)]);
+
+        // The initial JSON object was already paid when its newline arrived.
+        // A sparse record then crosses the limit without writing 128 MiB.
+        writeln!(file).unwrap();
+        file.seek(SeekFrom::Start(sessions::droid::MAX_TRANSCRIPT_BYTES))
+            .unwrap();
+        writeln!(file, "\n{}", reply(2, "claude-sonnet-4")).unwrap();
+        write_settings(2, 120);
+        rows(None, &[(1, 100), (2, 20)]);
+
+        // Observe a reply before its cumulative counters get written.
+        writeln!(file, "{}", reply(3, "gpt-4o")).unwrap();
+        write_settings(3, 120);
+        rows(None, &[(1, 100), (2, 20)]);
+        writeln!(file, "{}", reply(4, "claude-sonnet-4")).unwrap();
+        write_settings(4, 160);
+        rows(Some(date(3)), &[(3, 20), (4, 20)]);
+        rows(None, &[(1, 100), (2, 20), (3, 20), (4, 20)]);
+
+        // The next counter write lands first. The provisional mtime
+        // allocation stays stable until the corresponding reply completes.
+        write_settings(5, 165);
+        rows(Some(date(5)), &[(5, 5)]);
+        writeln!(file, "{}", reply(6, "gpt-4o")).unwrap();
+        let next = reply(6, "claude-sonnet-4").to_string();
+        let (head, tail) = next.split_at(next.len() / 2);
+        write!(file, "{head}").unwrap();
+        rows(Some(date(5)), &[(5, 5)]);
+        std::fs::write(&settings, b"{").unwrap();
+        rows(Some(date(5)), &[(5, 5)]);
+        // Completing a JSON object is enough; a writer may never add a newline.
+        write!(file, "{tail}").unwrap();
+        write_settings(7, 165);
+        rows(Some(date(5)), &[(6, 5)]);
+        rows(None, &[(1, 100), (2, 20), (3, 20), (4, 20), (6, 5)]);
+
+        let identity = message_cache::CacheIdentity::for_client(ClientId::Droid);
+        let entry = message_cache::SourceMessageCache::load()
+            .get(identity, &settings)
+            .unwrap();
+        let checkpoint = entry.droid_checkpoint.unwrap();
+        let transcript_size = file.metadata().unwrap().len();
+        assert_eq!(
+            entry.fingerprint.droid_transcript_size(),
+            Some(transcript_size)
+        );
+        assert_eq!(checkpoint.accrued_offset, transcript_size);
+        assert_eq!(checkpoint.pending_messages, 0);
+        let expected_models = [
+            "gpt-4o",
+            "claude-sonnet-4",
+            "gpt-4o",
+            "claude-sonnet-4",
+            "gpt-4o",
+            "claude-sonnet-4",
+        ];
+        assert_eq!(
+            entry
+                .messages
+                .iter()
+                .map(|message| message.model_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_models
+        );
+        let mut tokens = TokenBreakdown::default();
+        for message in &entry.messages {
+            tokens += &message.tokens;
+        }
+        assert_eq!(
+            tokens,
+            TokenBreakdown {
+                input: 165,
+                output: 330,
+                cache_read: 495,
+                cache_write: 660,
+                reasoning: 825,
+                ..Default::default()
+            }
+        );
+
+        // Two complete replies followed by a partial third reply share a single
+        // settings increase. No part of that increase is confirmed until the
+        // third reply completes, even when it arrives without another increase.
+        writeln!(file, "\n{}", reply(7, "gpt-4o")).unwrap();
+        writeln!(file, "{}", reply(8, "claude-sonnet-4")).unwrap();
+        let third = reply(9, "gpt-4o").to_string();
+        let (head, tail) = third.split_at(third.len() / 2);
+        write!(file, "{head}").unwrap();
+        write_settings(9, 195);
+        rows(Some(date(7)), &[(9, 30)]);
+        writeln!(file, "{tail}").unwrap();
+        rows(Some(date(7)), &[(7, 10), (8, 10), (9, 10)]);
+        rows(
+            None,
+            &[
+                (1, 100),
+                (2, 20),
+                (3, 20),
+                (4, 20),
+                (6, 5),
+                (7, 10),
+                (8, 10),
+                (9, 10),
+            ],
+        );
+
+        // A rewrite at the same physical length replaces the baseline.
+        file.seek(SeekFrom::Start(0)).unwrap();
+        writeln!(file, "{}", reply(1, "gpt-4x")).unwrap();
+        let rebuilt = report(None);
+        assert_eq!(rebuilt.summary.total_tokens, 195 * 15);
+        assert!(rebuilt.summary.models.contains(&"gpt-4x".into()));
+        assert_ne!(rebuilt.contributions[0].token_breakdown.input, 100);
+
+        // A temporarily missing transcript must not retire its dated cache.
+        drop(file);
+        let parked = transcript.with_extension("parked");
+        std::fs::rename(&transcript, &parked).unwrap();
+        let missing = report(None);
+        assert_eq!(missing.summary.total_tokens, 195 * 15);
+        assert_eq!(missing.summary.models, rebuilt.summary.models);
+        assert_eq!(missing.contributions.len(), rebuilt.contributions.len());
+        std::fs::rename(&parked, &transcript).unwrap();
+        let restored = report(None);
+        assert_eq!(restored.summary.models, rebuilt.summary.models);
+        assert_eq!(restored.contributions.len(), rebuilt.contributions.len());
     }
 
     #[test]
@@ -26508,6 +29446,7 @@ mod tests {
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
                     None,
+                    FactorySubscriptionScope::Verified(None),
                 )
                 .await
                 .unwrap();
@@ -26527,6 +29466,7 @@ mod tests {
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
                     None,
+                    FactorySubscriptionScope::Verified(None),
                 )
                 .await
                 .unwrap();
@@ -27314,6 +30254,7 @@ mod tests {
                     Some(&pricing),
                     crate::GraphPricingRequirement::Submission,
                     Some(&clients),
+                    FactorySubscriptionScope::Verified(None),
                 )
             };
 
@@ -28403,6 +31344,191 @@ mod tests {
         assert_cloud_submission_scope(&home, ClientId::FactoryCloud);
     }
 
+    #[test]
+    #[serial]
+    fn factory_cloud_reports_and_submit_recheck_both_scopes_without_resyncing() {
+        use sessions::factory_cloud::{credentials_identity, FactoryCloudCredentials};
+
+        let cache_home = tempfile::tempdir().unwrap();
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_str().unwrap();
+        let cache_dir = PathBuf::from(
+            ClientId::FactoryCloud
+                .data()
+                .resolve_path_with_env_strategy(home, false),
+        );
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let write_credentials = |key: &str| {
+            let credentials = FactoryCloudCredentials {
+                api_key: key.to_owned(),
+                user_ids: Vec::new(),
+                created_at: String::new(),
+            };
+            std::fs::write(
+                cache_dir.join("credentials.json"),
+                serde_json::to_vec(&credentials).unwrap(),
+            )
+            .unwrap();
+            credentials_identity(&credentials)
+        };
+        let write_active_session = |identity: &str| {
+            std::fs::write(cache_dir.join("active-identity"), identity).unwrap();
+        };
+        let identity = write_credentials("synthetic-original-key");
+        let original_session = "user:test-user:org:org-1";
+        write_active_session(original_session);
+        std::fs::write(
+            cache_dir.join("usage.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "identity": identity,
+                "subscriptionIdentity": original_session,
+                "items": [{
+                    "date": "2026-12-06", "group_key": "claude-opus-4-5",
+                    "input_tokens": 10, "output_tokens": 5,
+                }],
+                "subscriptionItems": [{"date": "2026-12-06", "billable_tokens": 90}],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let report = || {
+            let mut rows = runtime
+                .block_on(crate::parse_local_unified_messages_with_pricing(
+                    LocalParseOptions {
+                        home_dir: Some(home.to_owned()),
+                        use_env_roots: false,
+                        clients: Some(vec![ClientId::FactoryCloud.as_str().to_owned()]),
+                        since: None,
+                        until: None,
+                        year: None,
+                        scanner_settings: scanner::ScannerSettings::default(),
+                    },
+                    None,
+                ))
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.model_id.to_string(), row.tokens.total()))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        let analytics = ("claude-opus-4-5".to_owned(), 15);
+        let subscription = ("factory-subscription".to_owned(), 90);
+        assert_eq!(report(), vec![analytics.clone(), subscription.clone()]);
+
+        // Both TUI loaders omit subscription days, even before a sign-out
+        // updates the sidecar. The synchronous sessions command keeps them only
+        // with the identity its own preflight verified.
+        let opts = LocalParseOptions {
+            home_dir: Some(home.to_owned()),
+            use_env_roots: false,
+            clients: Some(vec![ClientId::FactoryCloud.as_str().to_owned()]),
+            ..Default::default()
+        };
+        for (session, expected) in [(None, 15), (Some(original_session), 105)] {
+            let rows =
+                crate::parse_local_messages_with_session(opts.clone(), None, session).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.tokens.total()).sum::<i64>(),
+                expected
+            );
+        }
+        let (rows, pending) = crate::parse_local_unified_messages_deferred_resolved(
+            opts,
+            home,
+            &[ClientId::FactoryCloud.as_str().to_owned()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model_id.as_str(), analytics.0.as_str());
+        pending.persist();
+
+        let pricing = pricing::PricingService::new(
+            HashMap::from([(
+                "claude-opus-4-5".to_string(),
+                pricing::ModelPricing {
+                    input_cost_per_token: Some(0.000001),
+                    output_cost_per_token: Some(0.000002),
+                    ..Default::default()
+                },
+            )]),
+            HashMap::new(),
+        );
+        let scoped_graph = |requirement, verified_factory_session: Option<&str>| {
+            let graph = runtime
+                .block_on(generate_graph_with_loaded_pricing(
+                    ReportOptions {
+                        home_dir: Some(home.to_owned()),
+                        use_env_roots: false,
+                        clients: Some(vec![ClientId::FactoryCloud.as_str().to_owned()]),
+                        ..Default::default()
+                    },
+                    Some(&pricing),
+                    requirement,
+                    None,
+                    FactorySubscriptionScope::Verified(verified_factory_session),
+                ))
+                .unwrap();
+            let mut rows = graph
+                .contributions
+                .into_iter()
+                .flat_map(|day| day.clients)
+                .map(|row| (row.client, row.model_id, row.tokens.total()))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        let submit = |session| scoped_graph(GraphPricingRequirement::Submission, session);
+        let local_graph = |session| scoped_graph(GraphPricingRequirement::Lenient, session);
+        let source_graph =
+            |session| scoped_graph(GraphPricingRequirement::LenientSourceOnly, session);
+        let submitted_analytics = (
+            ClientId::FactoryCloud.as_str().to_owned(),
+            analytics.0.clone(),
+            15,
+        );
+        // Logout/unverifiable scope: a leftover active-identity still matches
+        // the cache, but cannot authorize those rows for public submission.
+        assert_eq!(submit(None), vec![submitted_analytics.clone()]);
+        assert_eq!(local_graph(None), vec![submitted_analytics.clone()]);
+        assert_eq!(source_graph(None), vec![submitted_analytics.clone()]);
+        // An org/account switch followed by a failed sync leaves both files
+        // untouched. The in-memory identity, not that sidecar, wins.
+        for other in ["user:test-user:org:org-2", "user:another-user:org:org-1"] {
+            assert_eq!(submit(Some(other)), vec![submitted_analytics.clone()]);
+            assert_eq!(source_graph(Some(other)), vec![submitted_analytics.clone()]);
+        }
+        let submitted_subscription = (
+            ClientId::FactoryCloud.as_str().to_owned(),
+            subscription.0.clone(),
+            90,
+        );
+        let both = vec![submitted_analytics, submitted_subscription.clone()];
+        assert_eq!(submit(Some(original_session)), both);
+
+        // No sync or usage.json rewrite occurs between these report loads.
+        write_active_session("user:test-user:org:org-2");
+        let after_org_switch = report();
+        // The same verified session can read its cache even if a concurrent
+        // report overwrote the sidecar or the operation could not update it.
+        assert_eq!(submit(Some(original_session)), both);
+        assert_eq!(local_graph(Some(original_session)), both);
+        assert_eq!(source_graph(Some(original_session)), both);
+        write_active_session(original_session);
+        write_credentials("synthetic-replacement-key");
+        let after_key_switch = report();
+        assert_eq!(submit(Some(original_session)), vec![submitted_subscription]);
+
+        assert_eq!(
+            (after_org_switch, after_key_switch),
+            (vec![analytics], vec![subscription]),
+        );
+    }
+
     fn assert_cloud_submission_scope(home: &str, client: ClientId) {
         let pricing = pricing::PricingService::new(
             HashMap::from([(
@@ -28427,6 +31553,7 @@ mod tests {
                     Some(&pricing),
                     requirement,
                     None,
+                    FactorySubscriptionScope::LocalSidecar,
                 ))
                 .unwrap()
         };
@@ -28500,6 +31627,7 @@ mod tests {
                 None,
                 GraphPricingRequirement::Lenient,
                 None,
+                FactorySubscriptionScope::LocalSidecar,
             ))
             .unwrap();
 
@@ -31821,6 +34949,7 @@ mod tests {
                     Some(&pricing),
                     requirement,
                     None,
+                    FactorySubscriptionScope::LocalSidecar,
                 ))
                 .unwrap();
             let mut totals = Totals::new();
@@ -32131,6 +35260,7 @@ mod tests {
                     Some(&pricing),
                     GraphPricingRequirement::Submission,
                     None,
+                    FactorySubscriptionScope::Verified(None),
                 ))
                 .unwrap();
             let mut days = BTreeMap::new();
@@ -32730,6 +35860,7 @@ mod tests {
                 options.use_env_roots,
                 &options.scanner_settings,
                 SourceCachePolicy::Persistent,
+                FactorySubscriptionScope::LocalSidecar,
             );
             let filtered = filter_messages_for_report(messages, options);
             let mut undated_tokens = TokenBreakdown::default();
@@ -33095,6 +36226,106 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Focused synthetic regression for the #1500 --debug gap samples: reason
+    /// labels stay the observable three, counts are preserved, and at most
+    /// two sorted escaped paths are named per reason.
+    mod codex_usage_gap_examples {
+        use super::super::{
+            codex_usage_gap_debug_lines, CodexUsageGaps, CODEX_USAGE_DEBUG,
+            CODEX_USAGE_GAP_EXAMPLES,
+        };
+        use super::*;
+
+        struct DebugGuard;
+        impl DebugGuard {
+            fn on() -> Self {
+                super::super::enable_codex_usage_debug();
+                Self
+            }
+        }
+        impl Drop for DebugGuard {
+            fn drop(&mut self) {
+                CODEX_USAGE_DEBUG.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        /// A rollout with own activity and no usage event at all.
+        fn write_no_event_rollout(home: &Path, id: &str) -> PathBuf {
+            let dir = home.join(".codex/sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                concat!(
+                    r#"{"timestamp":"2026-01-02T12:00:00Z","type":"session_meta","payload":{"id":"session_meta_id","#,
+                    r#""source":"chat","cwd":"/work"}}"#,
+                    "\n",
+                    r#"{"timestamp":"2026-01-02T12:00:01Z","type":"event_msg","payload":{"type":"agent_message"}}"#,
+                    "\n",
+                ),
+            )
+            .unwrap();
+            path
+        }
+
+        #[test]
+        #[serial]
+        fn debug_lines_preserve_reason_counts_and_bound_examples() {
+            let _debug = DebugGuard::on();
+            let home = tempfile::TempDir::new().unwrap();
+            let mut gaps = CodexUsageGaps::default();
+            let mut no_event_paths = Vec::new();
+            for id in ["a", "b", "c", "d"] {
+                let path = write_no_event_rollout(home.path(), id);
+                gaps.record(&path);
+                no_event_paths.push(path);
+            }
+            // A file that stops existing after being flagged cannot be
+            // confirmed on reinspection.
+            let gone = home.path().join(".codex/sessions/gone.jsonl");
+            gaps.record(&gone);
+
+            assert_eq!(gaps.missing, 5);
+            assert_eq!(gaps.no_event, 4);
+            assert_eq!(gaps.event_without_supported_usage, 0);
+            assert_eq!(gaps.could_not_reinspect, 1);
+            assert_eq!(gaps.no_event_examples.len(), CODEX_USAGE_GAP_EXAMPLES);
+
+            let lines = codex_usage_gap_debug_lines(&gaps);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(
+                lines[0],
+                format!(
+                    "Codex missing usage files without a recognized usage event, examples of {}: {:?}, {:?}.",
+                    gaps.no_event, no_event_paths[0], no_event_paths[1]
+                )
+            );
+            assert_eq!(
+                lines[1],
+                format!(
+                    "Codex missing usage files that could not be confirmed on reinspection, example of 1: {gone:?}."
+                )
+            );
+            // Boundedness: the third and fourth flagged files stay unnamed.
+            assert!(!lines[0].contains("c.jsonl") && !lines[0].contains("d.jsonl"));
+        }
+
+        #[test]
+        #[serial]
+        fn without_debug_no_reason_or_examples_are_recorded() {
+            let home = tempfile::TempDir::new().unwrap();
+            let mut gaps = CodexUsageGaps::default();
+            for id in ["a", "b"] {
+                let path = write_no_event_rollout(home.path(), id);
+                gaps.record(&path);
+            }
+            assert_eq!(gaps.missing, 2);
+            assert_eq!(gaps.no_event, 0);
+            assert!(gaps.no_event_examples.is_empty());
+            assert!(codex_usage_gap_debug_lines(&gaps).is_empty());
         }
     }
 }

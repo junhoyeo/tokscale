@@ -111,16 +111,23 @@ impl CacheMetric {
     }
 
     pub fn format_for_width(self, tokens: &TokenBreakdown, glyphs: Glyphs, width: usize) -> String {
-        let read = u128::from(tokens.cache_read);
-        let fresh = u128::from(tokens.input) + u128::from(tokens.cache_write);
-        if fresh + read == 0 || (self == Self::HitRate && tokens.cache_hit_rate_incomplete) {
-            return glyphs.missing.to_string();
-        }
         match self {
-            Self::Multiplier if fresh == 0 => glyphs.infinity.to_string(),
-            Self::Multiplier => format!("{:.1}x", read as f64 / fresh as f64),
+            Self::Multiplier => {
+                let read = u128::from(tokens.cache_read);
+                let fresh = u128::from(tokens.input) + u128::from(tokens.cache_write);
+                if read + fresh == 0 {
+                    glyphs.missing.to_string()
+                } else if fresh == 0 {
+                    glyphs.infinity.to_string()
+                } else {
+                    format!("{:.1}x", read as f64 / fresh as f64)
+                }
+            }
             Self::HitRate => {
-                let rate = 100.0 * read as f64 / (read + fresh) as f64;
+                let Some(rate) = tokens.cache_hit_rate() else {
+                    return glyphs.missing.to_string();
+                };
+                let rate = rate * 100.0;
                 for precision in (0..=2).rev() {
                     let value = format!("{rate:.precision$}%");
                     if value.len() <= width {
@@ -488,9 +495,9 @@ fn split_label_parts(label: &str) -> (Vec<&str>, Vec<&str>) {
 /// cap keeps all of itself and leaves its surplus to the long ones. That is what
 /// makes a label only a few cells too wide lose those cells from its longest
 /// segment alone, instead of sprinkling an ellipsis through every segment.
-fn allocate_segment_cells(widths: &[usize], budget: usize) -> Vec<usize> {
-    let mut cap = MIN_SEGMENT_CELLS;
-    let (mut low, mut high) = (MIN_SEGMENT_CELLS, widths.iter().copied().max().unwrap_or(0));
+pub(super) fn allocate_segment_cells(widths: &[usize], budget: usize) -> Vec<usize> {
+    let mut cap = 0;
+    let (mut low, mut high) = (1, widths.iter().copied().max().unwrap_or(0));
     while low <= high {
         let candidate = low + (high - low) / 2;
         let used: usize = widths.iter().map(|w| (*w).min(candidate)).sum();
@@ -1023,6 +1030,7 @@ fn map_single_provider(provider: &str, config: &TokscaleConfig) -> String {
         "cohere" => return "Cohere".to_string(),
         "opencode" => return "OpenCode".to_string(),
         "openrouter" => return "OpenRouter".to_string(),
+        "litellm" => return "LiteLLM".to_string(),
         "orcarouter" => return "OrcaRouter".to_string(),
         // `canonical_provider` rewrites `google-vertex` → `google_vertex`, so
         // accept both spellings here.
@@ -1544,6 +1552,7 @@ mod tests {
         assert_eq!(get_provider_display_name("cohere"), "Cohere");
         assert_eq!(get_provider_display_name("cursor"), "Cursor");
         assert_eq!(get_provider_display_name("orcarouter"), "OrcaRouter");
+        assert_eq!(get_provider_display_name("litellm"), "LiteLLM");
         assert_eq!(
             get_provider_display_name("github-copilot"),
             "GitHub Copilot"

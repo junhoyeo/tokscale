@@ -2,7 +2,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
@@ -1124,11 +1124,15 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("COPILOT_HOME")
         .env_remove("COPILOT_OTEL_FILE_EXPORTER_PATH")
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1174,11 +1178,15 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("TOKSCALE_EXTRA_DIRS")
         .env_remove("TOKSCALE_HEADLESS_DIR")
         .env_remove("CODEX_HOME")
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("COPILOT_HOME")
         .env_remove("COPILOT_OTEL_FILE_EXPORTER_PATH")
         .env_remove("GOOSE_PATH_ROOT")
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
+        .env_remove("T3CODE_HOME")
         .env_remove("HERMES_HOME")
         .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -1845,6 +1853,60 @@ fn test_codex_activity_command_help() {
         .stdout(predicate::str::contains(
             "opt-in Codex account-activity snapshot",
         ));
+}
+
+#[test]
+fn test_codex_activity_thread_is_supplemental() {
+    let home = TempDir::new().unwrap();
+    let fake = create_fake_codex_bin();
+    let id = "019fc8ab-1fb2-7000-8000-000000000123";
+    let mut cmd = cmd_with_home(home.path());
+    cmd.env("PATH", fake.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "thread-activity")
+        .args([
+            "--no-spinner",
+            "codex",
+            "activity",
+            "--thread",
+            &id.to_uppercase(),
+        ]);
+
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("Total: 140"))
+        .stdout(predicate::str::contains("Total: N/A"))
+        .stdout(predicate::str::contains("Lifetime tokens").not());
+
+    let output = cmd.arg("--json").assert().success();
+    let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert!(json.get("codexAccountActivity").is_none());
+    let thread = &json["codexThreadActivity"];
+    assert_eq!(thread["status"], "available");
+    assert_eq!(thread["threadId"], id);
+    assert!(thread["fetchedAt"].is_string());
+    assert!(thread.get("lifetimeTokens").is_none());
+    let groups = &thread["groups"];
+    assert_eq!(groups[0]["totalTokens"], 140);
+    assert_eq!(groups[0]["cachedInputTokens"], 20);
+    assert!(groups[0].get("estimatedUsageCreditsMicros").is_none());
+    assert_eq!(groups[1]["inputTokens"], 0);
+    assert!(groups[1]["totalTokens"].is_null());
+}
+
+#[test]
+fn test_codex_activity_rejects_task_id_before_launching_codex() {
+    let home = TempDir::new().unwrap();
+    let fake = create_fake_codex_bin();
+    let marker = home.path().join("invoked");
+    cmd_with_home(home.path())
+        .env("PATH", fake.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "record-invocation")
+        .env("TOKSCALE_FAKE_CODEX_INVOCATION_FILE", &marker)
+        .args(["--no-spinner", "codex", "activity", "--thread", "task_123"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--thread"));
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -2677,6 +2739,102 @@ fn test_clients_home_override_ignores_copilot_exporter_env() {
 }
 
 #[test]
+fn test_clients_json_copilot_home_reports_the_authoritative_paths() {
+    let home = create_empty_fixture_dir();
+    let custom = TempDir::new().unwrap();
+    let default = home.path().join(".copilot");
+    fs::create_dir_all(default.join("otel")).unwrap();
+    fs::create_dir_all(custom.path().join("session-state")).unwrap();
+    for name in ["session-store.db", "data.db"] {
+        fs::write(custom.path().join(name), []).unwrap();
+    }
+
+    for (explicit, root) in [(false, custom.path()), (true, default.as_path())] {
+        let mut cmd = cmd_with_home(home.path());
+        cmd.env("COPILOT_HOME", custom.path());
+        if explicit {
+            cmd.arg("--home").arg(home.path());
+        }
+        let output = cmd
+            .args(["clients", "--json", "--no-spinner"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let copilot = json["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["client"] == "copilot")
+            .unwrap();
+        assert_eq!(
+            copilot["sessionsPath"],
+            serde_json::json!(root.join("otel"))
+        );
+        // The default OTEL directory exists; the override's OTEL directory doesn't.
+        assert_eq!(copilot["sessionsPathExists"], explicit);
+        assert_eq!(
+            copilot["additionalPaths"],
+            serde_json::json!(["session-state", "session-store.db", "data.db"]
+                .map(|name| { serde_json::json!({"path": root.join(name), "exists": !explicit}) }))
+        );
+    }
+}
+
+#[test]
+fn test_clients_json_lists_default_and_orca_opencode_databases() {
+    let home = create_empty_fixture_dir();
+    let primary = home.path().join(".local/share/opencode/opencode.db");
+    let orca = home.path().join(
+        "Library/Application Support/orca/managed-data-accounts/opencode/test/data/opencode/opencode-stable.db",
+    );
+    fs::create_dir_all(orca.parent().unwrap()).unwrap();
+    for path in [&primary, &orca] {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)",
+        )
+        .unwrap();
+    }
+
+    let output = cmd_with_home(home.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let opencode = json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "opencode")
+        .unwrap();
+    let paths = opencode["additionalPaths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    let actual: Vec<_> = paths
+        .iter()
+        .map(|row| {
+            assert_eq!(row["exists"], true);
+            fs::canonicalize(row["path"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    for fixture in [&primary, &orca] {
+        assert!(
+            actual.contains(&fs::canonicalize(fixture).unwrap()),
+            "{paths:?}"
+        );
+    }
+}
+
+#[test]
 fn test_models_with_since_only() {
     let tmp = create_temp_fixture_dir();
     cmd_with_home(tmp.path())
@@ -2950,6 +3108,7 @@ fn test_openclaw_checkpoint_snapshots_do_not_inflate_cli_aggregates_or_warm_cach
     assert_eq!(json["totalMessages"].as_i64(), Some(0));
     assert_eq!(json["totalInput"].as_i64(), Some(0));
     assert_eq!(json["totalOutput"].as_i64(), Some(0));
+    assert_eq!(json["totalReasoning"], 0);
     assert!(json["entries"].as_array().unwrap().is_empty());
 }
 
@@ -3303,6 +3462,8 @@ fn test_hourly_cursor_explicit_missing_cache_reports_setup_warning_json() {
 
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["entries"], serde_json::json!([]));
+    assert_eq!(json["totalCost"], 0.0);
     assert_cursor_setup_warning(&json);
 }
 
@@ -3558,11 +3719,17 @@ fn test_cursor_logout_blocks_implicit_desktop_reimport_until_explicit_login() {
     }
 
     // Only an explicit Cursor command restores discovery.
-    cmd_with_home(tmp.path())
+    // The explicit command still restores discovery, but the fixture has no
+    // reachable API. Keep stdout parseable without signaling a full sync.
+    let output = cmd_with_home(tmp.path())
         .env("APPDATA", tmp.path().join("AppData/Roaming"))
-        .args(["cursor", "sync", "--json", "--timeout", "1"])
-        .assert()
-        .success();
+        .args(["cursor", "sync", "--json", "--timeout", "1", "--no-spinner"])
+        .output()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success());
+    assert_eq!(status["synced"], false);
+    assert!(status["error"].is_string());
     assert!(
         credentials.exists(),
         "an explicit `cursor sync` must restore desktop discovery"
@@ -4006,6 +4173,106 @@ fn test_models_json_offline_without_pricing_cache_still_succeeds() {
 }
 
 #[test]
+fn test_factory_cloud_local_reports_ignore_unverified_sidecar() {
+    let real_home = TempDir::new().unwrap();
+    let report_home = TempDir::new().unwrap();
+    let report_home_path = report_home.path().to_str().unwrap();
+    let cache = PathBuf::from(
+        tokscale_core::ClientId::FactoryCloud
+            .data()
+            .resolve_path_with_env_strategy(report_home_path, false),
+    );
+    fs::create_dir_all(&cache).unwrap();
+    let sidecar = cache.join("active-identity");
+    let former = "user:former:org:former-org";
+    fs::write(&sidecar, former).unwrap();
+    fs::write(
+        cache.join("usage.json"),
+        serde_json::json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // --home intentionally skips Factory auth preflight. Its still-readable
+    // stale identity must not become a fallback in either CLI report path.
+    let run = |args: &[&str]| {
+        let output = offline_cmd_with_home(real_home.path())
+            .env_remove("FACTORY_API_KEY")
+            .args(["--offline", "--home", report_home_path])
+            .args(args)
+            .args(["--client", "factory-cloud", "--no-spinner"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let models = run(&["models", "--json"]);
+    assert_eq!(models["totalInput"], 12);
+    assert_eq!(models["totalOutput"], 3);
+    assert_eq!(models["entries"].as_array().unwrap().len(), 1);
+    let graph = run(&["graph"]);
+    assert_eq!(graph["summary"]["totalTokens"], 15);
+    let sources = graph["contributions"][0]["clients"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["client"], "factory-cloud");
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), former);
+}
+
+#[test]
+fn test_factory_cloud_diagnostics_ignore_unverified_sidecar() {
+    let home = TempDir::new().unwrap();
+    let cache = sandbox_config_dir(home.path()).join("factory-cloud-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let sidecar = cache.join("active-identity");
+    let former = "user:former:org:former-org";
+    fs::write(&sidecar, former).unwrap();
+    fs::write(
+        cache.join("usage.json"),
+        serde_json::json!({
+            "subscriptionIdentity": former,
+            "items": [{"date":"2026-01-02", "group_key":"claude-sonnet-4-5", "input_tokens":12, "output_tokens":3}],
+            "subscriptionItems": [{"date":"2026-01-02", "billable_tokens":90}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let output = offline_cmd_with_home(home.path())
+            .env_remove("FACTORY_API_KEY")
+            .args(["--offline"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let counts = run(&["clients", "--json", "--no-spinner"]);
+    let factory = counts["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "factory-cloud")
+        .unwrap();
+    assert_eq!(factory["messageCount"], 1);
+
+    let explain = run(&["pricing", "explain", "--json", "--no-spinner"]);
+    let models: Vec<_> = explain
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["client"] == "factory-cloud")
+        .map(|row| row["rawModelId"].as_str().unwrap())
+        .collect();
+    assert_eq!(models, ["claude-sonnet-4-5"]);
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), former);
+}
+
+#[test]
 fn test_monthly_json_offline_without_pricing_cache_still_succeeds() {
     let tmp = create_temp_fixture_dir_without_pricing_cache();
     let output = offline_cmd_with_home(tmp.path())
@@ -4315,6 +4582,89 @@ fn test_hide_zero_drops_all_zero_entries_but_keeps_totals() {
 }
 
 #[test]
+fn test_models_json_preserves_codex_ollama_subtotal() {
+    let home = TempDir::new().unwrap();
+    pin_bucket_timezone(home.path(), "UTC");
+    let headless = home.path().join(".config/tokscale/headless/codex");
+    fs::create_dir_all(&headless).unwrap();
+    fs::write(
+        headless.join("mixed.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"model_provider":"ollama"}}"#, "\n",
+            r#"{"type":"turn.completed","model":"benchmark:latest","timestamp":"2026-12-06T16:00:00Z","usage":{"input_tokens":35,"cached_input_tokens":7,"output_tokens":10}}"#, "\n",
+            r#"{"type":"session_meta","payload":{"model_provider":"openai"}}"#, "\n",
+            r#"{"type":"turn.completed","model":"benchmark:latest","timestamp":"2026-12-07T16:00:00Z","usage":{"input_tokens":60,"cached_input_tokens":4,"output_tokens":15}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        headless.join("unknown.jsonl"),
+        concat!(
+            r#"{"type":"turn.completed","model":"ollama/unknown-benchmark","timestamp":"2026-12-06T16:00:01Z","usage":{"input_tokens":18,"output_tokens":1}}"#, "\n",
+            r#"{"type":"session_meta","payload":{"model_provider":"unknown"}}"#, "\n",
+            r#"{"type":"turn.completed","model":"ollama/unknown-benchmark","timestamp":"2026-12-06T16:00:02Z","usage":{"input_tokens":18,"output_tokens":1}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    let gjc = home.path().join(".gjc/agent/sessions/fixture");
+    fs::create_dir_all(&gjc).unwrap();
+    fs::write(
+        gjc.join("other.jsonl"),
+        r#"{"type":"message","id":"other","message":{"role":"assistant","model":"benchmark:latest","provider":"ollama","timestamp":1796572803000,"usage":{"input":11,"output":2,"cost":{"total":0.25}}}}"#,
+    )
+    .unwrap();
+
+    let scan = |dates: &[&str]| -> serde_json::Value {
+        let output = offline_cmd_with_home(home.path())
+            .args(["models", "--offline", "--no-spinner", "--home"])
+            .arg(home.path())
+            .args([
+                "--json",
+                "--client",
+                "codex,gjc",
+                "--group-by",
+                "client,session,model",
+            ])
+            .args(dates)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    fn session<'a>(report: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+        report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["sessionId"] == id)
+            .unwrap_or_else(|| panic!("missing session {id}: {report}"))
+    }
+
+    let report = scan(&[]);
+    let mixed = session(&report, "mixed");
+    assert_eq!(mixed["model"], "benchmark:latest");
+    assert_eq!(mixed["provider"], "ollama, openai");
+    assert_eq!(mixed["input"], 84);
+    assert_eq!(mixed["cacheRead"], 11);
+    assert_eq!(mixed["output"], 25);
+    assert_eq!(mixed["cost"], 0.0);
+    assert_eq!(mixed["codexOllamaTokens"], 45);
+
+    let unknown = session(&report, "unknown");
+    assert_eq!(unknown["input"], 36);
+    assert_eq!(unknown["output"], 2);
+    assert_eq!(unknown["codexOllamaTokens"], 0);
+    let other = session(&report, "other");
+    assert_eq!(other["cost"], 0.25);
+    assert!(other.get("codexOllamaTokens").is_none());
+
+    let local = scan(&["--since", "2026-12-06", "--until", "2026-12-06"]);
+    assert_eq!(session(&local, "mixed")["codexOllamaTokens"], 45);
+    let hosted = scan(&["--since", "2026-12-07", "--until", "2026-12-07"]);
+    assert_eq!(session(&hosted, "mixed")["codexOllamaTokens"], 0);
+}
+
+#[test]
 fn test_models_json_total_consistency() {
     let tmp = create_temp_fixture_dir();
     let output = cmd_with_home(tmp.path())
@@ -4564,6 +4914,117 @@ fn missing_codex_usage_task_report_warns_and_excludes_injected_context() {
 }
 
 #[test]
+fn incomplete_pricing_warning_tracks_final_magpie_attribution() {
+    let tmp = create_empty_fixture_dir();
+    let sessions = tmp.path().join(".codex/sessions");
+    let ledger = tmp.path().join(".config/magpie/usage.jsonl");
+    let config = sandbox_config_dir(tmp.path());
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    fs::write(
+        sessions.join("rollout.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"s","model_provider":"gateway"}}"#, "\n",
+            r#"{"type":"turn_context","payload":{"turn_id":"t","model":"group/auto"}}"#, "\n",
+            r#"{"type":"token_usage_record","payload":{"turn_id":"t","thread_id":"s","response_id":"resp-a","usage":{"input_tokens":500,"output_tokens":40}}}"#, "\n",
+            r#"{"type":"event_msg","timestamp":"2026-01-02T00:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"output_tokens":40}}}}"#, "\n"
+        ),
+    ).unwrap();
+    fs::write(config.join("custom-pricing.json"), r#"{"models":{"fixture-model":{"input_cost_per_million_tokens":10,"output_cost_per_million_tokens":20}}}"#).unwrap();
+    let run = || {
+        let output = offline_cmd_with_home(tmp.path())
+            .args([
+                "--offline",
+                "--no-spinner",
+                "models",
+                "--json",
+                "--client",
+                "codex",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let warn = String::from_utf8_lossy(&output.stderr).contains("some usage is partial");
+        (json, warn)
+    };
+    fs::write(&ledger, r#"{"agent":"codex","response_id":"resp-a","req":"group/auto","provider":"gateway","served":"fixture-model","in":500,"out":40,"status":200}"#).unwrap();
+    for _ in 0..2 {
+        let (report, warn) = run();
+        assert_eq!(report["entries"][0]["model"], "fixture-model");
+        assert!(report["totalCost"].as_f64().unwrap() > 0.);
+        assert!(!warn, "the resolved row is fully priced");
+    }
+    fs::remove_file(ledger).unwrap();
+    let (report, warn) = run();
+    assert_eq!(report["entries"][0]["model"], "group/auto");
+    assert!(warn, "the unresolved route needs a warning");
+}
+
+#[test]
+fn test_models_counts_codex_reasoning_once_across_groupings() {
+    let tmp = create_empty_fixture_dir();
+    let sessions = tmp.path().join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("session-1.jsonl"),
+        r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}
+{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":0,"output_tokens":3000,"reasoning_output_tokens":1000,"total_tokens":13000}}}}
+"#,
+    )
+    .unwrap();
+    let config = sandbox_config_dir(tmp.path());
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("custom-pricing.json"),
+        r#"{"models":{"gpt-5.4":{"input_cost_per_million_tokens":10,"output_cost_per_million_tokens":10}}}"#,
+    )
+    .unwrap();
+
+    for group in [
+        "model",
+        "client,model",
+        "client,provider,model",
+        "workspace,model",
+        "session,model",
+        "client,session,model",
+        "machine,model",
+    ] {
+        let models = |format: &str| {
+            offline_cmd_with_home(tmp.path())
+                .args(["--no-spinner", "--offline", "models", format])
+                .args(["-c", "codex", "--group-by", group])
+                .assert()
+                .success()
+        };
+        let json: serde_json::Value =
+            serde_json::from_slice(&models("--json").get_output().stdout).unwrap();
+        assert_eq!(json["totalReasoning"], 1000, "{group}");
+        assert_eq!(json["entries"][0]["reasoning"], 1000, "{group}");
+
+        let output = models("--light");
+        let table = String::from_utf8_lossy(&output.get_output().stdout);
+        assert!(
+            table.contains("1 messages, 13,000 tokens"),
+            "{group}: {table}"
+        );
+        assert_eq!(table.matches("$0.13").count(), 3, "{group}: {table}");
+        // Compact layouts omit some columns. Check both row and total when shown.
+        if table.contains("Cache Read") || group.contains("session") {
+            assert_eq!(table.matches("13,000").count(), 3, "{group}: {table}");
+        }
+        if table.contains("Cost/1M") {
+            assert_eq!(table.matches("$10.00/M").count(), 2, "{group}: {table}");
+        }
+    }
+}
+
+#[test]
 fn test_hide_zero_keeps_message_counts_in_report_tables() {
     let tmp = create_empty_fixture_dir();
     add_zero_usage_opencode_message(tmp.path());
@@ -4604,6 +5065,10 @@ fn test_hide_zero_keeps_message_counts_in_report_tables() {
         };
         assert_eq!(row(label), Some("1"), "{command}: {table}");
         assert_eq!(row("Total"), Some("2"), "{command}: {table}");
+        assert_eq!(table.matches("$100.00/M").count(), 2, "{command}: {table}");
+        if command == "models" {
+            assert!(table.contains("2 messages, 321 tokens"), "{table}");
+        }
     }
 }
 
@@ -4643,6 +5108,98 @@ fn test_monthly_v2_outputs_reasoning_in_json_and_table() {
         // With no input/output/cache tokens, this finite Cost/1M value proves
         // the table's token total includes the 321 reasoning tokens.
         .stdout(predicate::str::contains("$100.00/M"));
+}
+
+fn offline_report(base: &Path, args: &[&str]) -> serde_json::Value {
+    let output = cmd_with_home(base)
+        .args(["--no-spinner", "--offline"])
+        .args(args)
+        .assert()
+        .success();
+    serde_json::from_slice(&output.get_output().stdout).unwrap()
+}
+
+fn assert_hourly_rate(base: &Path, client: &str, rate: &str) {
+    cmd_with_home(base)
+        .args([
+            "--no-spinner",
+            "--offline",
+            "hourly",
+            "--light",
+            "-c",
+            client,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(rate.to_owned()));
+}
+
+#[test]
+fn test_hourly_codex_splits_reasoning_without_changing_cost() {
+    let tmp = create_codex_fixture_dir();
+    let base = tmp.path();
+    pin_bucket_timezone(base, "UTC");
+    let pricing = r#"{"timestamp":1,"data":{"gpt-4o-mini":{"input_cost_per_token":0.00001,"output_cost_per_token":0.00001}}}"#;
+    write_canonical_pricing_cache_files(base, pricing, pricing, pricing);
+    fs::write(
+        base.join(".codex/sessions/session-1.jsonl"),
+        concat!(
+            r#"{"type":"turn_context","payload":{"model":"gpt-4o-mini"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"cached_input_tokens":0,"output_tokens":3000,"reasoning_output_tokens":1000}}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let hourly = offline_report(base, &["hourly", "--json", "-c", "codex"]);
+    assert_eq!(
+        hourly["entries"],
+        serde_json::json!([{
+            "hour": "2026-01-01 00:00", "clients": ["codex"], "models": ["gpt-4o-mini"],
+            "input": 10000, "output": 2000, "cacheRead": 0, "cacheWrite": 0,
+            "reasoning": 1000, "messageCount": 1, "turnCount": 0, "cost": 0.13
+        }])
+    );
+    assert_eq!(hourly["totalCost"], 0.13);
+    let graph = offline_report(base, &["graph", "-c", "codex"]);
+    assert_eq!(graph["summary"]["totalTokens"], 13000);
+    assert_hourly_rate(base, "codex", "$10.00/M");
+}
+
+#[test]
+fn test_hourly_reconciles_with_graph_by_pinned_day() {
+    let tmp = create_bucket_timezone_fixture_dir();
+    let base = tmp.path();
+    pin_bucket_timezone(base, "Pacific/Kiritimati");
+    add_reasoning_only_opencode_message(base);
+
+    let hourly = offline_report(base, &["hourly", "--json", "-c", "opencode"]);
+    let rows = hourly["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let mut days = std::collections::BTreeMap::new();
+    for row in rows {
+        let hour = row["hour"].as_str().unwrap();
+        let day = &hour[..10];
+        assert_eq!(row["reasoning"], if day == "2026-02-16" { 321 } else { 0 });
+        let tokens: i64 = ["input", "output", "cacheRead", "cacheWrite", "reasoning"]
+            .iter()
+            .map(|key| row[key].as_i64().unwrap())
+            .sum();
+        *days.entry(day).or_insert(0i64) += tokens;
+    }
+    assert_eq!(days.len(), 2);
+    let graph = offline_report(base, &["graph", "-c", "opencode"]);
+    for day in graph["contributions"].as_array().unwrap() {
+        if day["totals"]["messages"] != 0 {
+            assert_eq!(
+                days.remove(day["date"].as_str().unwrap()),
+                day["totals"]["tokens"].as_i64()
+            );
+        }
+    }
+    assert!(days.is_empty());
+    assert_hourly_rate(base, "opencode", "$100.00/M");
 }
 
 #[test]
@@ -5925,6 +6482,145 @@ fn test_clients_command_includes_claude_transcripts_text() {
 }
 
 #[test]
+fn test_clients_codex_thread_index_matches_rollout_copies_once() {
+    let tmp = create_empty_fixture_dir();
+    // This CODEX_HOME routes both copies to OpenClaw for usage accounting.
+    let root = tmp.path().join(".openclaw/agents/main/agent/codex-home");
+    let a = "550e8400-e29b-41d4-a716-446655440000";
+    let b = "550e8400-e29b-41d4-a716-446655440001";
+    for folder in ["sessions", "archived_sessions"] {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("rollout-2026-08-30T10-00-00-{a}.jsonl")),
+            "",
+        )
+        .unwrap();
+    }
+    let db = root.join("state_5.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, thread_source TEXT,
+                              title TEXT, tokens_used INTEGER)",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO threads VALUES (?1, 'cli', NULL, 'private-title', 999999),
+                                    (?2, 'subagent', 'subagent', 'private-title', 999999)",
+        [a, b],
+    )
+    .unwrap();
+    drop(conn);
+    let before = fs::read(&db).unwrap();
+    let mut permissions = fs::metadata(&db).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&db, permissions).unwrap();
+
+    for json in [true, false] {
+        let mut cmd = cmd_with_home(tmp.path());
+        cmd.env("CODEX_HOME", &root)
+            .args(["--no-spinner", "--offline", "clients"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for secret in [a, b, "private-title", "999999", "state_5.sqlite"] {
+            assert!(!stdout.contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        }
+        if json {
+            let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let codex = result["clients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["client"] == "codex")
+                .unwrap();
+            assert_eq!(codex["messageCount"], 0);
+            assert_eq!(
+                codex["codexThreadIndex"],
+                serde_json::json!({
+                    "status": "available", "indexed": 2, "matched": 1, "unconfirmed": 1
+                })
+            );
+        } else {
+            assert!(stdout.contains("2 indexed, 1 matched, 1 unconfirmed"));
+        }
+    }
+    assert_eq!(fs::read(db).unwrap(), before);
+}
+
+#[test]
+fn test_clients_codex_thread_index_uses_relocated_sqlite_home() {
+    let tmp = create_empty_fixture_dir();
+    let explicit_home = tmp.path().join("custom-home");
+    let root = explicit_home.join(".codex");
+    let sessions = root.join("sessions/2026/08/30");
+    let env_index = tmp.path().join("env-index");
+    let config_index = root.join("config-index");
+    let thread = "550e8400-e29b-41d4-a716-446655440000";
+    let rollout = "550e8400-e29b-41d4-a716-446655440001";
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join(format!(
+            "rollout-2026-08-30T10-00-00-{thread}_{rollout}.jsonl.zst"
+        )),
+        zstd::encode_all(&b""[..], 0).unwrap(),
+    )
+    .unwrap();
+
+    for (dir, ids) in [
+        (&root, &[][..]),
+        (&env_index, &[thread][..]),
+        (&config_index, &[thread, rollout][..]),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("state_5.sqlite")).unwrap();
+        conn.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY)")
+            .unwrap();
+        for &id in ids {
+            conn.execute("INSERT INTO threads VALUES (?1)", [id])
+                .unwrap();
+        }
+    }
+
+    let assert_coverage = |args: &[&str], indexed, matched, unconfirmed| {
+        let output = cmd_with_home(tmp.path())
+            .env("CODEX_HOME", &root)
+            .env("CODEX_SQLITE_HOME", &env_index)
+            .args(args)
+            .args(["--no-spinner", "--offline", "clients", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let codex = result["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["client"] == "codex")
+            .unwrap();
+        assert_eq!(
+            codex["codexThreadIndex"],
+            serde_json::json!({
+                "status": "available", "indexed": indexed, "matched": matched,
+                "unconfirmed": unconfirmed
+            })
+        );
+    };
+    assert_coverage(&[], 1, 1, 0);
+    fs::write(root.join("config.toml"), r#"sqlite_home = "config-index""#).unwrap();
+    assert_coverage(&[], 2, 1, 1);
+    assert_coverage(&["--home", explicit_home.to_str().unwrap()], 0, 0, 0);
+}
+
+#[test]
 fn test_clients_json_explains_cloud_coverage_without_running_providers() {
     let tmp = create_codex_fixture_dir();
     let projects = tmp.path().join(".claude/projects/test-project");
@@ -5990,6 +6686,47 @@ fn test_clients_json_explains_cloud_coverage_without_running_providers() {
         "clients without diagnostics must omit the key: {gemini}"
     );
     assert!(json.get("codexAccountActivity").is_none());
+}
+
+#[test]
+fn test_clients_gemini_retention_uses_user_settings_with_legacy_sessions() {
+    let tmp = create_empty_fixture_dir();
+    let profile = tmp.path().join("profile");
+    let chats = profile.join("tmp/project/chats");
+    fs::create_dir_all(&chats).unwrap();
+    fs::write(
+        chats.join("session-demo.jsonl"),
+        r#"{"sessionId":"demo","projectHash":"project","startTime":"2026-12-02T12:00:00Z","lastUpdated":"2026-12-02T12:01:00Z"}
+{"id":"message","type":"gemini","model":"gemini-2.5-pro","timestamp":"2026-12-02T12:01:00Z","tokens":{"input":120,"output":30,"total":150}}"#,
+    ).unwrap();
+    fs::create_dir(profile.join(".gemini")).unwrap();
+    let settings = profile.join(".gemini/settings.json");
+    let config = r#"{
+        // keep one week
+        "general": {"sessionRetention": {"enabled": true, /* local history */ "maxAge": "7d"}},
+        "unrelated": "https://example.com/\"/* literal */"
+    }"#;
+    fs::write(&settings, config).unwrap();
+
+    let mut cmd = cmd_with_home(tmp.path());
+    cmd.env("GEMINI_CLI_HOME", &profile)
+        .args(["--no-spinner", "--offline", "clients"]);
+    let terminal = cmd.assert().success();
+    let json = cmd.arg("--json").assert().success();
+    let report: serde_json::Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+    let row = report["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "gemini")
+        .unwrap();
+    assert_eq!(row["messageCount"], 1);
+    let diagnostic = &row["diagnostics"][0];
+    assert_eq!(diagnostic["severity"], "info");
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(message.contains("7d") && !message.contains("30"));
+    terminal.stdout(predicate::str::contains(message.to_owned()));
+    assert_eq!(fs::read_to_string(settings).unwrap(), config);
 }
 
 #[test]
@@ -6309,6 +7046,266 @@ fn test_clients_json_includes_hermes_settings_extra_profile_path() {
         serde_json::json!("settings")
     );
     assert_eq!(hermes["extraPaths"][0]["exists"], true);
+}
+
+#[test]
+fn test_clients_json_includes_grok_agent_host_paths_and_deduped_counts() {
+    let tmp = create_empty_fixture_dir();
+
+    // Empty home still lists primary `~/.grok/agent-host/sessions` with `exists: false`.
+    let empty_out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(empty_out.status.success());
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    let empty_grok = empty_json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    let primary_ah = tmp.path().join(".grok").join("agent-host").join("sessions");
+    assert!(
+        empty_grok["additionalPaths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"] == serde_json::json!(primary_ah) && p["exists"] == false),
+        "{empty_grok:#}"
+    );
+
+    // Populate primary agent-host + partial unified (overlapping Turn 1 + Turn 2 remainder),
+    // plus alternate Grok roots covering:
+    // - non-existent case-variant `<alt>/Sessions` with existing `<alt>/agent-host/sessions`
+    // - `<alt>/agent-host` (deduped against `<alt>/Sessions`)
+    // - direct `<direct_alt>/agent-host/sessions` (must stay only in extraPaths, not additionalPaths)
+    // - scoped `<scoped_alt>/agent-host/sessions/sess-only` (must NOT surface parent agent-host/sessions)
+    // - non-canonical alias of primary `~/.grok` (deduped against primary additionalPaths)
+    let primary_s1 = primary_ah.join("sess-1");
+    fs::create_dir_all(&primary_s1).unwrap();
+    fs::write(
+        primary_s1.join("usage.json"),
+        r#"{"sessionId":"sess-1","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":200,"outputTokens":20,"totalTokens":220,"modelCalls":2,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:00:05Z","turnId":"t1","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"},{"turnNumber":2,"endedAt":"2026-12-04T13:05:00Z","turnId":"t2","inputTokens":100,"outputTokens":10,"totalTokens":110,"modelCalls":1,"primaryModelId":"grok-4.7"}]}"#,
+    )
+    .unwrap();
+    let primary_logs = tmp.path().join(".grok").join("logs");
+    fs::create_dir_all(&primary_logs).unwrap();
+    fs::write(
+        primary_logs.join("unified.jsonl"),
+        r#"{"ts":"2026-12-04T13:00:00Z","pid":7,"sid":"sess-1","msg":"shell.turn.inference_done","ctx":{"loop_index":1,"prompt_tokens":100,"cached_prompt_tokens":0,"completion_tokens":10,"reasoning_tokens":0}}"#,
+    )
+    .unwrap();
+
+    let alt_home = TempDir::new().unwrap();
+    let alt_sessions_missing_case = alt_home.path().join("Sessions");
+    let alt_ah = alt_home.path().join("agent-host").join("sessions");
+    fs::create_dir_all(&alt_ah).unwrap();
+
+    let direct_alt = TempDir::new().unwrap();
+    let direct_alt_ah = direct_alt.path().join("agent-host").join("sessions");
+    fs::create_dir_all(&direct_alt_ah).unwrap();
+
+    let scoped_alt = TempDir::new().unwrap();
+    let scoped_alt_ah = scoped_alt.path().join("agent-host").join("sessions");
+    let scoped_alt_sess = scoped_alt_ah.join("sess-only");
+    fs::create_dir_all(&scoped_alt_sess).unwrap();
+
+    let primary_alias = tmp.path().join(".grok").join("..").join(".grok");
+    write_settings_json(
+        tmp.path(),
+        &format!(
+            r#"{{
+                "scanner": {{
+                    "extraScanPaths": {{
+                        "grok": [{}, {}, {}, {}, {}]
+                    }}
+                }}
+            }}"#,
+            serde_json::to_string(&alt_sessions_missing_case).unwrap(),
+            serde_json::to_string(&alt_home.path().join("agent-host")).unwrap(),
+            serde_json::to_string(&direct_alt_ah).unwrap(),
+            serde_json::to_string(&scoped_alt_sess).unwrap(),
+            serde_json::to_string(&primary_alias).unwrap(),
+        ),
+    );
+
+    let out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let grok = json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    let add_paths = grok["additionalPaths"].as_array().unwrap();
+    // Primary + alt agent-host/sessions each appear exactly once (canonical dedup);
+    // direct_alt_ah stays in extraPaths only, and scoped_alt_ah is NOT added.
+    assert_eq!(add_paths.len(), 2, "{add_paths:#?}");
+    assert!(add_paths
+        .iter()
+        .any(|p| p["path"] == serde_json::json!(primary_ah) && p["exists"] == true));
+    assert!(add_paths
+        .iter()
+        .any(|p| p["path"] == serde_json::json!(alt_ah) && p["exists"] == true));
+    // Turn 1 deduplicates unified + agent-host; Turn 2 remains -> 2 messages total.
+    assert_eq!(grok["messageCount"], serde_json::json!(2), "{grok:#}");
+}
+
+#[test]
+fn test_grok_cli_skips_legacy_usage_json_and_preserves_agent_host() {
+    let tmp = create_empty_fixture_dir();
+
+    // Legacy Grok 1.x session with a cancelled-turn rollup and `-build` model
+    // in its companion `usage.json`.
+    let legacy_dir = tmp
+        .path()
+        .join(".grok")
+        .join("sessions")
+        .join("%2Ftmp%2Fproj")
+        .join("sess-legacy");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(
+        legacy_dir.join("summary.json"),
+        r#"{"current_model_id":"grok-4.6","updated_at":"2026-09-10T12:05:00Z"}"#,
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("updates.jsonl"),
+        concat!(
+            r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-cancel","stopReason":"cancelled","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"reasoningTokens":2,"totalTokens":110,"modelCalls":1,"costUsdTicks":1000000000}},"_meta":{"agentTimestampMs":1789041600000,"modelId":"grok-4.6"}}}"#,
+            "\n",
+            r#"{"method":"session/update","params":{"sessionId":"sess-legacy","update":{"sessionUpdate":"turn_completed","promptId":"p-end","stopReason":"end_turn","usage":{"inputTokens":200,"outputTokens":20,"cachedReadTokens":40,"reasoningTokens":4,"totalTokens":220,"modelCalls":2,"costUsdTicks":2000000000}},"_meta":{"agentTimestampMs":1789041660000,"modelId":"grok-4.6"}}}"#,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("usage.json"),
+        r#"{"sessionId":"sess-legacy","updatedAt":"2026-09-10T12:01:00Z","session":{"inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"costUsdTicks":3000000000,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":2,"endedAt":"2026-09-10T12:01:00Z","inputTokens":300,"outputTokens":30,"cachedReadTokens":60,"reasoningTokens":6,"totalTokens":330,"modelCalls":3,"turnCount":1,"costUsdTicks":3000000000,"primaryModelId":"grok-4.6-build"}]}"#,
+    )
+    .unwrap();
+
+    // Real Grok 2.x agent-host session.
+    let ah_dir = tmp
+        .path()
+        .join(".grok")
+        .join("agent-host")
+        .join("sessions")
+        .join("sess-ah");
+    fs::create_dir_all(&ah_dir).unwrap();
+    fs::write(
+        ah_dir.join("meta.json"),
+        r#"{"workspacePaths":["/tmp/project-ah"]}"#,
+    )
+    .unwrap();
+    fs::write(ah_dir.join("grok-session-model"), "grok-4.7\n").unwrap();
+    fs::write(
+        ah_dir.join("usage.json"),
+        r#"{"sessionId":"sess-ah","updatedAt":"2026-12-04T13:05:00Z","session":{"inputTokens":400,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":440,"modelCalls":2,"primaryModelId":"grok-4.7"},"turns":[{"turnNumber":1,"endedAt":"2026-12-04T13:05:00Z","turnId":"t1","inputTokens":400,"outputTokens":40,"cachedReadTokens":100,"reasoningTokens":10,"totalTokens":440,"modelCalls":2,"primaryModelId":"grok-4.7"}]}"#,
+    )
+    .unwrap();
+
+    // Alternate Grok home configured via `extraScanPaths.grok` with a paired legacy dir.
+    let alt_home = TempDir::new().unwrap();
+    let alt_legacy = alt_home
+        .path()
+        .join("sessions")
+        .join("%2Ftmp%2Falt")
+        .join("sess-alt");
+    fs::create_dir_all(&alt_legacy).unwrap();
+    fs::write(
+        alt_legacy.join("summary.json"),
+        r#"{"current_model_id":"grok-4.6","updated_at":"2026-09-11T12:00:00Z"}"#,
+    )
+    .unwrap();
+    fs::write(
+        alt_legacy.join("updates.jsonl"),
+        r#"{"method":"session/update","params":{"sessionId":"sess-alt","update":{"sessionUpdate":"turn_completed","promptId":"p-alt","usage":{"inputTokens":50,"outputTokens":5,"cachedReadTokens":10,"reasoningTokens":1,"totalTokens":55,"modelCalls":1,"costUsdTicks":500000000}},"_meta":{"agentTimestampMs":1789128000000,"modelId":"grok-4.6"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        alt_legacy.join("usage.json"),
+        r#"{"sessionId":"sess-alt","updatedAt":"2026-09-11T12:00:00Z","session":{"inputTokens":150,"outputTokens":15,"cachedReadTokens":30,"reasoningTokens":3,"totalTokens":165,"modelCalls":3,"primaryModelId":"grok-4.6-build"},"turns":[{"turnNumber":1,"endedAt":"2026-09-11T12:00:00Z","inputTokens":150,"outputTokens":15,"cachedReadTokens":30,"reasoningTokens":3,"totalTokens":165,"modelCalls":3,"primaryModelId":"grok-4.6-build"}]}"#,
+    )
+    .unwrap();
+
+    let settings = serde_json::json!({
+        "scanner": {
+            "extraScanPaths": {
+                "grok": [alt_home.path()]
+            }
+        }
+    });
+    write_settings_json(tmp.path(), &settings.to_string());
+
+    let clients_out = cmd_with_home(tmp.path())
+        .args(["clients", "--json", "--no-spinner"])
+        .output()
+        .unwrap();
+    assert!(
+        clients_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clients_out.stderr)
+    );
+    let clients_json: serde_json::Value = serde_json::from_slice(&clients_out.stdout).unwrap();
+    let grok = clients_json["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["client"] == "grok")
+        .unwrap();
+    assert_eq!(grok["messageCount"], serde_json::json!(6), "{grok:#}");
+
+    let models_out = cmd_with_home(tmp.path())
+        .args([
+            "models",
+            "-c",
+            "grok",
+            "--offline",
+            "--no-spinner",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        models_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&models_out.stderr)
+    );
+    let models_json: serde_json::Value = serde_json::from_slice(&models_out.stdout).unwrap();
+    let entries = models_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{models_json:#}");
+
+    let mut models: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["model"].as_str().unwrap())
+        .collect();
+    models.sort_unstable();
+    assert_eq!(models, vec!["grok-4.6", "grok-4.7"], "{models_json:#}");
+
+    let grok46 = entries
+        .iter()
+        .find(|entry| entry["model"] == "grok-4.6")
+        .unwrap();
+    assert_eq!(grok46["input"], serde_json::json!(280), "{grok46:#}");
+    assert_eq!(grok46["output"], serde_json::json!(28), "{grok46:#}");
+    assert_eq!(grok46["cacheRead"], serde_json::json!(70), "{grok46:#}");
+    assert_eq!(grok46["reasoning"], serde_json::json!(7), "{grok46:#}");
+    assert_eq!(grok46["messageCount"], serde_json::json!(4), "{grok46:#}");
+
+    let grok47 = entries
+        .iter()
+        .find(|entry| entry["model"] == "grok-4.7")
+        .unwrap();
+    assert_eq!(grok47["input"], serde_json::json!(300), "{grok47:#}");
+    assert_eq!(grok47["output"], serde_json::json!(30), "{grok47:#}");
+    assert_eq!(grok47["cacheRead"], serde_json::json!(100), "{grok47:#}");
+    assert_eq!(grok47["reasoning"], serde_json::json!(10), "{grok47:#}");
+    assert_eq!(grok47["messageCount"], serde_json::json!(2), "{grok47:#}");
 }
 
 #[test]
@@ -6888,8 +7885,122 @@ fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_detail
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
+        stdout.contains(
+            "Preserved hermes: 9 daily token decreases on this device from 2026-05-01 through 2026-05-09 (stored -> incoming)"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout
+            .matches("Run with --debug to see every date and value.")
+            .count(),
+        1,
+        "exactly one --debug hint: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Day 2026-05-01: Preserved hermes because"),
+        "the full repeated prose should not also be printed: {stdout}"
+    );
+    for day in 1..=9 {
+        assert!(
+            !stdout.contains(&format!("2026-05-{day:02}: 1,000 -> {day}00")),
+            "default output should stay bounded and not list daily details: {stdout}"
+        );
+    }
+    assert!(stdout.contains("Ignored Amp changes"), "{stdout}");
+    assert!(
+        stdout.contains("Day 2026-06-01: Preserved workbuddy because"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Day 2026-06-02: Preserved unrelated warning"),
+        "{stdout}"
+    );
+}
+
+/// The same fixture run with `--debug` must keep every daily entry visible.
+#[test]
+fn test_submit_debug_flag_keeps_repeated_daily_regression_details() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = create_temp_fixture_dir();
+    write_fake_credentials(tmp.path());
+    let warnings: Vec<String> = (1..=9)
+        .map(|day| format!("Day 2026-05-{day:02}: Preserved hermes because this same-device resubmit would reduce 1,000 tokens to {day}00."))
+        .chain([
+            "Ignored Amp changes because this snapshot cannot advance the device high-water.".to_string(),
+            "Day 2026-06-01: Preserved workbuddy because this same-device resubmit would reduce 90 tokens to 80.".to_string(),
+            "Day 2026-06-02: Preserved unrelated warning with a different format.".to_string(),
+        ])
+        .collect();
+    let body = serde_json::json!({"success":true,"warnings":warnings}).to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("submit did not reach the fixture server: {error}"),
+            }
+        };
+        // Windows accepted sockets inherit the listener's nonblocking mode.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; content_length];
+            reader.read_exact(&mut request).unwrap();
+        }
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+
+    let output = cmd_with_home(tmp.path())
+        .env("TOKSCALE_API_URL", api)
+        .env("TOKSCALE_API_TOKEN", "fixture-token")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .args(["--no-spinner", "--debug", "submit", "--client", "opencode"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
         stdout.contains("Preserved hermes: 9 daily token decreases"),
         "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Run with --debug to see every date and value."),
+        "--debug output shows every detail and needs no hint: {stdout}"
     );
     assert!(
         !stdout.contains("Day 2026-05-01: Preserved hermes because"),
@@ -6898,7 +8009,7 @@ fn test_submit_compacts_repeated_daily_regression_warnings_without_losing_detail
     for day in 1..=9 {
         assert!(
             stdout.contains(&format!("2026-05-{day:02}: 1,000 -> {day}00")),
-            "{stdout}"
+            "--debug should keep every daily detail: {stdout}"
         );
     }
     assert!(stdout.contains("Ignored Amp changes"), "{stdout}");
@@ -7001,8 +8112,156 @@ fn test_submit_compacts_missing_client_and_active_time_preservation_warnings() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
+        stdout.contains(
+            "Preserved codex: 4 days missing from this device's resubmit from 2026-03-01 through 2026-03-04"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout
+            .matches("Run with --debug to see every date and value.")
+            .count(),
+        1,
+        "exactly one --debug hint: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Day 2026-03-01: Preserved codex because it disappeared"),
+        "the full repeated prose should not also be printed: {stdout}"
+    );
+    for day in 1..=4 {
+        assert!(
+            !stdout.contains(&format!("2026-03-{day:02}: {day},154,188,083")),
+            "default output should stay bounded and not list daily details: {stdout}"
+        );
+    }
+    assert!(
+        stdout.contains(
+            "Preserved active time: 4 daily decreases on this device from 2026-10-01 through 2026-10-04 (stored -> incoming ms)"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Day 2026-10-01: Preserved 116300880ms active time because"),
+        "the full repeated prose should not also be printed: {stdout}"
+    );
+    for day in 1..=4 {
+        assert!(
+            !stdout.contains(&format!("2026-10-{day:02}: {day}16300880 -> {day}0206166")),
+            "default output should stay bounded and not list daily details: {stdout}"
+        );
+    }
+    assert!(
+        stdout.contains("Day 2026-03-27: Preserved opencode because it disappeared from this same-device resubmit; kept 58,503,692 tokens."),
+        "uncompacted single disappeared warning must be printed verbatim: {stdout}"
+    );
+    assert!(
+        stdout.contains("Day 2026-04-01: Preserved zcode because this same-device resubmit would reduce 500 tokens to 400."),
+        "uncompacted single decrease warning must be printed verbatim: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "Ignored Amp changes because this snapshot cannot advance the device high-water."
+        ),
+        "unrecognized warning must be printed verbatim: {stdout}"
+    );
+}
+
+/// The same fixture run with `--debug` must keep every daily entry visible.
+#[test]
+fn test_submit_debug_keeps_missing_client_and_active_time_details() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = create_temp_fixture_dir();
+    write_fake_credentials(tmp.path());
+    let mut warnings: Vec<String> = (1..=4)
+        .map(|day| {
+            format!("Day 2026-03-{day:02}: Preserved codex because it disappeared from this same-device resubmit; kept {day},154,188,083 tokens.")
+        })
+        .collect();
+    warnings.push("Day 2026-03-27: Preserved opencode because it disappeared from this same-device resubmit; kept 58,503,692 tokens.".to_string());
+    warnings.push("Day 2026-04-01: Preserved zcode because this same-device resubmit would reduce 500 tokens to 400.".to_string());
+    for day in 1..=4 {
+        warnings.push(format!("Day 2026-10-{day:02}: Preserved {day}16300880ms active time because this same-device resubmit reported only {day}0206166ms."));
+    }
+    warnings.push(
+        "Ignored Amp changes because this snapshot cannot advance the device high-water."
+            .to_string(),
+    );
+
+    let body = serde_json::json!({"success":true,"warnings":warnings}).to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("submit did not reach the fixture server: {error}"),
+            }
+        };
+        // Windows accepted sockets inherit the listener's nonblocking mode.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            let mut content_length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; content_length];
+            reader.read_exact(&mut request).unwrap();
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    });
+
+    let output = cmd_with_home(tmp.path())
+        .env("TOKSCALE_API_URL", api)
+        .env("TOKSCALE_API_TOKEN", "fixture-token")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .args(["--no-spinner", "--debug", "submit", "--client", "opencode"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
         stdout.contains("Preserved codex: 4 days missing from this device's resubmit"),
         "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Run with --debug to see every date and value."),
+        "--debug output shows every detail and needs no hint: {stdout}"
     );
     assert!(
         !stdout.contains("Day 2026-03-01: Preserved codex because it disappeared"),
@@ -7011,7 +8270,7 @@ fn test_submit_compacts_missing_client_and_active_time_preservation_warnings() {
     for day in 1..=4 {
         assert!(
             stdout.contains(&format!("2026-03-{day:02}: {day},154,188,083")),
-            "{stdout}"
+            "--debug should keep every daily detail: {stdout}"
         );
     }
     assert!(
@@ -7025,7 +8284,7 @@ fn test_submit_compacts_missing_client_and_active_time_preservation_warnings() {
     for day in 1..=4 {
         assert!(
             stdout.contains(&format!("2026-10-{day:02}: {day}16300880 -> {day}0206166")),
-            "{stdout}"
+            "--debug should keep every daily detail: {stdout}"
         );
     }
     assert!(
@@ -9135,6 +10394,109 @@ fn offline_reports_and_stale_pricing_make_no_network_connections() {
             "offline mode rewrote pricing freshness"
         );
     }
+}
+
+#[test]
+fn rejects_filters_before_subcommands() {
+    let tmp = TempDir::new().unwrap();
+    for (args, flag) in [
+        (&["-c", "codex", "models", "--json"][..], "--client"),
+        (&["--since", "2026-01-03", "models", "--json"], "--since"),
+        (&["--year", "2025", "graph"], "--year"),
+        (&["-c", "codex", "models", "--json", "-c", "pi"], "--client"),
+        (&["--until=2026-01-02", "sessions", "--json"], "--until"),
+        (&["--today", "monthly", "--json"], "--today"),
+        (&["--yesterday", "hourly", "--json"], "--yesterday"),
+        (&["--week", "time-metrics", "--json"], "--week"),
+        (&["--month", "tui"], "--month"),
+        (&["--json", "models", "-c", "codex"], "--json"),
+        (&["--json", "monthly"], "--json"),
+        (&["--json", "hourly"], "--json"),
+        (&["--json", "sessions"], "--json"),
+        (&["--json", "time-metrics"], "--json"),
+        (&["--group-by", "model", "models", "--json"], "--group-by"),
+        (&["--group-by=client,model", "models"], "--group-by"),
+    ] {
+        cmd_with_home(tmp.path())
+            .args(["--no-spinner", "--offline"])
+            .args(args)
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(
+                predicate::str::contains(flag)
+                    .and(predicate::str::contains("after the subcommand")),
+            );
+    }
+    assert!(!sandbox_config_dir(tmp.path()).exists());
+}
+
+#[test]
+fn report_filter_placement() {
+    let tmp = TempDir::new().unwrap();
+    prime_pricing_cache(tmp.path());
+    let codex = tmp.path().join(".codex/sessions");
+    let pi = tmp.path().join(".pi/agent/sessions/--fixture--");
+    fs::create_dir_all(&codex).unwrap();
+    fs::create_dir_all(&pi).unwrap();
+    fs::write(
+        codex.join("codex.jsonl"),
+        concat!(
+            r#"{"type":"turn_context","payload":{"model":"gpt-4o-mini"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-01-02T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"output_tokens":3000,"reasoning_output_tokens":1000}}}}"#,
+        ),
+    ).unwrap();
+    fs::write(
+        pi.join("pi.jsonl"),
+        concat!(
+            r#"{"type":"session","id":"pi","cwd":"/fixture"}"#,
+            "\n",
+            r#"{"type":"message","id":"msg","timestamp":"2026-01-03T12:00:00Z","message":{"role":"assistant","model":"gpt-4o-mini","provider":"openai","usage":{"input":395,"output":5}}}"#,
+        ),
+    ).unwrap();
+
+    let run = |args: &[&str]| {
+        let result = cmd_with_home(tmp.path())
+            .env("TZ", "UTC")
+            .args(["--no-spinner", "--offline"])
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice::<serde_json::Value>(&result.get_output().stdout).unwrap()
+    };
+    for (args, expected, rows) in [
+        (&["models", "--json"][..], 13_400, 2),
+        (&["models", "--json", "-c", "codex"], 13_000, 1),
+        (&["models", "--json", "--since", "2026-01-03"], 400, 1),
+        (&["--json", "-c", "codex"], 13_000, 1),
+        (&["models", "--json", "-c", "codex", "-c", "pi"], 13_400, 2),
+        (&["models", "--json", "-c", "codex,pi"], 13_400, 2),
+        (&["models", "--json", "--group-by", "model"], 13_400, 1),
+        (&["--json", "--group-by", "model"], 13_400, 1),
+    ] {
+        let report = run(args);
+        let entries = report["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), rows, "{args:?}");
+        let reasoning: u64 = entries
+            .iter()
+            .map(|entry| entry["reasoning"].as_u64().unwrap())
+            .sum();
+        assert_eq!(
+            report["totalInput"].as_u64().unwrap()
+                + report["totalOutput"].as_u64().unwrap()
+                + reasoning,
+            expected,
+            "{args:?}"
+        );
+    }
+    let sessions = run(&["sessions", "--json", "-c", "codex"]);
+    assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(sessions["sessions"][0]["client"], "codex");
+    assert_eq!(
+        run(&["--json", "graph", "--year", "2025"])["summary"]["totalTokens"],
+        0
+    );
 }
 
 #[test]

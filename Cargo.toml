@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.25.0"
+version = "4.29.0"
 edition = "2021"
 authors = ["Junho Yeo <hello@junho.io>"]
 license = "MIT"
@@ -21,6 +21,8 @@ rayon = "1.10"
 
 # JSON parsing (with SIMD acceleration)
 simd-json = "0.14"
+# Keep the default std feature for runtime AVX2 detection on x86_64.
+memchr = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # GitHub CLI persists authenticated hosts in YAML. Use the maintained YAML
@@ -134,6 +136,7 @@ fs2 = "0.4"
 
 # Trae iCubeAuthInfo decryption: AES-128-CBC + base64
 aes = "0.8"
+aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["std"] }
 base64 = "0.22"
 

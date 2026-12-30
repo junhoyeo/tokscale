@@ -1,6 +1,13 @@
 # Frontend Guidelines
 
-Constraints of `packages/frontend` that are easy to break without noticing. Each one caused slow pages on tokscale.ai before it was fixed. Read the named file before relying on a line here.
+Paths and commands below are relative to `packages/frontend`. Check the referenced code before relying on these constraints.
+
+## Database migrations
+
+- After editing [the schema](./src/lib/db/schema.ts), run `bun run db:generate` (`drizzle-kit generate`). Commit the generated SQL and metadata together. Never assign indices or timestamps by hand in [the migration journal](./src/lib/db/migrations/meta/_journal.json).
+- If two branches claim the same index, regenerate the unmerged migration against the updated base. Do not renumber files. Journal indices must be contiguous and `when` timestamps must strictly increase. Drizzle applies entries newer than the last applied timestamp, so an out-of-order migration can pass on an empty database but be skipped on an existing one.
+- Never edit SQL that has already been applied, even to add comments. A change to the file alone does not rerun it. Put corrections in a new migration and explanatory notes in a separate Markdown file.
+- Point `DATABASE_URL` at a disposable local PostgreSQL database and run `bun run test:migrations` to replay migrations and run the [consistency checks](./scripts/check-migrations.ts).
 
 ## Where the code runs
 
@@ -14,6 +21,11 @@ Constraints of `packages/frontend` that are easy to break without noticing. Each
 - After adding a page or a data source, read the route table of a Vercel-like build: `VERCEL=1 DATABASE_URL=<local> bunx next build`. Rows marked `○` or `●` are prerendered and need the right `Revalidate` value; rows marked `ƒ` render per request. A page that shows anything about the signed-in user must be `ƒ` or load that part in the browser.
 - A prerendered page is published as a whole and kept until the next rebuild. Let a failed load throw there, as `section()` in `src/app/(main)/page.tsx` does, so the last complete page stays up. Catching the error publishes an empty section instead.
 - Hiding or deleting public usage must reach prerendered pages at once. A page carries the cache tags of the data it reads, so `expireExploreCache()` already covers pages built from the explore rollups. A page that reads usage through an untagged path would stay stale: tag it or call `revalidatePath`.
+
+## Hidden clients and models
+
+- `users.hidden_usage` is display only: a hidden client or model is not named on public pages, while totals, ranks and the stored rows keep it. A new public page that lists a user's clients or models by name must filter them: `filterSourceBreakdown` in `src/lib/hiddenUsage/index.ts` for JSON read in code, the predicates in `src/lib/hiddenUsage/sql.ts` for cells expanded in SQL.
+- Do not subtract hidden usage from totals in cross-user queries. Expanding every hider's JSON there pushes the plan past `jit_above_cost`, and JIT compilation costs more than the query itself.
 
 ## Links, metadata and images
 

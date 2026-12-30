@@ -156,13 +156,27 @@ fn parse_file_into(path: &Path, on_message: &mut dyn FnMut(UnifiedMessage)) {
             }
             2 => {
                 if let Some(k) = obj.get("k").and_then(Value::as_array) {
-                    // Only top-level `["requests"]` appends grow the requests
+                    // Only top-level `["requests"]` edits change the requests
                     // vec. Nested appends like `["requests", 0, "response"]`
                     // carry no token data, and letting them extend the vec
                     // would shift the positions that kind-1 updates address.
                     let is_requests =
                         k.len() == 1 && k.first().and_then(Value::as_str) == Some("requests");
                     if is_requests {
+                        // VS Code's ObjectMutationLog truncates at i before
+                        // appending replacements. A truncation can omit v.
+                        // Keep later kind-1 usage updates on the right request.
+                        if let Some(index) = obj.get("i") {
+                            let Some(start) = index.as_u64().and_then(|i| usize::try_from(i).ok())
+                            else {
+                                continue;
+                            };
+                            if start > requests.len() || obj.get("v").is_some_and(|v| !v.is_array())
+                            {
+                                continue;
+                            }
+                            requests.truncate(start);
+                        }
                         if let Some(Value::Array(arr)) = obj.get_mut("v").map(Value::take) {
                             requests.extend(arr.into_iter().map(|mut req| {
                                 prune_request(&mut req);
@@ -219,7 +233,10 @@ fn prune_request(req: &mut Value) {
     let Some(result) = request.get_mut("result").and_then(Value::as_object_mut) else {
         return;
     };
-    result.retain(|key, _| key == "metadata");
+    result.retain(|key, _| matches!(key.as_str(), "metadata" | "usage"));
+    if let Some(usage) = result.get_mut("usage").and_then(Value::as_object_mut) {
+        usage.retain(|key, _| matches!(key.as_str(), "promptTokens" | "completionTokens"));
+    }
 
     let Some(metadata) = result.get_mut("metadata").and_then(Value::as_object_mut) else {
         return;
@@ -331,23 +348,22 @@ fn request_to_message(
     session_id: &str,
     workspace: &Option<(String, Option<String>)>,
 ) -> Option<UnifiedMessage> {
-    let prompt_tokens = req
-        .get("promptTokens")
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            req.pointer("/result/metadata/promptTokens")
-                .and_then(Value::as_i64)
-        })
-        .unwrap_or(0);
-
-    let completion_tokens = req
-        .get("completionTokens")
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            req.pointer("/result/metadata/outputTokens")
-                .and_then(Value::as_i64)
-        })
-        .unwrap_or(0);
+    // VS Code can store counts only in result.usage, with zero placeholders
+    // on the request. Prefer existing positive counts and never add copies.
+    let count = |field: &str, metadata_field: &str| {
+        [
+            req.get(field),
+            req["result"]["metadata"].get(metadata_field),
+            req["result"]["usage"].get(field),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .find(|&n| n > 0)
+        .unwrap_or(0)
+    };
+    let prompt_tokens = count("promptTokens", "promptTokens");
+    let completion_tokens = count("completionTokens", "outputTokens");
 
     if prompt_tokens == 0 && completion_tokens == 0 {
         return None;
@@ -398,8 +414,8 @@ fn request_to_message(
         .unwrap_or(0);
 
     let tokens = TokenBreakdown {
-        input: prompt_tokens.max(0),
-        output: completion_tokens.max(0),
+        input: prompt_tokens,
+        output: completion_tokens,
         cache_read: 0,
         cache_write: 0,
         cache_write_1h: 0,
@@ -874,6 +890,71 @@ mod tests {
         let messages = parse_copilot_vscode_sessions(&[path]);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].tokens.input, 5000);
+    }
+
+    #[test]
+    fn recovers_result_usage_from_snapshots_and_incremental_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                r#"{"kind":0,"v":{"requests":[{"timestamp":1000,"modelId":"copilot/auto","result":{"usage":{"promptTokens":41,"completionTokens":7}}}]}}"#,
+                r#"{"kind":2,"k":["requests"],"v":[{"timestamp":2000,"modelId":"copilot/auto","promptTokens":0}]}"#,
+                r#"{"kind":1,"k":["requests",1,"result","usage"],"v":{"promptTokens":53,"completionTokens":9}}"#,
+            ],
+        );
+        let messages = parse_copilot_vscode_sessions(&[path]);
+        let counts: Vec<_> = messages
+            .iter()
+            .map(|m| (m.tokens.input, m.tokens.output))
+            .collect();
+        assert_eq!(counts, [(41, 7), (53, 9)]);
+    }
+
+    #[test]
+    fn result_usage_only_fills_missing_token_counts() {
+        let mut req = serde_json::json!({
+            "modelId": "copilot/auto",
+            "promptTokens": 11,
+            "result": {
+                "metadata": {"outputTokens": 5},
+                "usage": {"promptTokens": 77, "completionTokens": 33, "extra": "discard"}
+            }
+        });
+        prune_request(&mut req);
+        assert!(req.pointer("/result/usage/extra").is_none());
+        let message = request_to_message(&req, "session", &None).unwrap();
+        assert_eq!(message.tokens.input, 11);
+        assert_eq!(message.tokens.output, 5);
+
+        req["result"]["metadata"]["outputTokens"] = Value::Null;
+        let message = request_to_message(&req, "session", &None).unwrap();
+        assert_eq!(message.tokens.input, 11);
+        assert_eq!(message.tokens.output, 33);
+    }
+
+    #[test]
+    fn indexed_edits_keep_usage_on_the_replacement_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        write_jsonl(
+            &path,
+            &[
+                r#"{"kind":0,"v":{"requests":[{"timestamp":1000,"modelId":"copilot/auto","promptTokens":11},{"timestamp":2000,"modelId":"copilot/auto","promptTokens":22}]}}"#,
+                r#"{"kind":2,"k":["requests"],"i":1,"v":[{"timestamp":3000,"modelId":"copilot/auto"}]}"#,
+                r#"{"kind":1,"k":["requests",1,"result"],"v":{"usage":{"promptTokens":33}}}"#,
+                r#"{"kind":2,"k":["requests"],"v":[{"timestamp":4000,"modelId":"copilot/auto","promptTokens":44}]}"#,
+                r#"{"kind":2,"k":["requests"],"i":2}"#,
+                r#"{"kind":2,"k":["requests"],"i":999999999,"v":[{"timestamp":5000,"modelId":"copilot/auto","promptTokens":55}]}"#,
+            ],
+        );
+        let messages = parse_copilot_vscode_sessions(&[path]);
+        let counts: Vec<_> = messages
+            .iter()
+            .map(|m| (m.timestamp, m.tokens.input))
+            .collect();
+        assert_eq!(counts, [(1000, 11), (3000, 33)]);
     }
 
     #[test]

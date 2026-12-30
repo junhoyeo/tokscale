@@ -24,17 +24,18 @@
 //! [`has_credentials`] admits the provider so [`fetch_all`] surfaces an
 //! actionable diagnostic instead of hiding Antigravity. Older language server
 //! versions that do not require a CSRF token continue to be supported when no
-//! token is present. When RPC discovery returns no quota, the official CLI can
-//! provide the same model-group data through its structured `/usage` output.
+//! token is present.
 //!
-//! When no language server answers and `agy` cannot return quota, the final
-//! fallback reads Code Assist directly with the access token `agy` saved.
-//! It uses the Antigravity desktop User-Agent, looks up the account project
-//! with `loadCodeAssist`, then reads `retrieveUserQuotaSummary` from
+//! When no language server answers, Tokscale reads Code Assist directly with
+//! the access token `agy` saved, which avoids the seconds `agy` takes to start.
+//! It uses the Antigravity CLI User-Agent, looks up the account project
+//! with `loadCodeAssist`, then reads `retrieveUserQuotaSummary`, both from
 //! `daily-cloudcode-pa.googleapis.com`. An earlier `retrieveUserQuota` call
 //! identifying as `GEMINI_CLI` was rejected for Antigravity subscriptions.
 //! The direct response uses the same `groups` shape without the RPC envelope.
-//! Tokscale never refreshes the saved token.
+//! Tokscale never refreshes the saved token. If the token is unusable or a
+//! model group lacks a reading, Tokscale tries the CLI's structured `/usage`
+//! output.
 //!
 //! Antigravity meters quota **per model group** — Gemini models share one
 //! weekly and one five-hour limit, Claude and GPT models share another — so
@@ -137,6 +138,26 @@ struct QuotaSummary {
     groups: Vec<QuotaGroup>,
 }
 
+impl QuotaSummary {
+    /// Count each group ID once, even if it has several windows or appears twice.
+    fn usable_group_count(&self) -> usize {
+        let mut ids = std::collections::HashSet::new();
+        for group in &self.groups {
+            if group
+                .buckets
+                .iter()
+                .any(|bucket| bucket.remaining().is_some())
+            {
+                let id = slug(&group.display_name);
+                if !id.is_empty() {
+                    ids.insert(id);
+                }
+            }
+        }
+        ids.len()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct QuotaGroup {
     #[serde(rename = "displayName", alias = "name", default)]
@@ -157,6 +178,13 @@ struct QuotaBucket {
     remaining_fraction: Option<f64>,
     #[serde(rename = "resetTime", alias = "reset_time", default)]
     reset_time: Option<String>,
+}
+
+impl QuotaBucket {
+    fn remaining(&self) -> Option<f64> {
+        self.remaining_fraction
+            .filter(|fraction| fraction.is_finite())
+    }
 }
 
 // ── Provider interface ──
@@ -234,16 +262,27 @@ fn agy_executable_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
             }
         })
 }
-/// Preserve the existing RPC → agy order. Only when discovery finds no server
-/// and agy is unavailable or fails may Code Assist use a saved sign-in. A
+/// Ask the RPC server, then Code Assist, then `agy`, which is slow to start.
+/// Only when discovery finds no server may Code Assist use a saved sign-in. A
 /// signed-out RPC reply or a CSRF rejection does not authorize switching to
 /// a saved sign-in whose account might differ from the running server's.
+///
+/// Which groups Code Assist returns depends on the client version it is told,
+/// and a group can be present without a reading. With fewer than two usable
+/// groups, prefer `agy` only if it covers more groups than Code Assist.
 async fn quota_with_discovery_fallback(
     outcome: DiscoveryOutcome,
     agy: Option<&Path>,
     direct: impl std::future::Future<Output = Result<Option<QuotaSummary>>>,
 ) -> Result<QuotaSummary> {
-    let allow_direct = matches!(outcome, DiscoveryOutcome::NotFound);
+    let direct = match outcome {
+        DiscoveryOutcome::NotFound => direct.await,
+        _ => Ok(None),
+    };
+    let direct = match direct {
+        Ok(Some(summary)) if summary.usable_group_count() >= 2 => return Ok(summary),
+        incomplete => incomplete,
+    };
     let local = match (outcome, agy) {
         (DiscoveryOutcome::Found(summary), _) if !summary.groups.is_empty() => Ok(summary),
         (outcome, Some(agy)) => fetch_cli_quota_with_backoff(agy).await.map_err(|cli_err| {
@@ -261,9 +300,14 @@ async fn quota_with_discovery_fallback(
             "Antigravity language server is not running"
         )),
     };
-    match local {
-        Err(local_error) if allow_direct => direct.await?.ok_or(local_error),
-        result => result,
+    match (local, direct) {
+        (Ok(cli), Ok(Some(partial)))
+            if cli.usable_group_count() <= partial.usable_group_count() =>
+        {
+            Ok(partial)
+        }
+        (Err(local_error), direct) => direct?.ok_or(local_error),
+        (result, _) => result,
     }
 }
 
@@ -422,11 +466,7 @@ fn metric(bucket: QuotaBucket) -> Option<UsageMetric> {
     // The wire format reports what is **left**; `UsageMetric` leads with what
     // has been used. Getting this backwards turns "7% left" into "7% used",
     // which is the most dangerous way to be wrong about a quota.
-    let remaining = bucket
-        .remaining_fraction
-        .filter(|fraction| fraction.is_finite())?
-        .clamp(0.0, 1.0)
-        * 100.0;
+    let remaining = bucket.remaining()?.clamp(0.0, 1.0) * 100.0;
 
     Some(UsageMetric {
         // `displayName` reads "Weekly Limit Remaining", which is too long for a
@@ -1432,17 +1472,15 @@ fn parse_logged_ports(text: &str) -> Vec<u16> {
 
 // ── Direct Code Assist fallback ──
 
-/// Google's Code Assist service, which `agy` itself calls.
-const CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
-
 /// The Code Assist host that meters a Google-account sign-in. The summary is
-/// read only from here: the other host's numbers for such an account can be
-/// wrong, and a wrong "spent" reading is worse than none.
-const DAILY_CODE_ASSIST_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+/// read only from here: `cloudcode-pa`'s numbers for such an account can be
+/// wrong, and a wrong "spent" reading is worse than none. The project lookup
+/// uses it too, so both calls share one connection.
+const CODE_ASSIST_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 
-/// The Antigravity desktop version the `User-Agent` names. Google sends the
-/// "Gemini Models" group only to the desktop app's version, not to the CLI's.
-const ANTIGRAVITY_DESKTOP_VERSION: &str = "2.31.0";
+/// The Antigravity CLI version the `User-Agent` names. Google sends the "Gemini
+/// Models" group to recent CLI versions, and no longer to the desktop app's.
+const ANTIGRAVITY_CLI_VERSION: &str = "1.6.5";
 
 /// Bound on each Code Assist call, response body included.
 const DIRECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1485,7 +1523,7 @@ async fn direct_quota() -> Result<Option<QuotaSummary>> {
     let Some(access_token) = saved_access_token() else {
         return Ok(None);
     };
-    let summary = fetch_direct_quota(CODE_ASSIST_URL, DAILY_CODE_ASSIST_URL, &access_token)
+    let summary = fetch_direct_quota(CODE_ASSIST_URL, &access_token)
         .await
         .context("Code Assist did not return Antigravity quota")?;
     if summary.groups.is_empty() {
@@ -1494,22 +1532,18 @@ async fn direct_quota() -> Result<Option<QuotaSummary>> {
     Ok(Some(summary))
 }
 
-/// `loadCodeAssist` on `load_base` for the account's project, then
-/// `retrieveUserQuotaSummary` for that project on `quota_base`.
+/// `loadCodeAssist` for the account's project, then `retrieveUserQuotaSummary`
+/// for that project.
 ///
-/// The two bases are parameters only so a test can point them at a loopback
-/// server; production always passes the Google hosts above.
-async fn fetch_direct_quota(
-    load_base: &str,
-    quota_base: &str,
-    access_token: &str,
-) -> Result<QuotaSummary> {
+/// `base` is a parameter only so a test can point it at a loopback server;
+/// production always passes the Google host above.
+async fn fetch_direct_quota(base: &str, access_token: &str) -> Result<QuotaSummary> {
     let client = tokscale_core::http::client_builder()
         .timeout(DIRECT_REQUEST_TIMEOUT)
         .build()?;
     let load: LoadCodeAssistResponse = post_code_assist(
         &client,
-        &format!("{load_base}:loadCodeAssist"),
+        &format!("{base}:loadCodeAssist"),
         access_token,
         serde_json::json!({}),
     )
@@ -1520,7 +1554,7 @@ async fn fetch_direct_quota(
         .context("loadCodeAssist named no project for this account")?;
     post_code_assist(
         &client,
-        &format!("{quota_base}:retrieveUserQuotaSummary"),
+        &format!("{base}:retrieveUserQuotaSummary"),
         access_token,
         serde_json::json!({ "project": project }),
     )
@@ -1546,8 +1580,8 @@ async fn post_code_assist<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_str(&body)?)
 }
 
-/// `antigravity/<version> <goos>/<goarch>`, in Go's platform names, the way
-/// the desktop app sends it (for example `antigravity/2.31.0 darwin/arm64`).
+/// `antigravity/cli/<version> <goos>/<goarch>`, in Go's platform names (for
+/// example `antigravity/cli/1.6.5 darwin/arm64`).
 fn antigravity_user_agent() -> String {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
@@ -1559,7 +1593,7 @@ fn antigravity_user_agent() -> String {
         "x86" => "386",
         other => other,
     };
-    format!("antigravity/{ANTIGRAVITY_DESKTOP_VERSION} {os}/{arch}")
+    format!("antigravity/cli/{ANTIGRAVITY_CLI_VERSION} {os}/{arch}")
 }
 
 /// An explicit app data directory selects a profile. Never fall back to a
@@ -1764,6 +1798,87 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_complete_code_assist_answer_does_not_start_agy() {
+        let directory = TempDir::new().unwrap();
+        let started = directory.path().join("started");
+        let agy = stub_agy(&directory, &format!("touch '{}'", started.display()));
+        let summary =
+            quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+                Ok(Some(serde_json::from_str(DIRECT_SUMMARY)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(summary.groups.len(), 2);
+        assert!(!started.exists(), "agy must not be started");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_fills_in_missing_or_duplicate_code_assist_groups() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(
+            &directory,
+            r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+                {"name":"Gemini Models","buckets":[{"remaining_fraction":0.5}]},
+                {"name":"Claude and GPT models","buckets":[{"remaining_fraction":0.25}]}
+            ]}}}'"#,
+        );
+        for direct in [
+            r#"{"groups":[
+                {"displayName":"Gemini Models"},
+                {"displayName":"Claude and GPT models","buckets":[{"window":"weekly"}]}
+            ]}"#,
+            r#"{"groups":[
+                {"displayName":"Gemini Models","buckets":[{"remainingFraction":1}]},
+                {"displayName":"Gemini Models","buckets":[{"remainingFraction":0}]}
+            ]}"#,
+            r#"{"groups":[
+                {"displayName":"Gemini Models","buckets":[{"remainingFraction":1},{"remainingFraction":0}]},
+                {"displayName":"Claude and GPT models","buckets":[{"window":"weekly"}]}
+            ]}"#,
+            r#"{"groups":[{"displayName":"Claude and GPT models","buckets":[{"remainingFraction":1}]}]}"#,
+        ] {
+            let summary =
+                quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+                    Ok(Some(serde_json::from_str(direct)?))
+                })
+                .await
+                .unwrap();
+            let readings: Vec<_> = summary
+                .groups
+                .into_iter()
+                .flat_map(|group| output_for_group(group).metrics)
+                .map(|metric| metric.remaining_percent)
+                .collect();
+            assert_eq!(readings, [50.0, 25.0], "{direct}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_code_assist_quota_survives_when_agy_cannot_improve_it() {
+        const PARTIAL: &str = r#"{"groups":[{"displayName":"Claude and GPT models","buckets":[{"remainingFraction":0}]}]}"#;
+        for script in [
+            "exit 3",
+            r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'"#,
+            r#"echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"remaining_fraction":1}]}]}}}'"#,
+        ] {
+            let directory = TempDir::new().unwrap();
+            let agy = stub_agy(&directory, script);
+            let summary =
+                quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+                    Ok(Some(serde_json::from_str(PARTIAL)?))
+                })
+                .await
+                .unwrap();
+            assert_eq!(summary.groups.len(), 1, "{script}");
+            assert_eq!(summary.groups[0].display_name, "Claude and GPT models");
+            assert_eq!(summary.groups[0].buckets[0].remaining_fraction, Some(0.0));
+        }
+    }
+
     #[tokio::test]
     async fn rpc_quota_takes_precedence_over_agy() {
         let rpc: QuotaSummaryEnvelope = serde_json::from_str(FIXTURE_QUOTA).unwrap();
@@ -1897,13 +2012,12 @@ cat <<'JSON'
 }
 JSON"#,
         );
-        let summary = quota_with_discovery_fallback(
-            DiscoveryOutcome::NotFound,
-            Some(&agy),
-            no_direct_quota(),
-        )
-        .await
-        .unwrap();
+        let summary =
+            quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+                Ok(None)
+            })
+            .await
+            .unwrap();
         let outputs: Vec<_> = summary.groups.into_iter().map(output_for_group).collect();
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0].display_name(), "Antigravity (Gemini Models)");
@@ -3605,11 +3719,11 @@ fi
     }
 
     #[test]
-    fn the_user_agent_names_the_desktop_app_in_go_platform_names() {
+    fn the_user_agent_names_the_cli_in_go_platform_names() {
         let agent = antigravity_user_agent();
         let platform = agent
-            .strip_prefix(&format!("antigravity/{ANTIGRAVITY_DESKTOP_VERSION} "))
-            .expect("the desktop app's name and version come first");
+            .strip_prefix(&format!("antigravity/cli/{ANTIGRAVITY_CLI_VERSION} "))
+            .expect("the CLI's name and version come first");
         let (os, arch) = platform.split_once('/').expect("<goos>/<goarch>");
         assert!(!os.is_empty() && !arch.is_empty(), "{agent}");
         assert_ne!(os, "macos", "Go calls macOS darwin");
@@ -3633,7 +3747,7 @@ fi
         });
         let base = format!("{base}/v1internal");
 
-        let summary = run(fetch_direct_quota(&base, &base, "access")).unwrap();
+        let summary = run(fetch_direct_quota(&base, "access")).unwrap();
 
         assert_eq!(
             *seen.lock().unwrap(),
@@ -3665,7 +3779,7 @@ fi
         let (base, seen) = spawn_server(|_path, _calls| (200, "{}".to_string()));
         let base = format!("{base}/v1internal");
 
-        let error = run(fetch_direct_quota(&base, &base, "access")).unwrap_err();
+        let error = run(fetch_direct_quota(&base, "access")).unwrap_err();
 
         assert!(error.to_string().contains("no project"), "{error}");
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -3685,7 +3799,7 @@ fi
         });
         let base = format!("{base}/v1internal");
 
-        let error = run(fetch_direct_quota(&base, &base, "access")).unwrap_err();
+        let error = run(fetch_direct_quota(&base, "access")).unwrap_err();
 
         assert!(error.to_string().contains("403"), "{error}");
         assert_eq!(seen.lock().unwrap().len(), 2);
