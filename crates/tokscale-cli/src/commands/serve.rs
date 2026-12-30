@@ -757,11 +757,11 @@ pub(super) fn token_path() -> PathBuf {
     crate::paths::get_config_dir().join(TOKEN_FILE)
 }
 
-fn open_token_lock(path: &Path) -> Result<File> {
+fn open_token_lock(path: &Path, extension: &str) -> Result<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let path = path.with_extension("lock");
+    let path = path.with_extension(extension);
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -772,16 +772,28 @@ fn open_token_lock(path: &Path) -> Result<File> {
 }
 
 /// The token, and a lock that keeps it from being replaced until it is dropped.
-fn use_token(path: &Path) -> Result<(String, File)> {
-    let lock = open_token_lock(path)?;
+pub(super) fn use_token(path: &Path) -> Result<(String, File)> {
+    let lock = open_token_lock(path, "lock")?;
     fs2::FileExt::lock_shared(&lock).context("Could not lock the access token")?;
-    Ok((load_or_create_token(path, false)?, lock))
+    if let Some(token) = read_token(path)? {
+        return Ok((token, lock));
+    }
+
+    // Serialize first starts separately: another server may hold its shared lock
+    // for its entire lifetime. Check again in case it created the token first.
+    let init = open_token_lock(path, "init.lock")?;
+    fs2::FileExt::lock_exclusive(&init).context("Could not lock access token creation")?;
+    let token = match read_token(path)? {
+        Some(token) => token,
+        None => replace_token(path)?,
+    };
+    Ok((token, lock))
 }
 
 /// Fails while a server started with `tokscale serve` runs, because it would keep
 /// accepting the token it read. No server reads the token until the lock is dropped.
 pub(super) fn lock_token_for_reset(path: &Path) -> Result<File> {
-    let lock = open_token_lock(path)?;
+    let lock = open_token_lock(path, "lock")?;
     match fs2::FileExt::try_lock_exclusive(&lock) {
         Ok(()) => Ok(lock),
         Err(error) if is_lock_contention(&error) => anyhow::bail!(
@@ -803,30 +815,30 @@ pub(super) fn lock_unused_token(path: &Path, background: impl Fn() -> bool) -> R
     Ok(lock)
 }
 
-pub(super) fn load_or_create_token(path: &Path, reset: bool) -> Result<String> {
-    if !reset {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let stored: StoredToken = serde_json::from_slice(&bytes)
-                    .ok()
-                    .filter(|stored: &StoredToken| {
-                        stored.token.len() >= 32
-                            && stored.token.bytes().all(|b| b.is_ascii_alphanumeric())
-                    })
-                    .with_context(|| {
-                        format!(
-                            "{} is not a valid serve token. Pass --reset-token to replace it",
-                            path.display()
-                        )
-                    })?;
-                return Ok(stored.token);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to read {}", path.display()))
-            }
+fn read_token(path: &Path) -> Result<Option<String>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", path.display()))
         }
-    }
+    };
+    let stored: StoredToken = serde_json::from_slice(&bytes)
+        .ok()
+        .filter(|stored: &StoredToken| {
+            stored.token.len() >= 32 && stored.token.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .with_context(|| {
+            format!(
+                "{} is not a valid serve token. Pass --reset-token to replace it",
+                path.display()
+            )
+        })?;
+    Ok(Some(stored.token))
+}
+
+/// Called with the reset lock, or with the creation lock after confirming absence.
+pub(super) fn replace_token(path: &Path) -> Result<String> {
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -1017,7 +1029,7 @@ pub fn run(args: ServeArgs, reports: Reports) -> Result<()> {
         if args.reset_token {
             let _lock =
                 lock_unused_token(&token_path(), super::serve_background::is_running)?;
-            load_or_create_token(&token_path(), true)?;
+            replace_token(&token_path())?;
         }
         let (token, _in_use) = use_token(&token_path())?;
         print_pairing(&addresses, args.url.as_deref(), &token, args.qr)?;
@@ -1821,9 +1833,9 @@ mod tests {
     fn token_is_reused_until_reset_and_never_silently_replaced() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested").join(TOKEN_FILE);
-        let first = load_or_create_token(&path, false).unwrap();
+        let first = use_token(&path).unwrap().0;
         assert_eq!(first.len(), 64);
-        assert_eq!(load_or_create_token(&path, false).unwrap(), first);
+        assert_eq!(use_token(&path).unwrap().0, first);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1832,10 +1844,37 @@ mod tests {
         }
 
         std::fs::write(&path, "{}").unwrap();
-        assert!(load_or_create_token(&path, false).is_err());
-        let replaced = load_or_create_token(&path, true).unwrap();
+        assert!(use_token(&path).is_err());
+        let replaced = {
+            let _lock = lock_token_for_reset(&path).unwrap();
+            replace_token(&path).unwrap()
+        };
         assert_ne!(replaced, first);
-        assert_eq!(load_or_create_token(&path, false).unwrap(), replaced);
+        assert_eq!(use_token(&path).unwrap().0, replaced);
+    }
+
+    #[test]
+    fn simultaneous_first_starts_share_the_saved_token() {
+        const STARTS: usize = 8;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(TOKEN_FILE);
+        let start = std::sync::Barrier::new(STARTS);
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..STARTS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        use_token(&path).unwrap()
+                    })
+                })
+                .collect();
+            start.wait();
+            let (token, _in_use) = use_token(&path).unwrap();
+            for other in others {
+                assert_eq!(other.join().unwrap().0, token);
+            }
+            assert_eq!(read_token(&path).unwrap().unwrap(), token);
+        });
     }
 
     #[test]
@@ -1855,7 +1894,7 @@ mod tests {
         assert!(refused.contains("Background sharing is on"), "{refused}");
 
         let lock = lock_unused_token(&path, || false).unwrap();
-        let replaced = load_or_create_token(&path, true).unwrap();
+        let replaced = replace_token(&path).unwrap();
         // A server that starts during the reset waits, then reads the new token.
         let starting = {
             let path = path.clone();

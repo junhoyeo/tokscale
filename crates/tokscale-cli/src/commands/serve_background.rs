@@ -316,9 +316,10 @@ pub fn is_running() -> bool {
 
 pub fn enable(args: ServeArgs) -> Result<()> {
     let store = Store::open();
+    let path = serve::token_path();
     // Find what can be found before turning off sharing that works.
     if !args.reset_token {
-        serve::load_or_create_token(&serve::token_path(), false)?;
+        serve::use_token(&path)?;
     }
     if cfg!(windows) {
         windows_add_command(&store.executable_path(), custom_config_dir().as_deref())?;
@@ -326,7 +327,7 @@ pub fn enable(args: ServeArgs) -> Result<()> {
     ensure_registered_here(&store)?;
     let reset = args
         .reset_token
-        .then(|| serve::lock_token_for_reset(&serve::token_path()))
+        .then(|| serve::lock_token_for_reset(&path))
         .transpose()?;
     store.stop(unregister)?;
 
@@ -349,16 +350,19 @@ pub fn enable(args: ServeArgs) -> Result<()> {
         titles: args.titles,
     };
     let started = (|| {
-        let token = serve::load_or_create_token(&serve::token_path(), args.reset_token)?;
-        // The background server waits for this before it reads the token.
-        drop(reset);
+        if let Some(_lock) = reset {
+            serve::replace_token(&path)?;
+        }
+        // Read back under a shared lock and keep it through pairing, including
+        // when another reset won the race after we released the exclusive lock.
+        let pairing = serve::use_token(&path)?;
         let executable = store.install_executable()?;
         store.write_state(&state)?;
         register(&executable, &store.log_path())?;
-        Ok(token)
+        Ok(pairing)
     })();
-    let token = match started {
-        Ok(token) => token,
+    let (token, _in_use) = match started {
+        Ok(pairing) => pairing,
         Err(error) => {
             let error: anyhow::Error = error;
             // Leave nothing behind that would start sharing at the next sign-in.
@@ -420,7 +424,7 @@ pub fn status(args: StatusArgs) -> Result<()> {
             !status.addresses.is_empty(),
             "There is no address to pair with yet"
         );
-        let token = serve::load_or_create_token(&serve::token_path(), false)?;
+        let (token, _in_use) = serve::use_token(&serve::token_path())?;
         serve::print_code(&status.pairing_urls(), &token)?;
     }
     println!();
