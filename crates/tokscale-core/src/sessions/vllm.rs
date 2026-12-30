@@ -230,6 +230,32 @@ mod tests {
     }
 
     #[test]
+    fn vllm_rejects_invalid_times_and_completion_counters() {
+        for (created, prompt, completion, reasoning) in [
+            (0, 100, 20, 5),
+            (-1, 100, 20, 5),
+            (1, -1, 20, 5),
+            (1, 100, -1, 0),
+            (1, 100, 20, -1),
+            (1, 100, 20, 21),
+        ] {
+            let row = serde_json::json!({
+                "id": "chatcmpl-a",
+                "model": "local-model",
+                "created": created,
+                "usage": {
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                    "total_tokens": prompt + completion,
+                    "completion_tokens_details": { "reasoning_tokens": reasoning },
+                },
+            });
+            let receipt = serde_json::from_value::<Receipt>(row).unwrap();
+            assert!(receipt.into_message().is_none());
+        }
+    }
+
+    #[test]
     fn vllm_rejects_invalid_cache_splits() {
         for (reads, writes) in [(30, 71), (0, -1), (1, i64::MAX), (101, 0)] {
             assert!(
