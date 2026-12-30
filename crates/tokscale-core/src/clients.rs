@@ -1310,6 +1310,21 @@ define_clients!(
         headless: false,
         parse_local: true,
         submit_default: true
+    },
+    Vllm = 67 => {
+        id: "vllm",
+        display: "vLLM",
+        logo: Some("https://github.com/vllm-project.png"),
+        root: PathRoot::EnvVar {
+            var: "VLLM_USAGE_HOME",
+            fallback_relative: ".vllm",
+        },
+        relative: "usage",
+        pattern: "*.jsonl",
+        headless: false,
+        parse_local: true,
+        // Endpoint receipts can repeat usage already logged by agent clients.
+        submit_default: false
     }
 );
 
@@ -1428,6 +1443,14 @@ mod tests {
         for (index, client) in ClientId::iter().enumerate() {
             assert_eq!(client as usize, index, "{client:?}");
         }
+    }
+
+    #[test]
+    fn test_vllm_client_registered_for_local_reports_and_opt_in_submission() {
+        let client = ClientId::from_str("vllm").unwrap();
+        assert_eq!(client.display_name(), "vLLM");
+        assert!(client.parse_local());
+        assert!(!client.submit_default());
     }
 
     #[test]
