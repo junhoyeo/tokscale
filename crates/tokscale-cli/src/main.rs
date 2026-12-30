@@ -4345,7 +4345,7 @@ fn run_pricing_lookup(
             println!("{}", serde_json::to_string_pretty(&explanations)?);
         } else {
             for row in explanations {
-                print!("{} / {} billing={} {:?}: ${:.8} source={} scope={} matched={} normalized={} base ×{} coverage={}", row.client, row.raw_model_id, row.billing_provider_id.as_deref().unwrap_or("unknown"), row.estimate_status, row.final_estimate, row.price_source.as_deref().unwrap_or("unpriced"), row.scope, row.matched_model_id.as_deref().unwrap_or("none"), row.normalized, row.effective_multiplier, row.coverage);
+                print!("{} / {} billing={} {:?}: ${:.8} source={} scope={} matched={} normalized={} {} ×{} coverage={}", row.client, row.raw_model_id, row.billing_provider_id.as_deref().unwrap_or("unknown"), row.estimate_status, row.final_estimate, row.price_source.as_deref().unwrap_or("unpriced"), row.scope, row.matched_model_id.as_deref().unwrap_or("none"), row.normalized, row.rate_basis, row.effective_multiplier, row.coverage);
                 if !row.coverage && !row.uncovered_buckets.is_empty() {
                     print!(" uncovered={}", row.uncovered_buckets.join(","));
                 }

@@ -50,7 +50,85 @@ fn schema_and_documented_example_are_valid() {
     assert!(jsonschema::draft202012::meta::is_valid(&SCHEMA));
     let example =
         serde_json::from_str(include_str!("../../../examples/custom-pricing.json")).unwrap();
-    assert_validation(example, true, 3);
+    assert_validation(example, true, 4);
+}
+
+#[test]
+fn full_request_272k_requires_an_explicit_complete_scoped_card() {
+    let mut value = scoped(json!({
+        "input_cost_per_token": 2e-6,
+        "output_cost_per_token": 10e-6,
+        "cache_read_input_token_cost": 0.1e-6,
+        "cache_creation_input_token_cost": 2.5e-6,
+        "input_cost_per_token_above_272k_tokens": 4e-6,
+        "output_cost_per_token_above_272k_tokens": 15e-6,
+        "cache_read_input_token_cost_above_272k_tokens": 0.2e-6,
+        "cache_creation_input_token_cost_above_272k_tokens": 5e-6,
+    }));
+    // The long write field alone must not opt a marginal or global row in.
+    assert_validation(value.clone(), false, 0);
+    assert_validation(
+        global(value["provider_overrides"][0]["pricing"].clone()),
+        false,
+        0,
+    );
+    value["provider_overrides"][0]["pricing_policy"] = json!("full_request_272k");
+    assert_validation(value.clone(), true, 1);
+    for key in value["provider_overrides"][0]["pricing"]
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        let mut incomplete = value.clone();
+        incomplete["provider_overrides"][0]["pricing"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert_validation(incomplete, false, 0);
+    }
+    for policy in [json!(null), json!(true), json!("full_request_200k")] {
+        let mut invalid = value.clone();
+        invalid["provider_overrides"][0]["pricing_policy"] = policy;
+        assert_validation(invalid, false, 0);
+    }
+    for (field, bad) in [
+        ("input_cost_per_token", json!(0)),
+        (
+            "cache_creation_input_token_cost_above_272k_tokens",
+            json!(-1),
+        ),
+        (
+            "cache_creation_input_token_cost_above_272k_tokens",
+            json!(null),
+        ),
+        (
+            "cache_creation_input_token_cost_per_million_tokens_above_272k_tokens",
+            json!(5),
+        ),
+        ("cache_creation_input_token_cost_above_1hr", json!(1)),
+        ("input_cost_per_token_above_200k_tokens", json!(1)),
+    ] {
+        let mut invalid = value.clone();
+        invalid["provider_overrides"][0]["pricing"][field] = bad;
+        assert_validation(invalid, false, 0);
+    }
+
+    // JSON Schema cannot compare the two ratios. The loader must reject the
+    // entire override, without disturbing a usable fallback.
+    value["provider_overrides"][0]["pricing"]
+        ["cache_creation_input_token_cost_above_272k_tokens"] = json!(4e-6);
+    value["models"] = json!({"fixture-model": {"input_cost_per_token": 7e-6}});
+    let custom = CustomPricing::load_from_str(&value.to_string(), Path::new("fixture.json"));
+    assert_eq!(
+        custom.diagnostics()[0].path,
+        "$.provider_overrides[0].pricing"
+    );
+    assert_eq!(custom.len(), 1);
+    let fallback = custom
+        .lookup_with_provider_key("fixture-model", Some("private-gateway"))
+        .unwrap();
+    assert_eq!(fallback.matched_provider_id, None);
+    assert_eq!(fallback.pricing_policy, None);
 }
 
 #[test]

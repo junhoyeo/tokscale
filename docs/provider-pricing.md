@@ -15,7 +15,7 @@ Custom precedence is fixed:
 3. Synthetic-normalized model in the matching billing scope
 4. Synthetic-normalized model in global `models`
 
-Only existing synthetic normalization is used in those four steps. As a backward-compatibility exception after all four miss, a model already normalized by its parser may reach an old global rule; this is marked `aliasApplied` and never broadens scoped rules. Otherwise the existing upstream provider-aware resolver runs. Unknown billing identity may use global or upstream estimates. A selected custom rule is a whole row: missing cache rates cannot come from a global rule or another billing scope.
+Only existing synthetic normalization is used in those four steps. A `full_request_272k` override is eligible only at step 1; a normalized match skips that row entirely. As a backward-compatibility exception after all four miss, a model already normalized by its parser may reach an old global rule; this is marked `aliasApplied` and never broadens scoped rules. Otherwise the existing upstream provider-aware resolver runs. Unknown billing identity may use global or upstream estimates. A selected custom rule is a whole row: missing cache rates cannot come from a global rule or another billing scope.
 
 ## Rates, zero and current estimates
 
@@ -24,6 +24,23 @@ All custom prices are USD base rates, per token or per million tokens. Each dime
 Zero is an explicit valid rate, distinct from no matching rule. Existing complete-free pricing policy remains unchanged. A provider-reported amount, including zero, always wins over estimates. Estimated history is recalculated using the current process's configuration and current loaded price tables; restarting after edits applies new rates. Paid → free → paid changes replace old estimates. Removed/missing prices cannot leave stale money in current totals. Partial estimates are marked incomplete; stale/unpriced amounts contribute zero and are not submission-safe. Coverage means supported token/rate evidence, not a verified bill.
 
 Custom base rates keep existing Zed hosted markup (×1.1) and OpenAI fast/priority policy (×2 when applicable), applied once from the selected row. A literal fast-model custom rule follows the existing literal-rate policy; service-tier evidence still applies. Local explanations report the effective multiplier and final estimate. Subscription charges, historical effective dates, tax, discounts and actual account bills are outside this feature.
+
+## Request-wide pricing for a pass-through gateway
+
+Use `"pricing_policy": "full_request_272k"` on a `provider_overrides` entry **only if the gateway bills the entire request at long rates above 272,000 prompt tokens**. Copy the exact `billingProviderId` and `rawModelId` from `tokscale pricing explain --json --no-spinner` into `provider_id` and `model_id`. A model prefix, provider hint, alias or matching catalog rates cannot enable this policy. Without it, custom threshold rates remain marginal per token bucket. Global `models` cannot opt in.
+
+The [example](../examples/custom-pricing.json) uses `vendor` and `vendor/gpt-6.1-sol` as placeholders. Its rates in USD per million tokens are:
+
+| Prompt tokens | Uncached input | Output | Cache read | Cache write |
+| --- | ---: | ---: | ---: | ---: |
+| ≤ 272,000 | 2 | 10 | 0.10 | 2.50 |
+| > 272,000 | 4 | 15 | 0.20 | 5 |
+
+Add uncached input, cache reads and cache writes once. Do not add cached tokens to an input total that already includes them. Output and reasoning use the selected output rate but do not count toward the threshold. For example, 270,540 uncached input + 7,936 cache reads = 278,476 prompt tokens. With 630 output tokens, the example estimates **$1.0931972** instead of **$0.5481736** at base rates. Exactly 272,000 and known multi-request aggregates use base rates. Provider-reported costs still win, including zero.
+
+Supply all eight prices in `pricing`, using one unit per rate. The long cache write field is `cache_creation_input_token_cost_per_million_tokens_above_272k_tokens` or `cache_creation_input_token_cost_above_272k_tokens`. The calculator scales writes by the long-to-base input ratio. Base input must be positive and the quoted long write price must agree with that ratio. One write rate covers all durations in each tier; do not combine this card with separate hourly rates or other thresholds. `tokscale pricing validate-overrides --strict --json --no-spinner` checks the ratio as well as the fields. An invalid card is skipped as a whole, not used as a partial or marginal override.
+
+For this override, `tokscale pricing explain --json --no-spinner` reports `pricingPolicy: "full_request_272k"` and `rateBasis: "base"` or `"above_272k_tokens"`. A reported cost has `rateBasis: "reported"` and no custom policy.
 
 ## Commands and local diagnostics
 
@@ -44,7 +61,7 @@ Normal loading is best effort: invalid scoped entries are diagnosed and skipped.
 
 Cache wire migration preserves supported legacy messages, token splits, authoritative amounts (including zero), parent metadata and MiCode row provenance. Missing legacy billing identity stays Unknown. Existing sources are reparsed once to acquire explicit identity; cached Claude compacted history is retained and live duplicate metadata wins as one model/billing pair unless an authoritative amount requires the original authoritative pair. Equal-priority estimated copies with conflicting billing channels are conservatively Unknown. Within the current source roots, missing-source Claude cache entries survive only when they hold retained compacted history, including pre-provenance legacy entries whose retained subset cannot be identified. Ordinary deleted, uncompacted Claude sessions are pruned, as are missing-source cache entries for other clients, including legacy entries still awaiting billing-identity backfill. Failed or unstable identity backfills keep the original messages and coupled metadata and remain eligible for a later retry. Failed cache decoding/migration never replaces the original shard with an empty one. Pricing edits alone do not trigger source rescans.
 
-Old configuration files need no rewrite. Older binaries ignore `provider_overrides`, so downgrading disables scoped prices and can change estimates. Do not rely on scoped pricing with an older version.
+Old configuration files need no rewrite. Older binaries may ignore `provider_overrides` or reject a `pricing_policy` they do not recognize, so downgrading can change estimates. Do not rely on scoped pricing with an older version.
 
 ## Source-format limits
 

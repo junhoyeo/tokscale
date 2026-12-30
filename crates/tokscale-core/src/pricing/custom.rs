@@ -16,8 +16,20 @@ const MAX_CUSTOM_PRICING_MODEL_CAPACITY: usize = 10_000;
 #[derive(Clone, Default)]
 pub struct CustomPricing {
     models: HashMap<String, ModelPricing>,
-    providers: HashMap<String, HashMap<String, ModelPricing>>,
+    providers: HashMap<String, HashMap<String, ProviderOverride>>,
     diagnostics: Vec<CustomPricingDiagnostic>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum CustomPricingPolicy {
+    #[serde(rename = "full_request_272k")]
+    FullRequest272k,
+}
+
+#[derive(Clone)]
+struct ProviderOverride {
+    pricing: ModelPricing,
+    policy: Option<CustomPricingPolicy>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -32,6 +44,7 @@ pub struct CustomLookupResult<'a> {
     pub matched_key: &'a str,
     pub pricing: &'a ModelPricing,
     pub matched_provider_id: Option<&'a str>,
+    pub pricing_policy: Option<CustomPricingPolicy>,
     /// Whether `matched_key` was reached through synthetic-model
     /// normalization rather than the requested id. Provenance reports this,
     /// so a `hf:zai-org/GLM-4.7` usage row priced by a `glm-4.7` custom entry
@@ -359,9 +372,9 @@ impl CustomPricing {
         self.entries()
             .map(|(model, price)| (None, model, price))
             .chain(self.providers.iter().flat_map(|(provider, models)| {
-                models
-                    .iter()
-                    .map(move |(model, price)| (Some(provider.as_str()), model.as_str(), price))
+                models.iter().map(move |(model, row)| {
+                    (Some(provider.as_str()), model.as_str(), &row.pricing)
+                })
             }))
     }
 
@@ -388,11 +401,17 @@ impl CustomPricing {
                 break;
             }
             if let Some((provider, models)) = scoped {
-                if let Some((matched_key, pricing)) = models.get_key_value(key) {
+                // A request-wide tariff names an exact deployment. A synthetic
+                // alias must skip the entire row, not borrow even its base rates.
+                if let Some((matched_key, row)) = models
+                    .get_key_value(key)
+                    .filter(|(_, row)| !was_normalized || row.policy.is_none())
+                {
                     return Some(CustomLookupResult {
                         matched_key,
-                        pricing,
+                        pricing: &row.pricing,
                         matched_provider_id: Some(provider),
+                        pricing_policy: row.policy,
                         normalized: was_normalized,
                     });
                 }
@@ -402,6 +421,7 @@ impl CustomPricing {
                     matched_key,
                     pricing,
                     matched_provider_id: None,
+                    pricing_policy: None,
                     normalized: was_normalized,
                 });
             }
@@ -520,7 +540,7 @@ impl CustomPricing {
             if object.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "provider_id" | "model_id" | "pricing" | "notes" | "source"
+                    "provider_id" | "model_id" | "pricing" | "pricing_policy" | "notes" | "source"
                 )
             }) {
                 result.error(
@@ -531,6 +551,21 @@ impl CustomPricing {
                 );
                 continue;
             }
+            let policy = match object.get("pricing_policy") {
+                None => None,
+                Some(value) if value == "full_request_272k" => {
+                    Some(CustomPricingPolicy::FullRequest272k)
+                }
+                Some(_) => {
+                    result.error(
+                        path,
+                        &format!("{location}.pricing_policy"),
+                        "invalid_pricing_policy",
+                        "expected \"full_request_272k\"".into(),
+                    );
+                    continue;
+                }
+            };
             let Some(pricing) = object.get("pricing").and_then(Value::as_object) else {
                 result.error(
                     path,
@@ -541,14 +576,24 @@ impl CustomPricing {
                 continue;
             };
             if let Some((field, _)) = pricing.iter().find(|(key, value)| {
-                !matches!(key.as_str(), "notes" | "source")
-                    && (!CUSTOM_RATE_FIELDS.contains(&key.as_str()) || value.is_null())
+                if matches!(key.as_str(), "notes" | "source") {
+                    return false;
+                }
+                if policy == Some(CustomPricingPolicy::FullRequest272k) {
+                    if matches!(key.as_str(), LONG_WRITE_PER_MILLION | LONG_WRITE_PER_TOKEN) {
+                        return !value.is_number();
+                    }
+                    if key.contains("_above_") && !key.ends_with("_above_272k_tokens") {
+                        return true;
+                    }
+                }
+                !CUSTOM_RATE_FIELDS.contains(&key.as_str()) || value.is_null()
             }) {
                 result.error(
                     path,
                     &format!("{location}.pricing.{field}"),
                     "invalid_rate_field",
-                    "unknown or null rate field".into(),
+                    "unknown, unsupported or invalid rate field".into(),
                 );
                 continue;
             }
@@ -557,11 +602,24 @@ impl CustomPricing {
                 .and_then(CustomModelPricing::into_model_pricing)
             {
                 Ok(price) => {
-                    result
-                        .providers
-                        .entry(provider)
-                        .or_default()
-                        .insert(model, price);
+                    if let Some(CustomPricingPolicy::FullRequest272k) = policy {
+                        if let Err(err) = validate_full_request_272k(&price, pricing) {
+                            result.error(
+                                path,
+                                &format!("{location}.pricing"),
+                                "invalid_pricing",
+                                err,
+                            );
+                            continue;
+                        }
+                    }
+                    result.providers.entry(provider).or_default().insert(
+                        model,
+                        ProviderOverride {
+                            pricing: price,
+                            policy,
+                        },
+                    );
                 }
                 Err(err) => result.error(path, &location, "invalid_pricing", err),
             }
@@ -592,6 +650,34 @@ impl CustomPricing {
             message,
         });
     }
+}
+
+// Unlike the generic, marginal 272K tiers, a full-request card must also
+// quote the long write rate. Check it before retaining the calculator's rates.
+const LONG_WRITE_PER_MILLION: &str =
+    "cache_creation_input_token_cost_per_million_tokens_above_272k_tokens";
+const LONG_WRITE_PER_TOKEN: &str = "cache_creation_input_token_cost_above_272k_tokens";
+
+fn validate_full_request_272k(
+    price: &ModelPricing,
+    rates: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let write = price_field(
+        rates.get(LONG_WRITE_PER_MILLION).and_then(Value::as_f64),
+        rates.get(LONG_WRITE_PER_TOKEN).and_then(Value::as_f64),
+        LONG_WRITE_PER_MILLION,
+        LONG_WRITE_PER_TOKEN,
+    )?;
+    if !super::lookup::has_complete_openai_272k_pricing(price)
+        || price.cache_creation_input_token_cost.is_none()
+        || write.is_none()
+    {
+        return Err("full_request_272k requires base and above_272k_tokens rates for input, output, cache read and cache creation".into());
+    }
+    if !price.matches_272k_write_rate(price.input_cost_per_token_above_272k_tokens, write) {
+        return Err("full_request_272k requires positive base input and the same long/base ratio for cache creation as input".into());
+    }
+    Ok(())
 }
 
 fn base_price(
