@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokscale_core::scanner::ScannerSettings;
 
+use super::app::{SortDirection, SortField, Tab};
 use super::i18n::TuiLanguage;
 use super::themes::ThemeName;
 
@@ -190,6 +191,23 @@ pub enum GlyphMode {
     Auto,
     Unicode,
     Ascii,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CacheMetric {
+    #[default]
+    Multiplier,
+    HitRate,
+}
+
+impl CacheMetric {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Multiplier => Self::HitRate,
+            Self::HitRate => Self::Multiplier,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -378,11 +396,20 @@ pub struct Settings {
     /// TUI follows the terminal background reported by `COLORFGBG`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tui_light_mode: Option<bool>,
+    /// Display the cache reuse multiplier or the share of input tokens read from cache.
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub cache_metric: CacheMetric,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tui_sort",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) tui_sort: BTreeMap<Tab, (SortField, SortDirection)>,
     /// Preferred UI language for the TUI interface.
     #[serde(default, deserialize_with = "deserialize_tui_language_lossy")]
     pub tui_language: TuiLanguage,
     /// Cursor integration preferences, e.g. the explicit sync budget.
-    #[serde(default, deserialize_with = "deserialize_cursor_settings_lossy")]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub cursor: CursorSettings,
 }
 
@@ -401,19 +428,34 @@ where
     })
 }
 
-/// Lossy deserializer for the `cursor` section. Settings without a `cursor`
-/// key ignored a hand-edited `"cursor": "oops"`; failing the whole file on it
-/// now would read every other preference (scan paths, aliases, autosubmit) as
-/// its default on every run. A value that is not a `cursor` object reads as
-/// the default section instead.
-fn deserialize_cursor_settings_lossy<'de, D>(deserializer: D) -> Result<CursorSettings, D::Error>
+/// A malformed optional preference should not invalidate unrelated settings.
+fn deserialize_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
 {
     let value: Option<serde_json::Value> = Option::deserialize(deserializer).ok().flatten();
     Ok(value
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default())
+}
+
+/// Ignore malformed entries without resetting other tabs on the next save.
+fn deserialize_tui_sort<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<Tab, (SortField, SortDirection)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: BTreeMap<String, serde_json::Value> = deserialize_or_default(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let tab = serde_json::from_value(serde_json::Value::String(name)).ok()?;
+            let sort = serde_json::from_value(value).ok()?;
+            Some((tab, sort))
+        })
+        .collect())
 }
 
 /// Lossy deserializer for `tuiLanguage`: unrecognized language codes, hand-edited
@@ -499,6 +541,8 @@ impl Default for Settings {
             autosubmit: AutosubmitSettings::default(),
             model_aliases: tokscale_core::ModelAliasMap::default(),
             tui_light_mode: None,
+            cache_metric: CacheMetric::default(),
+            tui_sort: BTreeMap::new(),
             tui_language: TuiLanguage::En,
             cursor: CursorSettings::default(),
         }
@@ -791,6 +835,17 @@ impl Settings {
         let (_, origin) = Self::load_with_origin();
         let mut settings = origin.settings_json()?;
         settings.insert(field.to_string(), serde_json::value::to_raw_value(&value)?);
+        Self::save_json_with_origin(&settings, origin)
+    }
+
+    pub(crate) fn save_tab_sort(tab: Tab, sort: (SortField, SortDirection)) -> Result<()> {
+        let (mut current, origin) = Self::load_with_origin();
+        let mut settings = origin.settings_json()?;
+        current.tui_sort.insert(tab, sort);
+        settings.insert(
+            "tuiSort".into(),
+            serde_json::value::to_raw_value(&current.tui_sort)?,
+        );
         Self::save_json_with_origin(&settings, origin)
     }
 
@@ -1105,6 +1160,45 @@ mod tests {
                 Some(v) => env::set_var("TOKSCALE_CONFIG_DIR", v),
                 None => env::remove_var("TOKSCALE_CONFIG_DIR"),
             }
+        }
+    }
+
+    #[test]
+    fn cache_metric_defaults_and_round_trips() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.cache_metric, CacheMetric::Multiplier);
+
+        for (value, metric) in [
+            ("multiplier", CacheMetric::Multiplier),
+            ("hitRate", CacheMetric::HitRate),
+        ] {
+            let settings: Settings =
+                serde_json::from_value(serde_json::json!({"cacheMetric": value})).unwrap();
+            assert_eq!(settings.cache_metric, metric);
+            assert_eq!(
+                serde_json::to_value(&settings).unwrap()["cacheMetric"],
+                serde_json::json!(value)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_cache_metric_preserves_other_settings() {
+        for malformed in [
+            serde_json::json!("unknown"),
+            serde_json::json!(17),
+            serde_json::Value::Null,
+            serde_json::json!({"mode": "hitRate"}),
+        ] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "cacheMetric": malformed,
+                "colorPalette": "halloween",
+                "minutelyTabEnabled": true
+            }))
+            .unwrap();
+            assert_eq!(settings.cache_metric, CacheMetric::Multiplier);
+            assert_eq!(settings.color_palette, "halloween");
+            assert!(settings.minutely_tab_enabled);
         }
     }
 

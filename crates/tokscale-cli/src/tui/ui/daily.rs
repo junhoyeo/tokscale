@@ -4,13 +4,17 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use tokscale_core::GroupBy;
 
+use super::click_areas;
 use super::widgets::{
-    format_cache_hit_rate, format_cost, format_cost_per_million, format_ms_per_1k, format_tokens,
+    format_cost, format_cost_per_million, format_ms_per_1k, format_tokens,
     get_provider_display_name, period_source_display_name, period_source_header, total_tokens_cell,
     truncate_text, viewport_scrollbar_state,
 };
-use crate::tui::app::{App, SortDirection, SortField};
+use crate::tui::app::{
+    App, ClickAction, ClickArea, DailyDetailRow, DailySelection, SortDirection, SortField,
+};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 
 /// The Daily table's header labels for a layout, in display order.
 ///
@@ -21,6 +25,7 @@ use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 /// `메시지` clip in `sessions.rs` survived a header test that already existed.
 fn header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     is_narrow: bool,
     is_very_narrow: bool,
     has_turn_data: bool,
@@ -46,7 +51,7 @@ fn header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
         tr(lang, MessageKey::ColCost),
         tr(lang, MessageKey::ColCostPer1M),
@@ -111,6 +116,7 @@ fn header_widths(
 /// as [`header_labels`].
 fn detail_header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     group_by: &GroupBy,
     is_narrow: bool,
     is_very_narrow: bool,
@@ -141,7 +147,7 @@ fn detail_header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
     ];
     if with_speed {
@@ -160,11 +166,6 @@ fn detail_header_labels(
 const DETAIL_SPEED_COLUMNS_MIN_WIDTH: u16 = 162;
 
 pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
-    if app.is_daily_detail_active() {
-        render_detail(frame, app, area);
-        return;
-    }
-
     let lang = app.settings.tui_language;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -182,10 +183,9 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(block, area);
 
     let visible_height = inner.height.saturating_sub(1) as usize;
-    app.set_max_visible_items(visible_height);
-
-    let daily = app.get_sorted_daily();
+    let daily = app.daily_rows();
     if daily.is_empty() {
+        app.set_max_visible_items(visible_height);
         let empty_msg = Paragraph::new(tr(lang, MessageKey::EmptyNoDailyData))
             .style(Style::default().fg(app.theme.muted))
             .alignment(Alignment::Center);
@@ -195,11 +195,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let is_narrow = app.is_narrow();
     let is_very_narrow = app.is_very_narrow();
-    let has_turn_data = daily.iter().any(|d| d.turn_count > 0);
+    let has_turn_data = daily.iter().any(|(d, _)| d.turn_count > 0);
     let sort_field = app.sort_field;
     let sort_direction = app.sort_direction;
-    let scroll_offset = app.scroll_offset;
-    let selected_index = app.selected_index;
+    let selected_index = app.selected_index.min(daily.len() - 1);
     let theme_accent = app.theme.accent;
     let selection_style = app.theme.selection_style();
     let metric_input_style = app.theme.metric_input_style();
@@ -229,7 +228,22 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let lang = app.settings.tui_language;
-    let header_cells = header_labels(lang, is_narrow, is_very_narrow, has_turn_data);
+    let header_cells = header_labels(
+        lang,
+        app.settings.cache_metric,
+        is_narrow,
+        is_very_narrow,
+        has_turn_data,
+    );
+    let widths = header_widths(date_col_width, is_narrow, is_very_narrow, has_turn_data);
+    let date_width = Layout::horizontal(widths.iter().copied())
+        .spacing(1)
+        .split(inner)[0]
+        .width;
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -242,24 +256,25 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let sort_column = |i: usize| match (i, is_narrow, is_very_narrow) {
+        (0, _, _) => Some(SortField::Date),
+        (8, false, false) if has_turn_data => Some(SortField::Tokens),
+        (7, false, false) if !has_turn_data => Some(SortField::Tokens),
+        (3, true, false) if has_turn_data => Some(SortField::Tokens),
+        (2, true, false) if !has_turn_data => Some(SortField::Tokens),
+        (9, false, false) if has_turn_data => Some(SortField::Cost),
+        (8, false, false) if !has_turn_data => Some(SortField::Cost),
+        (4, true, false) if has_turn_data => Some(SortField::Cost),
+        (3, true, false) if !has_turn_data => Some(SortField::Cost),
+        (1, _, true) => Some(SortField::Cost),
+        _ => None,
+    };
     let header = Row::new(
         header_cells
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                let indicator = match (i, is_narrow, is_very_narrow) {
-                    (0, _, _) => sort_indicator(SortField::Date),
-                    (8, false, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (7, false, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (3, true, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (2, true, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (9, false, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (8, false, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (4, true, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (3, true, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (1, _, true) => sort_indicator(SortField::Cost),
-                    _ => "",
-                };
+                let indicator = sort_column(i).map_or("", sort_indicator);
                 Cell::from(format!("{}{}", h, indicator))
             })
             .collect::<Vec<_>>(),
@@ -272,25 +287,68 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
     .height(1);
 
     let daily_len = daily.len();
-    let start = scroll_offset.min(daily_len);
-    let end = (start + visible_height).min(daily_len);
-
-    if start >= daily_len {
-        return;
+    let window = |start: usize| {
+        let rows = &daily[start..(start + visible_height).min(daily_len)];
+        let first_child = rows.iter().position(|(_, row)| row.is_some());
+        let show_header = first_child.is_some_and(|i| i + 1 < visible_height);
+        let end = start + rows.len().min(visible_height - usize::from(show_header));
+        (first_child, show_header, end)
+    };
+    // The last page can start one row later when a detail header takes a line.
+    // Clamping to the raw height first would undo a click on the down arrow.
+    let last_page = daily_len.saturating_sub(visible_height.max(1));
+    let mut start = app
+        .scroll_offset
+        .min(selected_index)
+        .max((selected_index + 1).saturating_sub(visible_height.max(1)));
+    if start > last_page {
+        let (_, header, last_end) = window(last_page);
+        start = last_page + usize::from(header && last_end < daily_len);
     }
-
+    let (mut first_child, mut show_header, mut end) = window(start);
+    // A header costs one row only when the viewport actually renders it.
+    if show_header && selected_index >= end {
+        start += 1;
+        (first_child, show_header, end) = window(start);
+    }
+    let mut details = Vec::new();
+    let mut clicks = Vec::new();
     let rows: Vec<Row> = daily[start..end]
         .iter()
         .enumerate()
-        .map(|(i, day)| {
+        .map(|(i, (day, detail))| {
             let idx = i + start;
+            let extra = show_header && first_child.is_some_and(|first| i >= first);
+            let y = inner.y + 1 + i as u16 + u16::from(extra);
+            clicks.push((
+                Rect::new(inner.x, y, inner.width, 1),
+                DailySelection::new(day.date, *detail),
+            ));
+            if let Some(detail) = detail {
+                details.push(*detail);
+                // Reserve the nested table's lines in the parent table.
+                return Row::default().height(1 + u16::from(show_header && Some(i) == first_child));
+            }
+            let marker = if app.expanded_day == Some(day.date) {
+                app.glyphs.scrollbar_down
+            } else if day.source_breakdown.values().any(|s| !s.models.is_empty()) {
+                ">"
+            } else {
+                " "
+            };
+            let date = day.date.format(date_fmt).to_string();
+            let date = match usize::from(date_width).saturating_sub(date.len()) {
+                0 => date,
+                1 => format!("{marker}{date}"),
+                _ => format!("{marker} {date}"),
+            };
             let is_selected = idx == selected_index;
             let is_striped = idx % 2 == 1;
             let is_today = day.date == today;
 
             let cells: Vec<Cell> = if is_very_narrow {
                 vec![
-                    Cell::from(day.date.format(date_fmt).to_string()).style(if is_today {
+                    Cell::from(date).style(if is_today {
                         app.theme.hint_key_style().add_modifier(Modifier::BOLD)
                     } else {
                         Style::default()
@@ -298,14 +356,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_cost(day.cost)).style(Style::default().fg(Color::Green)),
                 ]
             } else if is_narrow {
-                let mut cells =
-                    vec![
-                        Cell::from(day.date.format(date_fmt).to_string()).style(if is_today {
-                            app.theme.hint_key_style().add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default()
-                        }),
-                    ];
+                let mut cells = vec![Cell::from(date).style(if is_today {
+                    app.theme.hint_key_style().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                })];
                 if has_turn_data {
                     let turn_str = if day.turn_count > 0 {
                         day.turn_count.to_string()
@@ -321,14 +376,11 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                 ]);
                 cells
             } else {
-                let mut cells =
-                    vec![
-                        Cell::from(day.date.format(date_fmt).to_string()).style(if is_today {
-                            app.theme.hint_key_style().add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().add_modifier(Modifier::BOLD)
-                        }),
-                    ];
+                let mut cells = vec![Cell::from(date).style(if is_today {
+                    app.theme.hint_key_style().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD)
+                })];
                 if has_turn_data {
                     let turn_str = if day.turn_count > 0 {
                         day.turn_count.to_string()
@@ -344,11 +396,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_tokens(day.tokens.cache_read)).style(metric_cache_read_style),
                     Cell::from(format_tokens(day.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(format_cache_hit_rate(
-                        day.tokens.cache_read,
-                        day.tokens.input,
-                        day.tokens.cache_write,
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &day.tokens,
                         app.glyphs,
+                        cache_width,
                     ))
                     .style(app.theme.count_style()),
                     total_tokens_cell(day.tokens.total(), &app.theme),
@@ -377,28 +428,54 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let widths = header_widths(date_col_width, is_narrow, is_very_narrow, has_turn_data);
-
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths.iter().copied())
         .header(header)
         .row_highlight_style(selection_style);
 
     frame.render_widget(table, inner);
+    let mut sort_headers = click_areas::sort_headers(inner, &widths, sort_column);
 
-    if daily_len > visible_height {
+    if let Some(first) = first_child.filter(|_| !details.is_empty()) {
+        let rect = Rect::new(
+            inner.x,
+            inner.y + 1 + first as u16,
+            inner.width,
+            details.len() as u16 + u16::from(show_header),
+        );
+        let skipped = daily[..start]
+            .iter()
+            .rev()
+            .take_while(|(_, row)| row.is_some())
+            .count();
+        sort_headers.extend(render_detail(
+            frame,
+            app,
+            rect,
+            &details,
+            start + first,
+            show_header,
+            skipped,
+        ));
+    }
+    app.scroll_offset = start;
+    app.set_max_visible_items(end - start);
+    app.click_areas.extend(sort_headers);
+    for (rect, key) in clicks {
+        app.add_click_area(rect, ClickAction::DailyRow(key));
+    }
+
+    if daily_len > end - start {
         let scrollbar = app.glyphs.scrollbar();
 
-        let mut scrollbar_state =
-            viewport_scrollbar_state(daily_len, scroll_offset, visible_height);
+        let mut scrollbar_state = viewport_scrollbar_state(daily_len, start, end - start);
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 
@@ -442,46 +519,23 @@ fn detail_header_widths(
     widths
 }
 
-fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
+/// Draw the expanded day's models and return its clickable header cells.
+fn render_detail(
+    frame: &mut Frame,
+    app: &App,
+    inner: Rect,
+    rows_data: &[DailyDetailRow<'_>],
+    first_index: usize,
+    show_header: bool,
+    skipped: usize,
+) -> Vec<ClickArea> {
     let lang = app.settings.tui_language;
-    let title = app
-        .daily_detail_date()
-        .map(|date| format!("{}{} ", tr(lang, MessageKey::TitleDailyDetailPrefix), date))
-        .unwrap_or_else(|| tr(lang, MessageKey::TitleDailyDetail).to_string());
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_set(app.glyphs.border)
-        .border_style(Style::default().fg(app.theme.border))
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default().bg(app.theme.background));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let visible_height = inner.height.saturating_sub(1) as usize;
-    app.set_max_visible_items(visible_height);
-
-    let lang = app.settings.tui_language;
-    let rows_data = app.get_sorted_daily_detail_rows();
-    if rows_data.is_empty() {
-        let empty_msg = Paragraph::new(tr(lang, MessageKey::EmptyNoModelDetailsDay))
-            .style(Style::default().fg(app.theme.muted))
-            .alignment(Alignment::Center);
-        frame.render_widget(empty_msg, inner);
-        return;
-    }
-
-    let is_narrow = app.is_narrow();
+    // The standard model columns require 127 cells plus 11 gaps.
+    let is_narrow = inner.width < 138;
     let is_very_narrow = app.is_very_narrow();
     let sort_field = app.sort_field;
     let sort_direction = app.sort_direction;
-    let scroll_offset = app.scroll_offset;
+
     let selected_index = app.selected_index;
     let theme_accent = app.theme.accent;
     let theme_muted = app.theme.muted;
@@ -494,7 +548,19 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let with_speed = !is_narrow && inner.width.saturating_add(2) >= DETAIL_SPEED_COLUMNS_MIN_WIDTH;
     let group_by = app.group_by.borrow().clone();
-    let header_cells = detail_header_labels(lang, &group_by, is_narrow, is_very_narrow, with_speed);
+    let header_cells = detail_header_labels(
+        lang,
+        app.settings.cache_metric,
+        &group_by,
+        is_narrow,
+        is_very_narrow,
+        with_speed,
+    );
+    let widths = detail_header_widths(is_narrow, is_very_narrow, with_speed);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
     let cost_column = if with_speed { 12 } else { 11 };
 
     let sort_indicator = |field: SortField| -> &'static str {
@@ -508,19 +574,20 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let sort_column = |i: usize| match (i, is_narrow, is_very_narrow) {
+        (10, false, false) => Some(SortField::Tokens),
+        (i, false, false) if i == cost_column => Some(SortField::Cost),
+        (3, true, false) => Some(SortField::Tokens),
+        (4, true, false) => Some(SortField::Cost),
+        (1, _, true) => Some(SortField::Cost),
+        _ => None,
+    };
     let header = Row::new(
         header_cells
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                let indicator = match (i, is_narrow, is_very_narrow) {
-                    (10, false, false) => sort_indicator(SortField::Tokens),
-                    (i, false, false) if i == cost_column => sort_indicator(SortField::Cost),
-                    (3, true, false) => sort_indicator(SortField::Tokens),
-                    (4, true, false) => sort_indicator(SortField::Cost),
-                    (1, _, true) => sort_indicator(SortField::Cost),
-                    _ => "",
-                };
+                let indicator = sort_column(i).map_or("", sort_indicator);
                 Cell::from(format!("{}{}", h, indicator))
             })
             .collect::<Vec<_>>(),
@@ -532,20 +599,12 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
     )
     .height(1);
 
-    let detail_len = rows_data.len();
-    let start = scroll_offset.min(detail_len);
-    let end = (start + visible_height).min(detail_len);
-
-    if start >= detail_len {
-        return;
-    }
-
-    let rows: Vec<Row> = rows_data[start..end]
+    let rows: Vec<Row> = rows_data
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            let idx = i + start;
-            let is_selected = idx == selected_index;
+            let is_selected = first_index + i == selected_index;
+            let idx = i + skipped;
             let is_striped = idx % 2 == 1;
             let model_color = app.model_color_for(row.provider, row.color_key);
 
@@ -588,11 +647,10 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
                     Cell::from(format_tokens(row.tokens.cache_read)).style(metric_cache_read_style),
                     Cell::from(format_tokens(row.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(format_cache_hit_rate(
-                        row.tokens.cache_read,
-                        row.tokens.input,
-                        row.tokens.cache_write,
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        row.tokens,
                         app.glyphs,
+                        cache_width,
                     ))
                     .style(app.theme.count_style()),
                     total_tokens_cell(row.tokens.total(), &app.theme),
@@ -631,28 +689,16 @@ fn render_detail(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let widths = detail_header_widths(is_narrow, is_very_narrow, with_speed);
-
-    let table = Table::new(rows, widths)
-        .header(header)
-        .row_highlight_style(selection_style);
-
+    let mut table = Table::new(rows, widths.iter().copied());
+    if show_header {
+        table = table.header(header);
+    }
     frame.render_widget(table, inner);
 
-    if detail_len > visible_height {
-        let scrollbar = app.glyphs.scrollbar();
-
-        let mut scrollbar_state =
-            viewport_scrollbar_state(detail_len, scroll_offset, visible_height);
-
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+    if show_header {
+        click_areas::sort_headers(inner, &widths, sort_column)
+    } else {
+        Vec::new()
     }
 }
 
@@ -779,6 +825,176 @@ mod tests {
     }
 
     #[test]
+    fn daily_table_switches_cache_header_and_value_together() {
+        let mut app = make_app(200);
+        let mut day = day(NaiveDate::from_ymd_opt(2026, 5, 29).unwrap(), 1.0);
+        day.tokens.input = 1;
+        day.tokens.cache_read = 9;
+        app.data.daily = vec![day];
+
+        for (mode, label, value) in [
+            (CacheMetric::Multiplier, "Cache✕", "9.0x"),
+            (CacheMetric::HitRate, "Cache%", "90.00%"),
+        ] {
+            app.settings.cache_metric = mode;
+            let body = render_body(&mut app, 200, 12);
+            assert!(body.contains(label) && body.contains(value), "{body}");
+        }
+    }
+
+    #[test]
+    fn daily_markers_leave_dates_and_model_costs_intact() {
+        for width in [80, 85, 100, 120, 140] {
+            let mut app = make_app(width);
+            let date = app.data.daily[0].date;
+            app.data.daily[0] = day_with_detail(date, 3.25);
+            app.expanded_day = Some(date);
+            let body = render_body(&mut app, width, 10);
+            assert!(body.lines().nth(2).unwrap().contains("05-29"), "{body}");
+            assert!(body.lines().nth(4).unwrap().contains("$3.25"), "{body}");
+        }
+    }
+
+    #[test]
+    fn inline_daily_rows_leave_following_dates_clickable() {
+        let mut app = make_app(180);
+        let date = app.data.daily[0].date;
+        app.data.daily[0] = day_with_detail(date, 3.0);
+        app.expanded_day = Some(date);
+        let body = render_body(&mut app, 180, 8);
+        assert!(
+            body.lines().nth(2).unwrap().contains("2026-05-29"),
+            "{body}"
+        );
+        assert!(
+            body.lines().nth(4).unwrap().contains("claude-sonnet-4"),
+            "{body}"
+        );
+        assert!(
+            body.lines().nth(5).unwrap().contains("2026-05-28"),
+            "{body}"
+        );
+        let following = DailySelection::new(app.data.daily[1].date, None);
+        assert!(app.click_areas.iter().any(|area| {
+            area.rect.y == 5
+                && matches!(&area.action, ClickAction::DailyRow(key) if key == &following)
+        }));
+        app.selected_index = 1;
+        let body = render_body(&mut app, 60, 4);
+        assert!(body.contains("claude"), "{body}");
+    }
+
+    fn click_row(app: &mut App, row: u16) {
+        click_at(app, 5, row);
+    }
+
+    fn click_at(app: &mut App, column: u16, row: u16) {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn mouse_scroll_respects_the_nested_daily_header() {
+        let mut app = make_app(130);
+        let first = app.data.daily[0].date;
+        app.data.daily[0] = day_with_detail(first, 3.0);
+        app.data.daily.push(day(first - chrono::Days::new(2), 1.0));
+        app.expanded_day = Some(first);
+        // Four data rows would fit, except the nested header takes one line.
+        let draw = |app: &mut App| {
+            app.clear_click_areas();
+            render_body(app, 130, 7)
+        };
+        assert!(!draw(&mut app).contains("2026-05-27"));
+        click_at(&mut app, 129, 5); // Down arrow.
+        assert!(draw(&mut app).contains("2026-05-27"));
+        click_at(&mut app, 129, 4); // Bottom of track selects the final day.
+        assert!(draw(&mut app).contains("2026-05-27"));
+        click_at(&mut app, 129, 1); // Up arrow.
+        assert!(draw(&mut app).contains("2026-05-29"));
+    }
+
+    #[test]
+    fn offscreen_expansion_does_not_move_a_bottom_row_between_clicks() {
+        let mut app = make_app(130);
+        app.data.daily = (1..=10)
+            .rev()
+            .map(|day| day_with_detail(NaiveDate::from_ymd_opt(2026, 5, day).unwrap(), 3.0))
+            .collect();
+        app.expanded_day = Some(app.data.daily[8].date);
+        let clicked = app.data.daily[4].date;
+        render_body(&mut app, 130, 8);
+        click_row(&mut app, 6);
+        app.clear_click_areas();
+        let body = render_body(&mut app, 130, 8);
+        assert!(
+            body.lines().nth(6).unwrap().contains("2026-05-06"),
+            "{body}"
+        );
+        click_row(&mut app, 6);
+        assert_eq!(app.expanded_day, Some(clicked));
+    }
+
+    #[test]
+    fn pending_click_keeps_rendered_day_and_model_across_refresh() {
+        let mut app = make_app(180);
+        app.sort_field = SortField::Cost;
+        let date = app.data.daily[0].date;
+        let mut parent = day_with_detail(date, 3.0);
+        let source = parent.source_breakdown.get_mut("claude-code").unwrap();
+        let mut sibling = source.models["claude-sonnet-4"].clone();
+        sibling.cost = 1.0;
+        sibling.display_name = "other-model".into();
+        source.models.insert("other-model".into(), sibling);
+        app.data.daily[0] = parent.clone();
+        app.expanded_day = Some(date);
+        render_body(&mut app, 180, 10);
+
+        // Change both the parent order and the child order without repainting.
+        let mut other_day = app.data.daily[1].clone();
+        other_day.cost = 5.0;
+        parent
+            .source_breakdown
+            .get_mut("claude-code")
+            .unwrap()
+            .models
+            .get_mut("other-model")
+            .unwrap()
+            .cost = 4.0;
+        app.update_data(crate::tui::data::UsageData {
+            daily: vec![parent.clone(), other_day.clone()],
+            ..Default::default()
+        });
+        click_row(&mut app, 2);
+        assert_eq!(app.daily_rows()[app.selected_index].0.date, date);
+        click_row(&mut app, 4);
+        assert_eq!(
+            app.daily_rows()[app.selected_index].1.unwrap().model_key,
+            "claude-sonnet-4"
+        );
+
+        // If the clicked model disappears, the stale hit area selects nothing.
+        parent
+            .source_breakdown
+            .get_mut("claude-code")
+            .unwrap()
+            .models
+            .remove("claude-sonnet-4");
+        app.update_data(crate::tui::data::UsageData {
+            daily: vec![parent, other_day],
+            ..Default::default()
+        });
+        click_row(&mut app, 4);
+        assert!(app.daily_rows()[app.selected_index].1.is_none());
+    }
+
+    #[test]
     fn detail_rows_show_speed_and_cost_per_million() {
         let mut app = make_app(200);
         let date = NaiveDate::from_ymd_opt(2026, 5, 29).unwrap();
@@ -795,10 +1011,10 @@ mod tests {
         model.tokens.input = 2_000_000;
         model.performance = tokscale_core::ModelPerformance::from_totals(90, 2_000, 1);
         app.data.daily = vec![day.clone()];
-        app.selected_daily_detail_date = Some(date);
+        app.expanded_day = Some(date);
 
         let body = render_body(&mut app, 200, 12);
-        let row = body.lines().nth(2).unwrap_or_default();
+        let row = body.lines().nth(4).unwrap_or_default();
         assert!(row.contains("45ms"), "expected ms/1K cell\n{body}");
         assert!(row.contains("$3.00"), "expected Cost cell\n{body}");
         assert!(row.contains("$1.50"), "expected Cost/1M cell\n{body}");
@@ -807,9 +1023,9 @@ mod tests {
         // of clipping the original 140-cell table.
         let mut narrow = make_app(150);
         narrow.data.daily = vec![day];
-        narrow.selected_daily_detail_date = Some(date);
+        narrow.expanded_day = Some(date);
         let body = render_body(&mut narrow, 150, 12);
-        let row = body.lines().nth(2).unwrap_or_default();
+        let row = body.lines().nth(4).unwrap_or_default();
         assert!(
             !row.contains("45ms"),
             "speed column must drop below 162\n{body}"
@@ -826,10 +1042,10 @@ mod tests {
         let mut app = make_app(200);
         *app.group_by.borrow_mut() = GroupBy::MachineModel;
         app.data.daily = vec![day];
-        app.selected_daily_detail_date = Some(date);
+        app.expanded_day = Some(date);
 
         let body = render_body(&mut app, 200, 12);
-        let mut lines = body.lines().skip(1);
+        let mut lines = body.lines().skip(3);
         let header = lines.next().unwrap_or_default();
         assert!(header.contains("Machine"), "header: {header}");
         assert!(!header.contains("Source"), "header: {header}");
@@ -838,9 +1054,15 @@ mod tests {
     }
 
     /// The rendered header row of the main table.
-    fn header_for(lang: TuiLanguage, width: u16, has_turn: bool) -> String {
+    fn header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        width: u16,
+        has_turn: bool,
+    ) -> String {
         let mut app = make_app(width);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         for day in &mut app.data.daily {
             day.turn_count = if has_turn { 3 } else { 0 };
         }
@@ -852,16 +1074,22 @@ mod tests {
     }
 
     /// The rendered header row of the detail table.
-    fn detail_header_for(lang: TuiLanguage, group_by: &GroupBy, width: u16) -> String {
+    fn detail_header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        group_by: &GroupBy,
+        width: u16,
+    ) -> String {
         let mut app = make_app(width);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         *app.group_by.borrow_mut() = group_by.clone();
         let date = NaiveDate::from_ymd_opt(2026, 5, 29).unwrap();
         app.data.daily = vec![day_with_detail(date, 3.0)];
-        app.selected_daily_detail_date = Some(date);
+        app.expanded_day = Some(date);
         render_body(&mut app, width, 12)
             .lines()
-            .nth(1)
+            .nth(3)
             .unwrap_or_default()
             .to_string()
     }
@@ -881,6 +1109,12 @@ mod tests {
     /// renderer uses something else.
     #[test]
     fn no_header_overflows_its_budget_in_any_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for has_turn in [true, false] {
                 // Both date-column widths, since `compact_full_date` narrows it
@@ -889,7 +1123,7 @@ mod tests {
                     assert_header_layout_fits(
                         &format!("daily/wide(turn={has_turn},date={date_col_width})"),
                         lang,
-                        &header_labels(lang, false, false, has_turn),
+                        &header_labels(lang, cache_metric, false, false, has_turn),
                         &header_widths(date_col_width, false, false, has_turn),
                         &sortable_flags(has_turn),
                     );
@@ -899,7 +1133,7 @@ mod tests {
                 assert_header_layout_fits(
                     &format!("daily-detail/wide(group={group_by:?})"),
                     lang,
-                    &detail_header_labels(lang, group_by, false, false, true),
+                    &detail_header_labels(lang, cache_metric, group_by, false, false, true),
                     &detail_header_widths(false, false, true),
                     // Total and Cost carry the arrows in the detail table.
                     &[
@@ -910,7 +1144,7 @@ mod tests {
                 assert_header_layout_fits(
                     &format!("daily-detail/wide-without-speed(group={group_by:?})"),
                     lang,
-                    &detail_header_labels(lang, group_by, false, false, false),
+                    &detail_header_labels(lang, cache_metric, group_by, false, false, false),
                     &detail_header_widths(false, false, false),
                     &[
                         false, false, false, false, false, false, false, false, false, false, true,
@@ -943,6 +1177,12 @@ mod tests {
     /// solved, not a localization defect.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for has_turn in [true, false] {
             let widths = header_widths(12, false, false, has_turn);
             let needed = fixed_layout_width(&widths, 1).expect("wide layout is all Length");
@@ -952,8 +1192,8 @@ mod tests {
                     assert_headers_render_in_full(
                         &format!("daily(width={width},turn={has_turn})"),
                         lang,
-                        &header_for(lang, width, has_turn),
-                        &header_labels(lang, false, false, has_turn),
+                        &header_for(lang, cache_metric, width, has_turn),
+                        &header_labels(lang, cache_metric, false, false, has_turn),
                     );
                 }
             }
@@ -965,6 +1205,12 @@ mod tests {
     /// the fitting width is measured from the `Length`s plus Model's minimum.
     #[test]
     fn every_language_renders_its_full_detail_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_detail_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_detail_headers(cache_metric: CacheMetric) {
         let needed_for = |with_speed: bool| {
             let widths = detail_header_widths(false, false, with_speed);
             let fixed: u16 = widths
@@ -994,8 +1240,15 @@ mod tests {
                     assert_headers_render_in_full(
                         &format!("daily-detail(width={width},group={group_by:?})"),
                         lang,
-                        &detail_header_for(lang, group_by, width),
-                        &detail_header_labels(lang, group_by, false, false, with_speed),
+                        &detail_header_for(lang, cache_metric, group_by, width),
+                        &detail_header_labels(
+                            lang,
+                            cache_metric,
+                            group_by,
+                            false,
+                            false,
+                            with_speed,
+                        ),
                     );
                 }
             }

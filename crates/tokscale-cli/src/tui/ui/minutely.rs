@@ -4,12 +4,13 @@ use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use tokscale_core::GroupBy;
 
+use super::click_areas;
 use super::widgets::{
-    format_cache_hit_rate, format_cost, format_tokens, period_source_header, total_tokens_cell,
-    viewport_scrollbar_state,
+    format_cost, format_tokens, period_source_header, total_tokens_cell, viewport_scrollbar_state,
 };
 use crate::tui::app::{App, SortDirection, SortField};
 use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
+use crate::tui::settings::CacheMetric;
 
 /// The Minutely table's header labels for a layout, in display order.
 ///
@@ -20,6 +21,7 @@ use crate::tui::i18n::{tr, MessageKey, TuiLanguage};
 /// `메시지` clip in `sessions.rs` survived a header test that already existed.
 fn header_labels(
     lang: TuiLanguage,
+    cache_metric: CacheMetric,
     group_by: &GroupBy,
     is_narrow: bool,
     is_very_narrow: bool,
@@ -52,7 +54,7 @@ fn header_labels(
         tr(lang, MessageKey::ColOutput),
         tr(lang, MessageKey::ColCacheRead),
         tr(lang, MessageKey::ColCacheWrite),
-        tr(lang, MessageKey::ColCacheHit),
+        cache_metric.label(lang),
         tr(lang, MessageKey::ColTotal),
         tr(lang, MessageKey::ColCost),
     ]);
@@ -160,7 +162,19 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let lang = app.settings.tui_language;
     let group_by = app.group_by.borrow().clone();
-    let header_cells = header_labels(lang, &group_by, is_narrow, is_very_narrow, has_turn_data);
+    let header_cells = header_labels(
+        lang,
+        app.settings.cache_metric,
+        &group_by,
+        is_narrow,
+        is_very_narrow,
+        has_turn_data,
+    );
+    let widths = header_widths(is_narrow, is_very_narrow, has_turn_data);
+    let cache_width =
+        app.settings
+            .cache_metric
+            .table_column_width(lang, &header_cells, &widths, inner.width);
 
     let sort_indicator = |field: SortField| -> &'static str {
         if sort_field == field {
@@ -173,24 +187,25 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let sort_column = |i: usize| match (i, is_narrow, is_very_narrow) {
+        (0, _, _) => Some(SortField::Date),
+        (9, false, false) if has_turn_data => Some(SortField::Tokens),
+        (8, false, false) if !has_turn_data => Some(SortField::Tokens),
+        (4, true, false) if has_turn_data => Some(SortField::Tokens),
+        (3, true, false) if !has_turn_data => Some(SortField::Tokens),
+        (10, false, false) if has_turn_data => Some(SortField::Cost),
+        (9, false, false) if !has_turn_data => Some(SortField::Cost),
+        (5, true, false) if has_turn_data => Some(SortField::Cost),
+        (4, true, false) if !has_turn_data => Some(SortField::Cost),
+        (1, _, true) => Some(SortField::Cost),
+        _ => None,
+    };
     let header = Row::new(
         header_cells
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                let indicator = match (i, is_narrow, is_very_narrow) {
-                    (0, _, _) => sort_indicator(SortField::Date),
-                    (9, false, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (8, false, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (4, true, false) if has_turn_data => sort_indicator(SortField::Tokens),
-                    (3, true, false) if !has_turn_data => sort_indicator(SortField::Tokens),
-                    (10, false, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (9, false, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (5, true, false) if has_turn_data => sort_indicator(SortField::Cost),
-                    (4, true, false) if !has_turn_data => sort_indicator(SortField::Cost),
-                    (1, _, true) => sort_indicator(SortField::Cost),
-                    _ => "",
-                };
+                let indicator = sort_column(i).map_or("", sort_indicator);
                 Cell::from(format!("{}{}", h, indicator))
             })
             .collect::<Vec<_>>(),
@@ -288,11 +303,10 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
                         .style(metric_cache_read_style),
                     Cell::from(format_tokens(minute.tokens.cache_write))
                         .style(metric_cache_write_style),
-                    Cell::from(format_cache_hit_rate(
-                        minute.tokens.cache_read,
-                        minute.tokens.input,
-                        minute.tokens.cache_write,
+                    Cell::from(app.settings.cache_metric.format_for_width(
+                        &minute.tokens,
                         app.glyphs,
+                        cache_width,
                     ))
                     .style(app.theme.count_style()),
                     total_tokens_cell(minute.tokens.total(), &app.theme),
@@ -315,13 +329,14 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let widths = header_widths(is_narrow, is_very_narrow, has_turn_data);
-
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths.iter().copied())
         .header(header)
         .row_highlight_style(selection_style);
 
     frame.render_widget(table, inner);
+    app.click_areas
+        .extend(click_areas::sort_headers(inner, &widths, sort_column));
+    app.click_areas.extend(click_areas::rows(inner, start..end));
 
     if minutely_len > visible_height {
         let scrollbar = app.glyphs.scrollbar();
@@ -329,14 +344,13 @@ pub fn render(frame: &mut Frame, app: &mut App, area: Rect) {
         let mut scrollbar_state =
             viewport_scrollbar_state(minutely_len, scroll_offset, visible_height);
 
-        frame.render_stateful_widget(
-            scrollbar,
-            area.inner(Margin {
-                horizontal: 0,
-                vertical: 1,
-            }),
-            &mut scrollbar_state,
-        );
+        let scrollbar_area = area.inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
+        frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+        app.click_areas
+            .extend(click_areas::scrollbar(scrollbar_area));
     }
 }
 
@@ -415,9 +429,16 @@ mod tests {
     }
 
     /// The rendered header row of the Minutely table.
-    fn header_for(lang: TuiLanguage, group_by: &GroupBy, width: u16, has_turn: bool) -> String {
+    fn header_for(
+        lang: TuiLanguage,
+        cache_metric: CacheMetric,
+        group_by: &GroupBy,
+        width: u16,
+        has_turn: bool,
+    ) -> String {
         let mut app = make_app(width);
         app.settings.tui_language = lang;
+        app.settings.cache_metric = cache_metric;
         *app.group_by.borrow_mut() = group_by.clone();
         for m in &mut app.data.minutely {
             m.turn_count = if has_turn { 2 } else { 0 };
@@ -463,13 +484,19 @@ mod tests {
     /// renderer uses something else.
     #[test]
     fn no_header_overflows_its_budget_in_any_language() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_header_budgets(cache_metric);
+        }
+    }
+
+    fn check_header_budgets(cache_metric: CacheMetric) {
         for lang in TuiLanguage::ALL {
             for group_by in &GROUPINGS {
                 for has_turn in [true, false] {
                     assert_header_layout_fits(
                         &format!("minutely/wide(turn={has_turn},group={group_by:?})"),
                         lang,
-                        &header_labels(lang, group_by, false, false, has_turn),
+                        &header_labels(lang, cache_metric, group_by, false, false, has_turn),
                         &header_widths(false, false, has_turn),
                         &sortable_flags(has_turn),
                     );
@@ -485,6 +512,12 @@ mod tests {
     /// solved, not a localization defect.
     #[test]
     fn every_language_renders_its_full_header_once_the_layout_fits() {
+        for cache_metric in [CacheMetric::Multiplier, CacheMetric::HitRate] {
+            check_rendered_headers(cache_metric);
+        }
+    }
+
+    fn check_rendered_headers(cache_metric: CacheMetric) {
         for has_turn in [true, false] {
             let widths = header_widths(false, false, has_turn);
             let needed = fixed_layout_width(&widths, 1).expect("wide layout is all Length");
@@ -495,8 +528,8 @@ mod tests {
                         assert_headers_render_in_full(
                             &format!("minutely(width={width},turn={has_turn},group={group_by:?})"),
                             lang,
-                            &header_for(lang, group_by, width, has_turn),
-                            &header_labels(lang, group_by, false, false, has_turn),
+                            &header_for(lang, cache_metric, group_by, width, has_turn),
+                            &header_labels(lang, cache_metric, group_by, false, false, has_turn),
                         );
                     }
                 }

@@ -107,6 +107,88 @@ pub fn load_credentials() -> Option<Credentials> {
     serde_json::from_str(&content).ok()
 }
 
+/// Update the saved `credentials.json` username (and optional avatar URL) in
+/// place when the server reports that the linked GitHub account was renamed,
+/// without touching unrelated credentials or env-sourced tokens.
+pub fn sync_stored_credentials_profile(
+    expected_token: &str,
+    username: &str,
+    avatar_url: Option<String>,
+) -> bool {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let Some(mut creds) = load_credentials() else {
+        return false;
+    };
+    if creds.token != expected_token {
+        return false;
+    }
+
+    let mut changed = false;
+    if creds.username != trimmed {
+        creds.username = trimmed.to_string();
+        changed = true;
+    }
+    if let Some(next_avatar) = avatar_url {
+        if creds.avatar_url.as_deref() != Some(next_avatar.as_str()) {
+            creds.avatar_url = Some(next_avatar);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return false;
+    }
+
+    save_credentials(&creds).is_ok()
+}
+
+fn refresh_stored_credentials_from_server(creds: &Credentials) -> Option<Credentials> {
+    if tokscale_core::network::is_offline() {
+        return None;
+    }
+
+    let base_url = get_api_base_url();
+    let url = format!("{}/api/auth/token?sync=1", base_url.trim_end_matches('/'));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+
+    let payload = rt.block_on(async {
+        let client = tokscale_core::http::client_builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .ok()?;
+        let response = client
+            .get(url)
+            .header("Authorization", format!("Bearer {}", creds.token))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json::<TokenValidationResponse>().await.ok()
+    })?;
+
+    let _ = sync_stored_credentials_profile(
+        &creds.token,
+        &payload.user.username,
+        payload.user.avatar_url.clone(),
+    );
+
+    Some(Credentials {
+        token: creds.token.clone(),
+        username: payload.user.username,
+        avatar_url: payload.user.avatar_url.or_else(|| creds.avatar_url.clone()),
+        created_at: creds.created_at.clone(),
+    })
+}
+
 pub fn load_api_token_from_env() -> Option<String> {
     let token = std::env::var(API_TOKEN_ENV_VAR).ok()?;
     let token = token.trim();
@@ -170,8 +252,8 @@ fn should_auto_open_browser() -> bool {
     true
 }
 
-fn open_browser(url: &str) -> bool {
-    if !should_auto_open_browser() {
+pub(crate) fn open_browser(url: &str) -> bool {
+    if tokscale_core::network::is_offline() || !should_auto_open_browser() {
         return false;
     }
 
@@ -411,7 +493,7 @@ pub fn logout() -> Result<()> {
 pub fn whoami() -> Result<()> {
     use colored::Colorize;
 
-    let Some(creds) = load_credentials() else {
+    let Some(stored_creds) = load_credentials() else {
         println!("\n  {}", "Not logged in.".yellow());
         println!(
             "{}",
@@ -419,6 +501,7 @@ pub fn whoami() -> Result<()> {
         );
         return Ok(());
     };
+    let creds = refresh_stored_credentials_from_server(&stored_creds).unwrap_or(stored_creds);
 
     println!("\n  {}\n", "Tokscale - Account Info".cyan());
     println!(
@@ -455,7 +538,7 @@ pub fn show_qr(yes: bool) -> Result<()> {
     use qrcode::render::unicode;
     use qrcode::QrCode;
 
-    let Some(creds) = load_credentials() else {
+    let Some(stored_creds) = load_credentials() else {
         println!("\n  {}", "Not logged in.".yellow());
         println!(
             "{}",
@@ -463,6 +546,7 @@ pub fn show_qr(yes: bool) -> Result<()> {
         );
         return Ok(());
     };
+    let creds = refresh_stored_credentials_from_server(&stored_creds).unwrap_or(stored_creds);
 
     // Anyone who can see the terminal can scan and replay the token: screen
     // shares, recorded demos, office cameras, shoulder surfing. Block unless
@@ -687,27 +771,19 @@ mod tests {
     #[serial]
     fn test_get_credentials_path() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let path = get_credentials_path().unwrap();
         let expected = temp_dir.path().join(".config/tokscale/credentials.json");
 
         assert_eq!(path, expected);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_save_credentials() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let creds = Credentials {
             token: "save_test_token".to_string(),
@@ -733,10 +809,6 @@ mod tests {
         let loaded: Credentials = serde_json::from_str(&content).unwrap();
         assert_eq!(loaded.token, creds.token);
         assert_eq!(loaded.username, creds.username);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
@@ -783,9 +855,7 @@ mod tests {
     #[serial]
     fn test_load_credentials() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let creds = Credentials {
             token: "load_test_token".to_string(),
@@ -802,35 +872,23 @@ mod tests {
         assert_eq!(loaded.username, creds.username);
         assert_eq!(loaded.avatar_url, creds.avatar_url);
         assert_eq!(loaded.created_at, creds.created_at);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_load_credentials_nonexistent() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let loaded = load_credentials();
         assert!(loaded.is_none());
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_clear_credentials() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let creds = Credentials {
             token: "clear_test_token".to_string(),
@@ -846,35 +904,23 @@ mod tests {
         let cleared = clear_credentials().unwrap();
         assert!(cleared);
         assert!(!path.exists());
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_clear_credentials_nonexistent() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let cleared = clear_credentials().unwrap();
         assert!(!cleared);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_ensure_config_dir() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let config_dir = temp_dir.path().join(".config/tokscale");
         assert!(!config_dir.exists());
@@ -890,19 +936,13 @@ mod tests {
             let permissions = metadata.permissions();
             assert_eq!(permissions.mode() & 0o777, 0o700);
         }
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
     #[serial]
     fn test_save_and_load_roundtrip() {
         let temp_dir = TempDir::new().unwrap();
-        unsafe {
-            env::set_var("HOME", temp_dir.path());
-        }
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
 
         let original = Credentials {
             token: "roundtrip_token".to_string(),
@@ -918,10 +958,6 @@ mod tests {
         assert_eq!(loaded.username, original.username);
         assert_eq!(loaded.avatar_url, original.avatar_url);
         assert_eq!(loaded.created_at, original.created_at);
-
-        unsafe {
-            env::remove_var("HOME");
-        }
     }
 
     #[test]
@@ -997,5 +1033,46 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(parsed["token"], r#"tok"with"quotes"#);
         assert_eq!(parsed["username"], "bob");
+    }
+
+    #[test]
+    #[serial]
+    fn sync_stored_credentials_updates_matching_token_username() {
+        let temp_dir = TempDir::new().unwrap();
+        let _home = TestEnvGuard::set("HOME", temp_dir.path());
+
+        save_credentials(&Credentials {
+            token: "tt_account_token".to_string(),
+            username: "Jackson57279".to_string(),
+            avatar_url: Some("https://avatars.githubusercontent.com/u/181460144?v=4".to_string()),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        // Mismatched token must not overwrite saved credentials.
+        assert!(!sync_stored_credentials_profile(
+            "tt_other_token",
+            "SomeoneElse",
+            None
+        ));
+        assert_eq!(load_credentials().unwrap().username, "Jackson57279");
+
+        // Matching token updates username in place and preserves created_at/avatar.
+        assert!(sync_stored_credentials_profile(
+            "tt_account_token",
+            "Freakyskittle",
+            None
+        ));
+        let updated = load_credentials().unwrap();
+        assert_eq!(updated.username, "Freakyskittle");
+        assert_eq!(updated.token, "tt_account_token");
+        assert_eq!(updated.created_at, "2026-01-01T00:00:00Z");
+
+        // Idempotent when already synced.
+        assert!(!sync_stored_credentials_profile(
+            "tt_account_token",
+            "Freakyskittle",
+            None
+        ));
     }
 }

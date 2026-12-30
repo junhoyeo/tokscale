@@ -136,7 +136,6 @@ pub enum MessageKey {
 
     // Empty state messages
     EmptyNoUsageData,
-    EmptyNoModelDetailsDay,
     EmptyNoModelTrendData,
 
     // Footer counts & labels
@@ -210,6 +209,8 @@ pub enum MessageKey {
 
     // Dialog: Session Details
     HelpSessionDetails,
+    HelpSearch,
+    ProjectSearchPlaceholder,
     SessionDetailDialogTitle,
     SessionDetailDialogHint,
     SessionDetailId,
@@ -230,6 +231,7 @@ pub enum MessageKey {
     StatusSubagentRollupOff,
 
     ColCacheHit,
+    ColCachePercent,
 
     // Block & Panel Titles
     TitleDailyUsage,
@@ -242,8 +244,6 @@ pub enum MessageKey {
     TitleSelectedAccount,
     TitleContributionGraph,
     TitleDayBreakdown,
-    TitleDailyDetail,
-    TitleDailyDetailPrefix,
     TitleModelTrendPrefix,
     TitleDailyBreakdown,
     TitleDailyBreakdownPrefix,
@@ -260,6 +260,7 @@ pub enum MessageKey {
     EmptyNoMinutelyData,
     EmptyNoSessionData,
     EmptyNoProjectData,
+    EmptyNoMatchingProjects,
     EmptyNoDataAvailable,
     EmptyNoDataForDay,
     EmptyNoBreakdownAvailable,
@@ -290,6 +291,12 @@ pub enum MessageKey {
     StatsActiveShort,
     StatsPeakHour,
     StatsPeakHourShort,
+    StatsMetric,
+    StatsHarness,
+    StatsAll,
+    StatsCacheHitRate,
+    StatsPeriodCacheHitRate,
+    StatsObservedRange,
     StatsLess,
     StatsMore,
 
@@ -336,7 +343,6 @@ pub enum MessageKey {
     // Usage status
     StatusSyncingUsage,
     StatusCodexLogin,
-    StatusNoData,
     StatusNotLoaded,
     StatusSavedSingular,
     StatusSavedPlural,
@@ -381,6 +387,7 @@ pub enum MessageKey {
     UsageEmptyNoData,
     UsageEmptyNotLoadedTitle,
     UsageEmptyNotLoadedHint,
+    UsageEmptyRefreshHint,
     UsageFetchFailed,
     UsageEmptyNoSubscriptionData,
     UsageNoAttentionNeeded,
@@ -538,6 +545,22 @@ pub fn format_count(lang: TuiLanguage, n: usize, key: MessageKey) -> String {
     }
 }
 
+pub fn format_filtered_count(
+    lang: TuiLanguage,
+    filtered: usize,
+    total: usize,
+    key: MessageKey,
+) -> String {
+    match lang {
+        TuiLanguage::Ko | TuiLanguage::Ja | TuiLanguage::ZhCn => {
+            format!(" ({}/{}{})", filtered, total, tr(lang, key))
+        }
+        TuiLanguage::En | TuiLanguage::Fr => {
+            format!(" ({}/{} {})", filtered, total, tr(lang, key))
+        }
+    }
+}
+
 const fn tr_en(key: MessageKey) -> &'static str {
     match key {
         MessageKey::TabOverview => "Overview",
@@ -606,9 +629,6 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::EmptyNoUsageData => {
             "No usage data found. Press 'r' to refresh, 's' for sources, 'g' for grouping."
         }
-        MessageKey::EmptyNoModelDetailsDay => {
-            "No model details found for this day. Press Esc to go back."
-        }
         MessageKey::EmptyNoModelTrendData => "No daily data for this model yet. Press Esc to go back.",
 
         MessageKey::FooterTokens => " tokens",
@@ -675,8 +695,10 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::ConfirmNo => "No",
 
         MessageKey::HelpSessionDetails => "[enter/i:details]",
+        MessageKey::HelpSearch => "[/:search]",
+        MessageKey::ProjectSearchPlaceholder => "Type to filter (label or path)...",
         MessageKey::SessionDetailDialogTitle => " Session Details ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i close {separator} {vertical}/j/k scroll",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i close {separator} {vertical}/j/k scroll {separator} % cache metric",
         MessageKey::SessionDetailId => "Session ID",
         MessageKey::SessionDetailTitle => "Title",
         MessageKey::SessionDetailDirectory => "Directory",
@@ -694,6 +716,7 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::StatusSubagentRollupOff => "Subagent sessions shown separately",
 
         MessageKey::ColCacheHit => "Cache✕",
+        MessageKey::ColCachePercent => "Cache%",
 
         MessageKey::TitleDailyUsage => " Daily Usage ",
         MessageKey::TitleMonthlyUsage => " Monthly Usage ",
@@ -705,8 +728,6 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::TitleSelectedAccount => " Selected Account ",
         MessageKey::TitleContributionGraph => " Contribution Graph (52 weeks) ",
         MessageKey::TitleDayBreakdown => " Day Breakdown (ESC to close) ",
-        MessageKey::TitleDailyDetail => " Daily Detail ",
-        MessageKey::TitleDailyDetailPrefix => " Daily Detail: ",
         MessageKey::TitleModelTrendPrefix => " Daily Trend: ",
         MessageKey::TitleDailyBreakdown => " Daily Breakdown ",
         MessageKey::TitleDailyBreakdownPrefix => " Daily Breakdown: ",
@@ -721,6 +742,7 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::EmptyNoMinutelyData => "No minutely usage data found. Press 'r' to refresh.",
         MessageKey::EmptyNoSessionData => "No session usage data found. Press 'r' to refresh.",
         MessageKey::EmptyNoProjectData => "No project usage data found. Press 'r' to refresh.",
+        MessageKey::EmptyNoMatchingProjects => "No matching projects. Press Esc to clear search.",
         MessageKey::EmptyNoDataAvailable => "No data available",
         MessageKey::EmptyNoDataForDay => "No data for this day",
         MessageKey::EmptyNoBreakdownAvailable => "No detailed breakdown available",
@@ -749,6 +771,12 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::StatsActiveShort => "Active:",
         MessageKey::StatsPeakHour => "Peak hour:",
         MessageKey::StatsPeakHourShort => "Peak:",
+        MessageKey::StatsMetric => "Metric",
+        MessageKey::StatsHarness => "Harness",
+        MessageKey::StatsAll => "All",
+        MessageKey::StatsCacheHitRate => "Cache hit rate",
+        MessageKey::StatsPeriodCacheHitRate => "Period cache hit rate",
+        MessageKey::StatsObservedRange => "Observed",
         MessageKey::StatsLess => "Less",
         MessageKey::StatsMore => "More",
 
@@ -790,7 +818,6 @@ const fn tr_en(key: MessageKey) -> &'static str {
 
         MessageKey::StatusSyncingUsage => "Syncing usage",
         MessageKey::StatusCodexLogin => "Codex login",
-        MessageKey::StatusNoData => "No data",
         MessageKey::StatusNotLoaded => "Not loaded",
         MessageKey::StatusSavedSingular => "saved",
         MessageKey::StatusSavedPlural => "saved",
@@ -832,6 +859,7 @@ const fn tr_en(key: MessageKey) -> &'static str {
         MessageKey::UsageEmptyNoData => "No usage data",
         MessageKey::UsageEmptyNotLoadedTitle => "No subscription data loaded",
         MessageKey::UsageEmptyNotLoadedHint => "Use Refresh to sync provider usage, or Add Codex to save another account.",
+        MessageKey::UsageEmptyRefreshHint => "Press r to refresh",
         MessageKey::UsageFetchFailed => "Usage fetch failed",
         MessageKey::UsageEmptyNoSubscriptionData => "No subscription data available",
         MessageKey::UsageNoAttentionNeeded => "No accounts need attention",
@@ -1031,9 +1059,6 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoUsageData => {
             "사용량 데이터를 찾을 수 없습니다. 'r': 새로고침, 's': 소스, 'g': 그룹화."
         }
-        MessageKey::EmptyNoModelDetailsDay => {
-            "이 날짜의 모델 상세 내역이 없습니다. Esc를 눌러 돌아가기."
-        }
         MessageKey::EmptyNoModelTrendData => "이 모델의 일별 데이터가 아직 없습니다. Esc를 눌러 돌아가기.",
 
         MessageKey::FooterTokens => " 토큰",
@@ -1098,8 +1123,10 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::ConfirmNo => "아니오",
 
         MessageKey::HelpSessionDetails => "[enter/i:상세]",
+        MessageKey::HelpSearch => "[/:검색]",
+        MessageKey::ProjectSearchPlaceholder => "필터링할 라벨 또는 경로 입력...",
         MessageKey::SessionDetailDialogTitle => " 세션 상세 ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 닫기 {separator} {vertical}/j/k 스크롤",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 닫기 {separator} {vertical}/j/k 스크롤 {separator} % 캐시 지표",
         MessageKey::SessionDetailId => "세션 ID",
         MessageKey::SessionDetailTitle => "제목",
         MessageKey::SessionDetailDirectory => "디렉터리",
@@ -1117,6 +1144,7 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatusSubagentRollupOff => "서브에이전트 세션을 개별 표시",
 
         MessageKey::ColCacheHit => "캐시✕",
+        MessageKey::ColCachePercent => "캐시%",
 
         MessageKey::TitleDailyUsage => " 일별 사용량 ",
         MessageKey::TitleMonthlyUsage => " 월별 사용량 ",
@@ -1128,8 +1156,6 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::TitleSelectedAccount => " 선택된 계정 ",
         MessageKey::TitleContributionGraph => " 기여도 그래프 (52주) ",
         MessageKey::TitleDayBreakdown => " 일별 상세 (ESC: 닫기) ",
-        MessageKey::TitleDailyDetail => " 일별 상세 ",
-        MessageKey::TitleDailyDetailPrefix => " 일별 상세: ",
         MessageKey::TitleModelTrendPrefix => " 일별 추이: ",
         MessageKey::TitleDailyBreakdown => " 일별 내역 ",
         MessageKey::TitleDailyBreakdownPrefix => " 일별 내역: ",
@@ -1144,6 +1170,7 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoMinutelyData => "분별 사용량 데이터가 없습니다. 'r'을 눌러 새로고침하세요.",
         MessageKey::EmptyNoSessionData => "세션 사용량 데이터가 없습니다. 'r'을 눌러 새로고침하세요.",
         MessageKey::EmptyNoProjectData => "프로젝트 사용량 데이터가 없습니다. 'r'을 눌러 새로고침하세요.",
+        MessageKey::EmptyNoMatchingProjects => "일치하는 프로젝트가 없습니다. Esc를 눌러 검색을 지우세요.",
         MessageKey::EmptyNoDataAvailable => "데이터가 없습니다",
         MessageKey::EmptyNoDataForDay => "이 날의 데이터가 없습니다",
         MessageKey::EmptyNoBreakdownAvailable => "상세 내역이 없습니다",
@@ -1172,6 +1199,12 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatsActiveShort => "활동:",
         MessageKey::StatsPeakHour => "피크 시간:",
         MessageKey::StatsPeakHourShort => "피크:",
+        MessageKey::StatsMetric => "지표",
+        MessageKey::StatsHarness => "하네스",
+        MessageKey::StatsAll => "전체",
+        MessageKey::StatsCacheHitRate => "캐시 적중률",
+        MessageKey::StatsPeriodCacheHitRate => "기간 캐시 적중률",
+        MessageKey::StatsObservedRange => "관측 범위",
         MessageKey::StatsLess => "적음",
         MessageKey::StatsMore => "많음",
 
@@ -1213,7 +1246,6 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::StatusSyncingUsage => "사용량 동기화 중",
         MessageKey::StatusCodexLogin => "Codex 로그인",
-        MessageKey::StatusNoData => "데이터 없음",
         MessageKey::StatusNotLoaded => "로드되지 않음",
         MessageKey::StatusSavedSingular => "저장됨",
         MessageKey::StatusSavedPlural => "저장됨",
@@ -1259,6 +1291,7 @@ const fn tr_ko(key: MessageKey) -> Option<&'static str> {
         MessageKey::UsageEmptyNoData => "사용량 데이터 없음",
         MessageKey::UsageEmptyNotLoadedTitle => "구독 데이터가 로드되지 않음",
         MessageKey::UsageEmptyNotLoadedHint => "새로고침으로 공급자 사용량을 동기화하거나, Codex 추가로 다른 계정을 저장하세요.",
+        MessageKey::UsageEmptyRefreshHint => "r을 눌러 새로고침",
         MessageKey::UsageFetchFailed => "사용량 조회 실패",
         MessageKey::UsageEmptyNoSubscriptionData => "사용 가능한 구독 데이터가 없습니다",
         MessageKey::UsageNoAttentionNeeded => "주의가 필요한 계정이 없습니다",
@@ -1463,7 +1496,6 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoUsageData => {
             "使用量データが見つかりません。'r': 再読み込み, 's': ソース, 'g': グループ化。"
         }
-        MessageKey::EmptyNoModelDetailsDay => "この日のモデル詳細がありません。Escで戻る。",
         MessageKey::EmptyNoModelTrendData => "このモデルの日別データはまだありません。Escで戻る。",
 
         MessageKey::FooterTokens => " トークン",
@@ -1528,8 +1560,10 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::ConfirmNo => "いいえ",
 
         MessageKey::HelpSessionDetails => "[enter/i:詳細]",
+        MessageKey::HelpSearch => "[/:検索]",
+        MessageKey::ProjectSearchPlaceholder => "ラベルまたはパスで絞り込み...",
         MessageKey::SessionDetailDialogTitle => " セッション詳細 ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 閉じる {separator} {vertical}/j/k スクロール",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 閉じる {separator} {vertical}/j/k スクロール {separator} % キャッシュ指標",
         MessageKey::SessionDetailId => "セッションID",
         MessageKey::SessionDetailTitle => "タイトル",
         MessageKey::SessionDetailDirectory => "ディレクトリ",
@@ -1546,7 +1580,8 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatusSubagentRollupOn => "サブエージェントセッションを親にロールアップ",
         MessageKey::StatusSubagentRollupOff => "サブエージェントセッションを個別表示",
 
-        MessageKey::ColCacheHit => "Hit率",
+        MessageKey::ColCacheHit => "倍率",
+        MessageKey::ColCachePercent => "Hit率",
 
         MessageKey::TitleDailyUsage => " 日別使用量 ",
         MessageKey::TitleMonthlyUsage => " 月別使用量 ",
@@ -1558,8 +1593,6 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::TitleSelectedAccount => " 選択されたアカウント ",
         MessageKey::TitleContributionGraph => " コントリビューショングラフ (52週) ",
         MessageKey::TitleDayBreakdown => " 日別内訳 (ESCで閉じる) ",
-        MessageKey::TitleDailyDetail => " 日別詳細 ",
-        MessageKey::TitleDailyDetailPrefix => " 日別詳細: ",
         MessageKey::TitleModelTrendPrefix => " 日別推移: ",
         MessageKey::TitleDailyBreakdown => " 日別内訳 ",
         MessageKey::TitleDailyBreakdownPrefix => " 日別内訳: ",
@@ -1574,6 +1607,7 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoMinutelyData => "分単位の使用量データが見つかりません。'r'キーで更新してください。",
         MessageKey::EmptyNoSessionData => "セッション使用量データが見つかりません。'r'キーで更新してください。",
         MessageKey::EmptyNoProjectData => "プロジェクト使用量データが見つかりません。'r'キーで更新してください。",
+        MessageKey::EmptyNoMatchingProjects => "一致するプロジェクトがありません。Escキーで検索をクリアしてください。",
         MessageKey::EmptyNoDataAvailable => "利用可能なデータがありません",
         MessageKey::EmptyNoDataForDay => "この日のデータはありません",
         MessageKey::EmptyNoBreakdownAvailable => "詳細な内訳はありません",
@@ -1602,6 +1636,12 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatsActiveShort => "アクティブ:",
         MessageKey::StatsPeakHour => "ピーク時間:",
         MessageKey::StatsPeakHourShort => "ピーク:",
+        MessageKey::StatsMetric => "指標",
+        MessageKey::StatsHarness => "ハーネス",
+        MessageKey::StatsAll => "すべて",
+        MessageKey::StatsCacheHitRate => "キャッシュヒット率",
+        MessageKey::StatsPeriodCacheHitRate => "期間のキャッシュヒット率",
+        MessageKey::StatsObservedRange => "観測範囲",
         MessageKey::StatsLess => "少",
         MessageKey::StatsMore => "多",
 
@@ -1643,7 +1683,6 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::StatusSyncingUsage => "使用状況を同期中",
         MessageKey::StatusCodexLogin => "Codex ログイン",
-        MessageKey::StatusNoData => "データなし",
         MessageKey::StatusNotLoaded => "未ロード",
         MessageKey::StatusSavedSingular => "件保存済み",
         MessageKey::StatusSavedPlural => "件保存済み",
@@ -1686,6 +1725,7 @@ const fn tr_ja(key: MessageKey) -> Option<&'static str> {
         MessageKey::UsageEmptyNoData => "使用量データなし",
         MessageKey::UsageEmptyNotLoadedTitle => "サブスクリプションデータ未ロード",
         MessageKey::UsageEmptyNotLoadedHint => "更新でプロバイダーの使用量を同期するか、Codex 追加で別のアカウントを保存してください。",
+        MessageKey::UsageEmptyRefreshHint => "r キーで更新",
         MessageKey::UsageFetchFailed => "使用量の取得に失敗しました",
         MessageKey::UsageEmptyNoSubscriptionData => "利用できるサブスクリプションデータがありません",
         MessageKey::UsageNoAttentionNeeded => "注意が必要なアカウントはありません",
@@ -1884,7 +1924,6 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::OverviewTotal => "总计: ",
 
         MessageKey::EmptyNoUsageData => "未找到使用量数据。按 'r' 刷新，'s' 查看来源，'g' 分组。",
-        MessageKey::EmptyNoModelDetailsDay => "当天未找到模型详细信息。按 Esc 返回。",
         MessageKey::EmptyNoModelTrendData => "该模型暂无每日数据。按 Esc 返回。",
 
         MessageKey::FooterTokens => " Token",
@@ -1949,8 +1988,10 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::ConfirmNo => "否",
 
         MessageKey::HelpSessionDetails => "[enter/i:详情]",
+        MessageKey::HelpSearch => "[/:搜索]",
+        MessageKey::ProjectSearchPlaceholder => "输入标签或路径过滤...",
         MessageKey::SessionDetailDialogTitle => " 会话详情 ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 关闭 {separator} {vertical}/j/k 滚动",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i 关闭 {separator} {vertical}/j/k 滚动 {separator} % 缓存指标",
         MessageKey::SessionDetailId => "会话 ID",
         MessageKey::SessionDetailTitle => "标题",
         MessageKey::SessionDetailDirectory => "目录",
@@ -1968,6 +2009,7 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatusSubagentRollupOff => "子代理会话单独显示",
 
         MessageKey::ColCacheHit => "缓存✕",
+        MessageKey::ColCachePercent => "缓存%",
 
         MessageKey::TitleDailyUsage => " 每日用量 ",
         MessageKey::TitleMonthlyUsage => " 每月用量 ",
@@ -1979,8 +2021,6 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::TitleSelectedAccount => " 所选账户 ",
         MessageKey::TitleContributionGraph => " 贡献图 (52周) ",
         MessageKey::TitleDayBreakdown => " 每日明细 (ESC关闭) ",
-        MessageKey::TitleDailyDetail => " 每日详情 ",
-        MessageKey::TitleDailyDetailPrefix => " 每日详情: ",
         MessageKey::TitleModelTrendPrefix => " 每日趋势: ",
         MessageKey::TitleDailyBreakdown => " 每日明细 ",
         MessageKey::TitleDailyBreakdownPrefix => " 每日明细: ",
@@ -1995,6 +2035,7 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoMinutelyData => "未找到每分钟用量数据。按 'r' 刷新。",
         MessageKey::EmptyNoSessionData => "未找到会话用量数据。按 'r' 刷新。",
         MessageKey::EmptyNoProjectData => "未找到项目用量数据。按 'r' 刷新。",
+        MessageKey::EmptyNoMatchingProjects => "未找到匹配的项目。按 Esc 清除搜索。",
         MessageKey::EmptyNoDataAvailable => "无可用数据",
         MessageKey::EmptyNoDataForDay => "该日无数据",
         MessageKey::EmptyNoBreakdownAvailable => "无可用详细明细",
@@ -2023,6 +2064,12 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatsActiveShort => "活跃:",
         MessageKey::StatsPeakHour => "高峰时段:",
         MessageKey::StatsPeakHourShort => "高峰:",
+        MessageKey::StatsMetric => "指标",
+        MessageKey::StatsHarness => "来源",
+        MessageKey::StatsAll => "全部",
+        MessageKey::StatsCacheHitRate => "缓存命中率",
+        MessageKey::StatsPeriodCacheHitRate => "期间缓存命中率",
+        MessageKey::StatsObservedRange => "观测范围",
         MessageKey::StatsLess => "少",
         MessageKey::StatsMore => "多",
 
@@ -2064,7 +2111,6 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::StatusSyncingUsage => "正在同步用量",
         MessageKey::StatusCodexLogin => "Codex 登录",
-        MessageKey::StatusNoData => "无数据",
         MessageKey::StatusNotLoaded => "未加载",
         MessageKey::StatusSavedSingular => "个已保存",
         MessageKey::StatusSavedPlural => "个已保存",
@@ -2105,7 +2151,8 @@ const fn tr_zh_cn(key: MessageKey) -> Option<&'static str> {
         // Usage: empty and failure states
         MessageKey::UsageEmptyNoData => "无用量数据",
         MessageKey::UsageEmptyNotLoadedTitle => "尚未加载订阅数据",
-        MessageKey::UsageEmptyNotLoadedHint => "用“刷新”同步提供商用量，或用“添加 Codex”保存其他账户。",
+        MessageKey::UsageEmptyNotLoadedHint => "用刷新同步提供商用量，或用添加 Codex 保存其他账户。",
+        MessageKey::UsageEmptyRefreshHint => "按 r 刷新",
         MessageKey::UsageFetchFailed => "用量获取失败",
         MessageKey::UsageEmptyNoSubscriptionData => "没有可用的订阅数据",
         MessageKey::UsageNoAttentionNeeded => "没有需要注意的账户",
@@ -2295,9 +2342,6 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoUsageData => {
             "Aucune donnée d'utilisation. Appuyez sur 'r' pour rafraîchir, 's' pour sources, 'g' pour grouper."
         }
-        MessageKey::EmptyNoModelDetailsDay => {
-            "Aucun détail de modèle pour ce jour. Appuyez sur Échap pour revenir."
-        }
         MessageKey::EmptyNoModelTrendData => "Pas encore de données quotidiennes pour ce modèle. Appuyez sur Échap pour revenir.",
 
         MessageKey::FooterTokens => " jetons",
@@ -2362,8 +2406,10 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::ConfirmNo => "Non",
 
         MessageKey::HelpSessionDetails => "[enter/i:détails]",
+        MessageKey::HelpSearch => "[/:chercher]",
+        MessageKey::ProjectSearchPlaceholder => "Filtrer (libellé ou chemin)...",
         MessageKey::SessionDetailDialogTitle => " Détails de la session ",
-        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i fermer {separator} {vertical}/j/k défiler",
+        MessageKey::SessionDetailDialogHint => "Esc/q/Enter/i fermer {separator} {vertical}/j/k défiler {separator} % métrique de cache",
         MessageKey::SessionDetailId => "ID de session",
         MessageKey::SessionDetailTitle => "Titre",
         MessageKey::SessionDetailDirectory => "Répertoire",
@@ -2381,6 +2427,7 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatusSubagentRollupOff => "Sessions de sous-agents affichées séparément",
 
         MessageKey::ColCacheHit => "Cache✕",
+        MessageKey::ColCachePercent => "Cache%",
 
         MessageKey::TitleDailyUsage => " Utilisation quotidienne ",
         MessageKey::TitleMonthlyUsage => " Utilisation mensuelle ",
@@ -2392,8 +2439,6 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::TitleSelectedAccount => " Compte sélectionné ",
         MessageKey::TitleContributionGraph => " Graphique de contribution (52 semaines) ",
         MessageKey::TitleDayBreakdown => " Détail du jour (Échap pour fermer) ",
-        MessageKey::TitleDailyDetail => " Détail quotidien ",
-        MessageKey::TitleDailyDetailPrefix => " Détail quotidien : ",
         MessageKey::TitleModelTrendPrefix => " Tendance quotidienne : ",
         MessageKey::TitleDailyBreakdown => " Détail quotidien ",
         MessageKey::TitleDailyBreakdownPrefix => " Détail quotidien : ",
@@ -2408,6 +2453,7 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::EmptyNoMinutelyData => "Aucune donnée minute trouvée. Appuyez sur 'r' pour actualiser.",
         MessageKey::EmptyNoSessionData => "Aucune donnée d'utilisation de session trouvée. Appuyez sur 'r' pour actualiser.",
         MessageKey::EmptyNoProjectData => "Aucune donnée d'utilisation de projet trouvée. Appuyez sur 'r' pour actualiser.",
+        MessageKey::EmptyNoMatchingProjects => "Aucun projet correspondant. Appuyez sur Échap pour effacer.",
         MessageKey::EmptyNoDataAvailable => "Aucune donnée disponible",
         MessageKey::EmptyNoDataForDay => "Aucune donnée pour ce jour",
         MessageKey::EmptyNoBreakdownAvailable => "Aucun détail disponible",
@@ -2436,6 +2482,12 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::StatsActiveShort => "Actif :",
         MessageKey::StatsPeakHour => "Pic :",
         MessageKey::StatsPeakHourShort => "Pic :",
+        MessageKey::StatsMetric => "Indicateur",
+        MessageKey::StatsHarness => "Client",
+        MessageKey::StatsAll => "Tous",
+        MessageKey::StatsCacheHitRate => "Taux de réussite du cache",
+        MessageKey::StatsPeriodCacheHitRate => "Taux de cache sur la période",
+        MessageKey::StatsObservedRange => "Observé",
         MessageKey::StatsLess => "Moins",
         MessageKey::StatsMore => "Plus",
 
@@ -2477,7 +2529,6 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
 
         MessageKey::StatusSyncingUsage => "Synchronisation de l'utilisation",
         MessageKey::StatusCodexLogin => "Connexion Codex",
-        MessageKey::StatusNoData => "Aucune donnée",
         MessageKey::StatusNotLoaded => "Non chargé",
         MessageKey::StatusSavedSingular => "enregistré",
         MessageKey::StatusSavedPlural => "enregistrés",
@@ -2522,6 +2573,7 @@ const fn tr_fr(key: MessageKey) -> Option<&'static str> {
         MessageKey::UsageEmptyNoData => "Aucune donnée",
         MessageKey::UsageEmptyNotLoadedTitle => "Aucune donnée d'abonnement chargée",
         MessageKey::UsageEmptyNotLoadedHint => "Utilisez Actualiser pour synchroniser l'utilisation, ou Ajouter Codex pour enregistrer un autre compte.",
+        MessageKey::UsageEmptyRefreshHint => "Appuyez sur r pour actualiser",
         MessageKey::UsageFetchFailed => "Échec de récupération de l'utilisation",
         MessageKey::UsageEmptyNoSubscriptionData => "Aucune donnée d'abonnement disponible",
         MessageKey::UsageNoAttentionNeeded => "Aucun compte ne nécessite d'attention",
@@ -2879,7 +2931,6 @@ mod tests {
             MessageKey::OverviewModelsByCost,
             MessageKey::OverviewTotal,
             MessageKey::EmptyNoUsageData,
-            MessageKey::EmptyNoModelDetailsDay,
             MessageKey::EmptyNoModelTrendData,
             MessageKey::FooterTokens,
             MessageKey::FooterUndated,
@@ -2935,6 +2986,8 @@ mod tests {
             MessageKey::ConfirmYes,
             MessageKey::ConfirmNo,
             MessageKey::HelpSessionDetails,
+            MessageKey::HelpSearch,
+            MessageKey::ProjectSearchPlaceholder,
             MessageKey::SessionDetailDialogTitle,
             MessageKey::SessionDetailDialogHint,
             MessageKey::SessionDetailId,
@@ -2952,6 +3005,7 @@ mod tests {
             MessageKey::StatusSubagentRollupOn,
             MessageKey::StatusSubagentRollupOff,
             MessageKey::ColCacheHit,
+            MessageKey::ColCachePercent,
             MessageKey::TitleDailyUsage,
             MessageKey::TitleMonthlyUsage,
             MessageKey::TitleHourlyUsage,
@@ -2962,8 +3016,6 @@ mod tests {
             MessageKey::TitleSelectedAccount,
             MessageKey::TitleContributionGraph,
             MessageKey::TitleDayBreakdown,
-            MessageKey::TitleDailyDetail,
-            MessageKey::TitleDailyDetailPrefix,
             MessageKey::TitleModelTrendPrefix,
             MessageKey::TitleDailyBreakdown,
             MessageKey::TitleDailyBreakdownPrefix,
@@ -2976,6 +3028,7 @@ mod tests {
             MessageKey::EmptyNoMinutelyData,
             MessageKey::EmptyNoSessionData,
             MessageKey::EmptyNoProjectData,
+            MessageKey::EmptyNoMatchingProjects,
             MessageKey::EmptyNoDataAvailable,
             MessageKey::EmptyNoDataForDay,
             MessageKey::EmptyNoBreakdownAvailable,
@@ -3002,6 +3055,12 @@ mod tests {
             MessageKey::StatsActiveShort,
             MessageKey::StatsPeakHour,
             MessageKey::StatsPeakHourShort,
+            MessageKey::StatsMetric,
+            MessageKey::StatsHarness,
+            MessageKey::StatsAll,
+            MessageKey::StatsCacheHitRate,
+            MessageKey::StatsPeriodCacheHitRate,
+            MessageKey::StatsObservedRange,
             MessageKey::StatsLess,
             MessageKey::StatsMore,
             MessageKey::DialogCurrentLabel,
@@ -3038,7 +3097,6 @@ mod tests {
             MessageKey::StatusLanguageSaveFailed,
             MessageKey::StatusSyncingUsage,
             MessageKey::StatusCodexLogin,
-            MessageKey::StatusNoData,
             MessageKey::StatusNotLoaded,
             MessageKey::StatusSavedSingular,
             MessageKey::StatusSavedPlural,
@@ -3074,6 +3132,7 @@ mod tests {
             MessageKey::UsageEmptyNoData,
             MessageKey::UsageEmptyNotLoadedTitle,
             MessageKey::UsageEmptyNotLoadedHint,
+            MessageKey::UsageEmptyRefreshHint,
             MessageKey::UsageFetchFailed,
             MessageKey::UsageEmptyNoSubscriptionData,
             MessageKey::UsageNoAttentionNeeded,

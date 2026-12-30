@@ -1,4 +1,4 @@
-use super::{cache, describe_error, fetch};
+use super::{cache, fetch};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -372,6 +372,44 @@ impl ModelPricing {
 
 pub type PricingDataset = HashMap<String, ModelPricing>;
 
+// Alias metadata belongs to the upstream catalog format. Cached rows retain
+// the same ModelPricing format used by the other pricing sources.
+#[derive(Deserialize)]
+struct CatalogRow {
+    #[serde(default)]
+    alias_of: serde_json::Value,
+    #[serde(flatten)]
+    pricing: ModelPricing,
+}
+
+fn parse_catalog(body: &[u8]) -> serde_json::Result<PricingDataset> {
+    let rows = serde_json::from_slice::<HashMap<String, CatalogRow>>(body)?;
+    Ok(rows
+        .iter()
+        .filter_map(|(key, row)| {
+            if row.pricing.has_any_usable_base_rate() {
+                return Some((key.clone(), row.pricing.clone()));
+            }
+
+            let target_key = row.alias_of.as_str()?;
+            fn namespace(key: &str) -> Option<&str> {
+                key.split_once('/').map(|(provider, _)| provider)
+            }
+            // Copy rates only from a directly priced row in the same provider
+            // namespace. The lookup will use the alias key to verify provider
+            // identity, so accepting another provider here could misattribute rates.
+            if namespace(key) != namespace(target_key) {
+                return None;
+            }
+            let target = rows.get(target_key)?;
+            target
+                .pricing
+                .has_any_usable_base_rate()
+                .then(|| (key.clone(), target.pricing.clone()))
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod pricing_row_tests {
     use super::ModelPricing;
@@ -695,22 +733,19 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
     }
 
     let client = fetch::pricing_client()?;
-    let response = fetch::get_with_retry(&client, url, "LiteLLM").await?;
-    let mut data = response
-        .json::<PricingDataset>()
-        .await
-        .map_err(|error| describe_error(&error))?;
-    data.retain(|_, pricing| pricing.has_any_usable_base_rate());
+    let body = fetch::get_with_retry(&client, url, "LiteLLM").await?;
+    let data =
+        parse_catalog(&body).map_err(|error| format!("LiteLLM JSON parse failed: {error}"))?;
     if data.is_empty() {
         return Err("LiteLLM returned no usable pricing rows".to_string());
     }
     if use_disk_cache {
         if let Err(e) = cache::save_cache(CACHE_FILENAME, &data) {
-            eprintln!(
+            crate::tui_signal::emit_or_defer_stderr(format!(
                 "[tokscale] Warning: Failed to cache LiteLLM pricing at {}: {}",
                 cache::get_cache_path(CACHE_FILENAME).display(),
                 e
-            );
+            ));
         }
     }
     Ok(data)
@@ -718,6 +753,7 @@ async fn fetch_inner(url: &str, use_disk_cache: bool) -> Result<PricingDataset, 
 
 #[cfg(test)]
 mod tests {
+    use super::super::describe_error;
     use super::*;
     use crate::paths::test_env::EnvGuard;
     use serial_test::serial;
@@ -748,6 +784,70 @@ mod tests {
         });
 
         url
+    }
+
+    #[tokio::test]
+    async fn helium_alias_resolves_to_litellm_with_antigravity_provider_hint() {
+        let url = pricing_server(
+            r#"{
+                "gemini/gemini-4-helium": {"alias_of": "gemini/gemini-helium"},
+                "gemini/gemini-helium": {
+                    "input_cost_per_token": 0.0000015,
+                    "output_cost_per_token": 0.0000075,
+                    "cache_read_input_token_cost": 0.000000075
+                }
+            }"#,
+        );
+        let litellm = fetch_inner(&url, false).await.unwrap();
+        let models_dev = HashMap::from([(
+            "nano-gpt/google/gemini-4-helium".to_string(),
+            ModelPricing {
+                input_cost_per_token: Some(0.00000175),
+                output_cost_per_token: Some(0.00000875),
+                cache_read_input_token_cost: Some(0.0000001),
+                ..Default::default()
+            },
+        )]);
+        let pricing = super::super::PricingService::new_with_custom_and_models_dev(
+            Default::default(),
+            litellm,
+            HashMap::new(),
+            models_dev,
+        );
+        let estimate = pricing.estimate_context(
+            &super::super::PricingContext::explicit("gemini-4-helium", Some("google")),
+            &crate::TokenBreakdown {
+                input: 1_000,
+                output: 100,
+                cache_read: 10_000,
+                ..Default::default()
+            },
+        );
+        assert!(estimate.coverage);
+        assert!((estimate.cost - 0.003).abs() < 1e-12);
+        let selected = estimate.selected.unwrap();
+        assert_eq!(selected.source, "LiteLLM");
+        assert_eq!(selected.matched_key, "gemini/gemini-4-helium");
+    }
+
+    #[test]
+    fn catalog_keeps_direct_rates_and_skips_unusable_aliases() {
+        let data = parse_catalog(
+            br#"{
+                "gemini/priced": {"input_cost_per_token": 0.0000015},
+                "gemini/explicit": {"alias_of": "gemini/priced", "input_cost_per_token": 0},
+                "gemini/missing": {"alias_of": "gemini/absent"},
+                "gemini/cycle-a": {"alias_of": "gemini/cycle-b"},
+                "gemini/cycle-b": {"alias_of": "gemini/cycle-a"},
+                "reseller/cross-provider": {"alias_of": "gemini/priced"},
+                "gemini/malformed": {"alias_of": 42}
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(data.len(), 2);
+        assert_eq!(data["gemini/priced"].input_cost_per_token, Some(0.0000015));
+        assert_eq!(data["gemini/explicit"].input_cost_per_token, Some(0.0));
     }
 
     fn malformed_pricing_server() -> String {

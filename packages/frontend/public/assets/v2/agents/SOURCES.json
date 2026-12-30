@@ -358,6 +358,14 @@
       "source": "https://github.com/lmstudio-ai.png",
       "readme_row": "LM Studio"
     },
+    "gh-vllm-project.webp": {
+      "clients": [
+        "vllm"
+      ],
+      "source": "https://github.com/vllm-project.png",
+      "readme_row": "vLLM",
+      "retrieved": "2026-12-02"
+    },
     "gh-unslothai.webp": {
       "clients": [
         "unsloth"
@@ -425,6 +433,22 @@
       "readme_row": "Raven",
       "retrieved": "2026-11-25",
       "note": "Rasterized the released SVG to PNG. See raven-LICENSE.txt."
+    },
+    "client-empryo.webp": {
+      "clients": [
+        "empryo"
+      ],
+      "source": ".github/assets/client-empryo.png",
+      "readme_row": "Empryo",
+      "retrieved": "2026-11-18"
+    },
+    "client-codeaf.webp": {
+      "clients": [
+        "codeaf"
+      ],
+      "source": ".github/assets/client-codeaf.png",
+      "readme_row": "Code AF",
+      "retrieved": "2026-12-29"
     }
   }
 }

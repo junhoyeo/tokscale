@@ -3,6 +3,7 @@
 import styled, { css } from "styled-components";
 import type { SupportedAgent } from "@/components/home/agents";
 import { Arrow, TextLink } from "@/components/home/primitives";
+import { displayType } from "@/components/ui/displayType";
 
 const ICON_COUNT = 4;
 /* Below this width the flow stacks and the arrows point down. */
@@ -10,7 +11,7 @@ const STACK = "980px";
 
 /**
  * How Tokscale works, drawn as a flow: your agents' logs and the tokscale CLI sit inside a
- * dotted "Your machine" boundary; only `tokscale submit` crosses it, with counts.
+ * dotted "Your machine" boundary; only `tokscale submit` crosses it, with usage and metadata.
  */
 export function FlowDiagram({ agents }: { agents: SupportedAgent[] }) {
   const shown = agents.slice(0, ICON_COUNT);
@@ -58,7 +59,7 @@ export function FlowDiagram({ agents }: { agents: SupportedAgent[] }) {
         <Connector aria-hidden="true" $strong />
         <CrossingLabel>
           <code>tokscale submit</code>
-          <span>sends counts, never content</span>
+          <span>sends usage and metadata</span>
         </CrossingLabel>
       </Crossing>
 
@@ -179,9 +180,8 @@ const StepNumber = styled.span`
 const StepTitle = styled.h3`
   margin: 0;
   color: var(--v2-text);
-  font-family: var(--v2-font-display);
-  font-size: 28px;
-  font-weight: 400;
+  font-size: 24px;
+  ${displayType}
   line-height: 1.15;
 `;
 

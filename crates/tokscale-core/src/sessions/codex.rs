@@ -12,7 +12,7 @@
 
 use super::utils::{
     extract_i64, extract_string, file_modified_timestamp_ms, is_zst_path, parse_timestamp_value,
-    session_id_from_path,
+    read_bounded_jsonl_line, session_id_from_path, BoundedJsonlRead,
 };
 use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::provider_identity::inferred_provider_from_model;
@@ -185,6 +185,49 @@ impl CodexTokenUsage {
     }
 }
 
+/// Presence is separate from arithmetic: a missing split contributes zero
+/// to accounting but is not an explicit zero when comparing response IDs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CodexUsageFields {
+    valid_for_attribution: bool,
+    cached: bool,
+    reasoning: bool,
+}
+
+impl CodexUsageFields {
+    fn from_usage(usage: &CodexTokenUsage) -> Self {
+        Self {
+            // Check raw counters before normalization clamps negatives to zero
+            // or chooses the larger of the two cache aliases.
+            valid_for_attribution: usage.input_tokens.is_some_and(|n| n >= 0)
+                && usage.output_tokens.is_some_and(|n| n >= 0)
+                && usage.cached_input_tokens.is_none_or(|n| n >= 0)
+                && usage.cache_read_input_tokens.is_none_or(|n| n >= 0)
+                && usage.reasoning_output_tokens.is_none_or(|n| n >= 0)
+                && usage
+                    .cached_input_tokens
+                    .zip(usage.cache_read_input_tokens)
+                    .is_none_or(|(a, b)| a == b),
+            cached: usage.cached_input_tokens.is_some() || usage.cache_read_input_tokens.is_some(),
+            reasoning: usage.reasoning_output_tokens.is_some(),
+        }
+    }
+
+    fn confirms(
+        self,
+        recorded: CodexTotals,
+        report: &CodexTokenUsage,
+        emitted: CodexTotals,
+    ) -> bool {
+        let fields = Self::from_usage(report);
+        self.valid_for_attribution
+            && fields.valid_for_attribution
+            && recorded.reports_same_response(emitted)
+            && (!self.cached || !fields.cached || recorded.cached == emitted.cached)
+            && (!self.reasoning || !fields.reasoning || recorded.reasoning == emitted.reasoning)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexTotals {
     input: i64,
@@ -349,6 +392,13 @@ pub(crate) struct CodexParseState {
     pub forked_child_replay_session_id: Option<String>,
     pub session_provider: Option<String>,
     pub session_agent: Option<String>,
+    /// Model/provider hints written by `tokscale headless codex` from explicit
+    /// command flags into the capture header. Lowest precedence in headless
+    /// fallback parsing: session/usage/event metadata always wins.
+    #[serde(skip)]
+    pub headless_hint_model: Option<String>,
+    #[serde(skip)]
+    pub headless_hint_provider: Option<String>,
     pub session_workspace_key: Option<String>,
     pub session_workspace_label: Option<String>,
     pub forked_child_waiting_for_turn_context: bool,
@@ -449,6 +499,10 @@ pub(crate) struct CodexParseState {
     /// keeps it across incremental re-parses.
     #[serde(default)]
     pub pending_usage_record: Option<CodexPendingUsageRecord>,
+    /// Only consulted while the corresponding record is pending. Keep
+    /// the record layout itself readable by the v19 cache migration.
+    #[serde(default)]
+    pub pending_usage_fields: CodexUsageFields,
     /// Usage of the latest records emitted on their own, at most
     /// [`SETTLED_USAGE_RECORD_LIMIT`], oldest first.
     ///
@@ -496,6 +550,17 @@ pub(crate) struct CodexPendingUsageRecord {
 }
 
 impl CodexPendingUsageRecord {
+    /// Parser 19 stored normalized totals. Only a positive input and output
+    /// prove both counters were present. Treat ambiguous zero splits as
+    /// explicit to avoid matching a conflicting nonzero token_count.
+    pub(crate) fn legacy_usage_fields(&self) -> CodexUsageFields {
+        CodexUsageFields {
+            valid_for_attribution: self.usage.input > 0 && self.usage.output > 0,
+            cached: true,
+            reasoning: true,
+        }
+    }
+
     /// Whether usage a token_count emits reports this record's response.
     fn reported_by(&self, emitted: CodexTotals) -> bool {
         self.usage.reports_same_response(emitted)
@@ -544,28 +609,48 @@ pub(crate) const OPENCLAW_CLIENT_ID: &str = "openclaw";
 pub(crate) const MAX_CODEX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_CODEX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Codex thread id from a rollout filename, `rollout-<timestamp>-<uuid>.jsonl`.
+/// Codex thread id from an ordinary rollout filename, `rollout-<timestamp>-<uuid>.jsonl`.
 ///
-/// Used where a rollout's ownership comes from its location rather than its
-/// `session_meta.originator`, so the parser did not already put the thread id
-/// on its messages. Returns `None` for any other spelling rather than guessing.
+/// Used for usage attribution when ownership comes from the rollout location.
 pub(crate) fn thread_id_from_rollout_path(path: &Path) -> Option<String> {
+    let candidate = rollout_filename_ids(path)?;
+    is_rollout_uuid(candidate).then(|| candidate.to_string())
+}
+
+/// Codex thread id for index coverage, including reverted threads whose
+/// filenames append `_<rollout-uuid>` after the stable thread UUID.
+pub(crate) fn index_thread_id_from_rollout_path(path: &Path) -> Option<String> {
+    let ids = rollout_filename_ids(path)?;
+    let thread_id = if let Some((thread_id, rollout_id)) = ids.split_once('_') {
+        if !is_rollout_uuid(rollout_id) {
+            return None;
+        }
+        thread_id
+    } else {
+        ids
+    };
+    is_rollout_uuid(thread_id).then(|| thread_id.to_string())
+}
+
+fn rollout_filename_ids(path: &Path) -> Option<&str> {
     let mut stem = path.file_stem()?.to_str()?;
     if is_zst_path(path) {
         stem = Path::new(stem).file_stem()?.to_str()?;
     }
     let stem = stem.strip_prefix("rollout-")?;
-    // `2026-08-30T10-00-00-` is 20 chars; everything after is the thread id.
-    let candidate = stem.get(20..)?;
-    let is_uuid = candidate.len() == 36
+    // `2026-08-30T10-00-00-` is 20 bytes; the IDs follow.
+    stem.get(20..)
+}
+
+fn is_rollout_uuid(candidate: &str) -> bool {
+    candidate.len() == 36
         && candidate
             .bytes()
             .enumerate()
             .all(|(index, byte)| match index {
                 8 | 13 | 18 | 23 => byte == b'-',
                 _ => byte.is_ascii_hexdigit(),
-            });
-    is_uuid.then(|| candidate.to_string())
+            })
 }
 
 /// True when a `session_meta.originator` identifies OpenClaw as the client
@@ -868,6 +953,11 @@ fn record_limit_for_path(_path: &Path) -> usize {
 }
 
 impl CodexParseState {
+    fn take_pending_usage_record(&mut self) -> Option<CodexPendingUsageRecord> {
+        self.pending_usage_fields = CodexUsageFields::default();
+        self.pending_usage_record.take()
+    }
+
     /// Consume the settled record `emitted` reports, if there is one; see
     /// [`CodexParseState::settled_usage_records`].
     fn take_settled_usage_record(&mut self, emitted: CodexTotals) -> bool {
@@ -966,99 +1056,6 @@ struct PendingCodexMessage {
     fallback_dedup: Option<CodexFallbackDedupIdentity>,
 }
 
-enum BoundedJsonlRead {
-    Eof,
-    Line(u64),
-    Oversized(u64),
-}
-
-/// Reads one JSONL record without allowing it to grow `line` beyond `max_bytes`.
-/// An oversized record is consumed through its newline in fixed-size BufRead chunks.
-fn read_bounded_jsonl_line<R: BufRead>(
-    reader: &mut R,
-    line: &mut String,
-    max_bytes: usize,
-) -> std::io::Result<BoundedJsonlRead> {
-    line.clear();
-    let mut consumed = 0_u64;
-    let mut oversized = false;
-    let mut utf8_tail = Vec::with_capacity(3);
-    loop {
-        let (take, has_newline) = {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                if !oversized && !utf8_tail.is_empty() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "incomplete UTF-8 at end of JSONL record",
-                    ));
-                }
-                return Ok(if consumed == 0 {
-                    BoundedJsonlRead::Eof
-                } else if oversized {
-                    BoundedJsonlRead::Oversized(consumed)
-                } else {
-                    BoundedJsonlRead::Line(consumed)
-                });
-            }
-            let take = available
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(available.len(), |index| index + 1);
-            if !oversized {
-                if line
-                    .len()
-                    .saturating_add(utf8_tail.len())
-                    .saturating_add(take)
-                    > max_bytes
-                {
-                    oversized = true;
-                } else {
-                    let mut utf8 = Vec::with_capacity(utf8_tail.len() + take);
-                    utf8.extend_from_slice(&utf8_tail);
-                    utf8.extend_from_slice(&available[..take]);
-                    match std::str::from_utf8(&utf8) {
-                        Ok(chunk) => {
-                            line.push_str(chunk);
-                            utf8_tail.clear();
-                        }
-                        Err(error) if error.error_len().is_none() => {
-                            let valid_up_to = error.valid_up_to();
-                            // A BufRead boundary may bisect a valid multi-byte character.
-                            let chunk = std::str::from_utf8(&utf8[..valid_up_to]).unwrap();
-                            line.push_str(chunk);
-                            utf8_tail.clear();
-                            utf8_tail.extend_from_slice(&utf8[valid_up_to..]);
-                        }
-                        Err(error) => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                error,
-                            ));
-                        }
-                    }
-                }
-            }
-            (take, take < available.len() || available[take - 1] == b'\n')
-        };
-        reader.consume(take);
-        consumed += take as u64;
-        if has_newline {
-            if !oversized && !utf8_tail.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "incomplete UTF-8 at end of JSONL record",
-                ));
-            }
-            return Ok(if oversized {
-                BoundedJsonlRead::Oversized(consumed)
-            } else {
-                BoundedJsonlRead::Line(consumed)
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 fn parse_codex_reader<R: BufRead>(
     reader: R,
@@ -1075,6 +1072,26 @@ fn parse_codex_reader<R: BufRead>(
         state,
         MAX_CODEX_RECORD_BYTES,
     )
+}
+
+fn read_headless_hints(line: &str, state: &mut CodexParseState) -> bool {
+    if !line.contains("\"tokscale_headless_hints\"") {
+        return false;
+    }
+    let mut bytes = line.as_bytes().to_vec();
+    let Ok(value) = simd_json::from_slice::<Value>(&mut bytes) else {
+        return false;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("tokscale_headless_hints") {
+        return false;
+    }
+    state.headless_hint_model = extract_string(value.get("model"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    state.headless_hint_provider = extract_string(value.get("model_provider"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    true
 }
 
 fn parse_codex_reader_with_record_limit<R: BufRead>(
@@ -1118,6 +1135,10 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
             continue;
         }
 
+        if consumed_offset == bytes_read && read_headless_hints(trimmed, &mut state) {
+            continue;
+        }
+
         let mut handled = false;
         buffer.clear();
         buffer.extend_from_slice(trimmed.as_bytes());
@@ -1153,6 +1174,11 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         if let Some(service_tier) = service_tier.clone() {
                             state.request_service_tier = Some(service_tier);
                         }
+                        state.pending_usage_fields = payload
+                            .usage
+                            .as_ref()
+                            .map(CodexUsageFields::from_usage)
+                            .unwrap_or_default();
                         state.pending_usage_record = payload
                             .usage
                             .as_ref()
@@ -1614,7 +1640,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         // The record just before a replayed parent snapshot
                         // is the parent's replayed record of that response,
                         // which the parent rollout counts already.
-                        state.pending_usage_record = None;
+                        state.take_pending_usage_record();
                         continue;
                     }
                     state.forked_child_inherited_baseline = None;
@@ -1704,9 +1730,41 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         .pending_usage_record
                         .as_ref()
                         .is_some_and(|record| record.reported_by(emitted_usage));
+                    // Settlement can use report order or matching totals alone.
+                    // Attribution requires explicit input/output, agreement
+                    // on shared splits, and compatible turn/model IDs. Never put
+                    // response evidence into the rollout replay key.
+                    let mut confirmed_response = None;
                     if reports_pending {
-                        // The same response: counted once, from here.
-                        state.pending_usage_record = None;
+                        let fields = state.pending_usage_fields;
+                        confirmed_response = state
+                            .take_pending_usage_record()
+                            .filter(|record| {
+                                info.last_token_usage
+                                    .as_ref()
+                                    .or(info.total_token_usage.as_ref())
+                                    .is_some_and(|report| {
+                                        fields.confirms(record.usage, report, emitted_usage)
+                                    })
+                                    && !state.session_owned_by_openclaw
+                                    && record
+                                        .turn_id
+                                        .as_deref()
+                                        .zip(state.current_turn_id.as_deref())
+                                        .is_none_or(|(recorded, current)| recorded == current)
+                                    && record
+                                        .model
+                                        .as_deref()
+                                        .zip(model.as_deref())
+                                        .is_none_or(|(recorded, current)| recorded == current)
+                            })
+                            .and_then(|record| record.response_id)
+                            .filter(|id| {
+                                !id.is_empty()
+                                    && id.len() <= 512
+                                    && id.trim() == id
+                                    && !id.contains(char::is_control)
+                            });
                     } else if state.take_settled_usage_record(emitted_usage) {
                         // A late report of a response whose record was
                         // already counted on its own. The baseline moves on,
@@ -1730,7 +1788,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                     } else {
                         // Outside compaction the next report confirms the
                         // record by order (see `pending_usage_record`).
-                        state.pending_usage_record = None;
+                        state.take_pending_usage_record();
                     }
 
                     let parsed_timestamp = parse_codex_entry_timestamp(entry.timestamp.as_deref());
@@ -1749,6 +1807,7 @@ fn parse_codex_reader_with_record_limit<R: BufRead>(
                         timestamp,
                         tokens,
                     );
+                    message.codex_response_id = confirmed_response;
                     message.service_tier = state
                         .request_service_tier
                         .clone()
@@ -1978,7 +2037,7 @@ fn emit_unconfirmed_usage_record(
     fallback_timestamp_indices: &mut Vec<usize>,
     pending_model_messages: &mut Vec<PendingCodexMessage>,
 ) {
-    let Some(record) = state.pending_usage_record.take() else {
+    let Some(record) = state.take_pending_usage_record() else {
         return;
     };
     let tokens = record.usage.into_tokens();
@@ -2213,6 +2272,17 @@ fn duration_between_ms(start_ms: Option<i64>, end_ms: Option<i64>) -> Option<i64
     (duration > 0).then_some(duration)
 }
 
+// A cumulative replay key names the session from the transcript (or its
+// replay parent). A timestamp-only key cannot confirm a host's thread ID.
+pub(super) fn has_thread_scope(message: &UnifiedMessage, thread: &str) -> bool {
+    message
+        .dedup_key
+        .as_deref()
+        .and_then(|key| key.strip_prefix("codex:token_count-total:"))
+        .and_then(|key| key.split_once(':'))
+        .is_some_and(|(scope, _)| scope == thread)
+}
+
 fn codex_token_count_dedup_key(
     message: &UnifiedMessage,
     model: &str,
@@ -2426,16 +2496,19 @@ pub(crate) fn parse_codex_file_incremental(
         }
 
         let archive_limit = archive_limit_for_path(path);
-        let reader = BufReader::new(decoder.take(archive_limit.saturating_add(1)));
+        let mut limited = decoder.take(archive_limit.saturating_add(1));
         let mut parsed = parse_codex_reader_with_record_limit(
-            reader,
+            BufReader::new(&mut limited),
             &session_id,
             fallback_timestamp,
             0,
             state,
             record_limit_for_path(path),
         );
-        parsed.archive_failure = if parsed.consumed_offset > archive_limit {
+        // Ask the bounded reader rather than `consumed_offset`: a cut inside a
+        // multi-byte character fails the last line's UTF-8 check, so that line
+        // is never counted and an oversized archive would look corrupt.
+        parsed.archive_failure = if limited.limit() == 0 {
             Some(CodexArchiveFailure::decoded_size_limit(path, archive_limit))
         } else if let Some((kind, message)) = parsed.reader_error.take() {
             // Corrupt and truncated frames surface while the decoder is read.
@@ -2459,16 +2532,27 @@ pub(crate) fn parse_codex_file_incremental(
         return parsed;
     }
 
-    let mut file = match std::fs::File::open(path) {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(_) => return failed_codex_parse(state, start_offset, None),
     };
-
-    if file.seek(SeekFrom::Start(start_offset)).is_err() {
+    let mut state = state;
+    let mut reader = BufReader::new(file);
+    if start_offset != 0 {
+        // Hints are reconstructed from the capture header on append, keeping
+        // the serialized Codex cache layout compatible with existing shards.
+        let mut header = String::new();
+        if matches!(
+            read_bounded_jsonl_line(&mut reader, &mut header, record_limit_for_path(path)),
+            Ok(BoundedJsonlRead::Line(bytes_read)) if bytes_read <= start_offset
+        ) {
+            read_headless_hints(header.trim(), &mut state);
+        }
+    }
+    if reader.seek(SeekFrom::Start(start_offset)).is_err() {
         return failed_codex_parse(state, start_offset, None);
     }
 
-    let reader = BufReader::new(file);
     parse_codex_reader_with_record_limit(
         reader,
         &session_id,
@@ -2588,6 +2672,7 @@ fn parse_codex_headless_line(
     let model = usage
         .model
         .or_else(|| state.current_model.clone())
+        .or_else(|| state.headless_hint_model.clone())
         .unwrap_or_else(|| "unknown".to_string());
     let timestamp = usage.timestamp_ms.unwrap_or(fallback_timestamp);
 
@@ -2598,6 +2683,7 @@ fn parse_codex_headless_line(
     let provider = state
         .session_provider
         .as_deref()
+        .or(state.headless_hint_provider.as_deref())
         .or_else(|| inferred_provider_from_model(&model))
         .unwrap_or("openai");
     let agent = if state.session_is_headless {
@@ -5169,6 +5255,87 @@ mod tests {
     }
 
     #[test]
+    fn test_headless_capture_hints_supply_model_and_provider_without_usage_metadata() {
+        let content = concat!(
+            r#"{"type":"tokscale_headless_hints","model":"muse-glimmer-1.5:latest","model_provider":"ollama"}"#,
+            "\n",
+            r#"{"type":"thread.started","thread_id":"thread-1"}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}"#,
+            "\n"
+        );
+        let file = create_test_file(content);
+        let messages = parse_codex_file(file.path());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id, "muse-glimmer-1.5:latest");
+        assert_eq!(messages[0].provider_id, "ollama");
+        assert_eq!(messages[0].tokens.input, 80);
+        assert_eq!(messages[0].tokens.cache_read, 20);
+        assert_eq!(messages[0].tokens.output, 5);
+        assert_eq!(
+            messages[0].tokens.input + messages[0].tokens.cache_read + messages[0].tokens.output,
+            105
+        );
+    }
+
+    #[test]
+    fn test_headless_capture_hints_do_not_override_session_or_event_metadata() {
+        let content = concat!(
+            r#"{"type":"tokscale_headless_hints","model":"muse-glimmer-1.5:latest","model_provider":"ollama"}"#,
+            "\n",
+            r#"{"type":"session_meta","payload":{"id":"thread-1","source":"exec","model_provider":"azure"}}"#,
+            "\n",
+            r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}"#,
+            "\n"
+        );
+        let file = create_test_file(content);
+        let messages = parse_codex_file(file.path());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model_id, "gpt-5.4");
+        assert_eq!(messages[0].provider_id, "azure");
+        assert_eq!(messages[0].tokens.input, 80);
+        assert_eq!(messages[0].tokens.cache_read, 20);
+        assert_eq!(messages[0].tokens.output, 5);
+        assert_eq!(
+            messages[0].tokens.input + messages[0].tokens.cache_read + messages[0].tokens.output,
+            105
+        );
+    }
+
+    #[test]
+    fn test_headless_capture_hints_survive_cached_incremental_scan() {
+        use std::io::Write as _;
+
+        let header = r#"{"type":"tokscale_headless_hints","model":"muse-glimmer-1.5:latest","model_provider":"ollama"}"#;
+        let turn = r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}"#;
+        let file = create_test_file(&format!("{header}\n{turn}\n"));
+        let first = parse_codex_file_incremental(file.path(), 0, CodexParseState::default());
+        assert_eq!(first.messages[0].model_id, "muse-glimmer-1.5:latest");
+
+        // Cache serialization deliberately excludes the capture hints.
+        let encoded = bincode::serialize(&first.state).unwrap();
+        let restored: CodexParseState = bincode::deserialize(&encoded).unwrap();
+        assert!(restored.headless_hint_model.is_none());
+        assert!(restored.headless_hint_provider.is_none());
+        {
+            let mut writer = std::fs::OpenOptions::new()
+                .append(true)
+                .open(file.path())
+                .unwrap();
+            writeln!(writer, "{turn}").unwrap();
+        }
+        let next = parse_codex_file_incremental(file.path(), first.consumed_offset, restored);
+        assert_eq!(next.messages.len(), 1);
+        assert_eq!(next.messages[0].model_id, "muse-glimmer-1.5:latest");
+        assert_eq!(next.messages[0].provider_id, "ollama");
+        assert_eq!(next.messages[0].tokens.input, 80);
+        assert_eq!(next.messages[0].tokens.cache_read, 20);
+        assert_eq!(next.messages[0].tokens.output, 5);
+    }
+
+    #[test]
     fn test_extract_model_skips_empty_slug_falls_through_to_model() {
         // model_info.slug is empty string, but payload.model has a valid value.
         // extract_model should skip the empty slug and return payload.model.
@@ -5438,6 +5605,24 @@ mod tests {
     }
 
     #[test]
+    fn index_thread_id_accepts_reverted_rollouts_only_with_two_uuids() {
+        let thread = "550e8400-e29b-41d4-a716-446655440000";
+        let rollout = "550e8400-e29b-41d4-a716-446655440001";
+        for ext in ["jsonl", "jsonl.zst"] {
+            let name = format!("rollout-2026-08-30T10-00-00-{thread}_{rollout}.{ext}");
+            assert_eq!(
+                index_thread_id_from_rollout_path(Path::new(&name)).as_deref(),
+                Some(thread)
+            );
+            assert_eq!(thread_id_from_rollout_path(Path::new(&name)), None);
+        }
+        for ids in [format!("{thread}_not-a-uuid"), format!("bad_{rollout}")] {
+            let name = format!("rollout-2026-08-30T10-00-00-{ids}.jsonl");
+            assert_eq!(index_thread_id_from_rollout_path(Path::new(&name)), None);
+        }
+    }
+
+    #[test]
     fn fallback_usage_dedup_keys_are_copy_stable_and_event_specific() {
         let dir = TempDir::new().unwrap();
         let content = concat!(
@@ -5694,6 +5879,43 @@ mod tests {
         assert!(parsed.parse_succeeded);
         assert!(parsed.archive_failure.is_none());
         assert!(parsed.consumed_offset > SIMULATED_LEGACY_LIMIT);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].tokens.total(), 160);
+    }
+
+    #[test]
+    fn compressed_archive_over_limit_reports_size_when_the_cut_splits_a_character() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("multibyte-at-limit.jsonl.zst");
+        let record_prefix = concat!(
+            r#"{"timestamp":"2026-10-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user","#,
+            r#""content":[{"type":"input_text","text":""#,
+        );
+        let content = format!(
+            "{COMPRESSED_TURN_CONTEXT}\n{record_prefix}{}\"}}]}}}}\n{COMPRESSED_USAGE}\n",
+            "\u{d55c}".repeat(16)
+        );
+        std::fs::write(&path, zstd::encode_all(content.as_bytes(), 0).unwrap()).unwrap();
+
+        // Every cut inside the text, on and between character boundaries,
+        // describes the same problem: the archive is larger than the limit.
+        let text_start = COMPRESSED_TURN_CONTEXT.len() + 1 + record_prefix.len();
+        for limit_bytes in (text_start..text_start + 6).map(|offset| offset as u64) {
+            let _limit = register_archive_limit_override(&path, limit_bytes);
+            let parsed = parse_codex_file_incremental(&path, 0, CodexParseState::default());
+
+            assert!(!parsed.parse_succeeded);
+            assert!(parsed.messages.is_empty());
+            assert_eq!(
+                parsed.archive_failure.expect("decoded-size failure").cause,
+                CodexArchiveFailureCause::DecodedSizeLimit { limit_bytes }
+            );
+        }
+
+        // At its exact size the archive is within the limit and keeps its usage.
+        let _limit = register_archive_limit_override(&path, content.len() as u64);
+        let parsed = parse_codex_file_incremental(&path, 0, CodexParseState::default());
+        assert!(parsed.archive_failure.is_none());
         assert_eq!(parsed.messages.len(), 1);
         assert_eq!(parsed.messages[0].tokens.total(), 160);
     }
@@ -6018,6 +6240,135 @@ mod tests {
             .unwrap()
             .starts_with("codex:token_count")));
         assert_eq!(total_tokens(&messages), 385);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.codex_response_id.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("resp-1"), Some("resp-2"), Some("resp-3")]
+        );
+    }
+
+    fn parse_usage_pair(
+        recorded: &serde_json::Value,
+        reported: &serde_json::Value,
+    ) -> Vec<UnifiedMessage> {
+        use serde_json::json;
+        let ts = "2026-10-01T00:01:00Z";
+        let record = json!({
+            "type": "token_usage_record",
+            "timestamp": ts,
+            "payload": {
+                "thread_id": COMPACTION_THREAD,
+                "turn_id": "turn-1",
+                "response_id": "resp",
+                "usage": recorded
+            }
+        });
+        let report = json!({
+            "type": "event_msg",
+            "timestamp": ts,
+            "payload": { "type": "token_count", "info": { "last_token_usage": reported } }
+        });
+        let file = create_test_file(
+            &(session_meta_line("codex_vscode")
+                + &turn_lines(ts, "turn-1")
+                + &format!("{record}\n{report}\n")),
+        );
+        parse_codex_file(file.path())
+    }
+
+    #[test]
+    fn codex_response_ids_require_matching_reported_splits_but_allow_missing_ones() {
+        use serde_json::json;
+        let full = json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":80,"reasoning_output_tokens":3});
+        let minimal = json!({"input_tokens":100,"output_tokens":10});
+        for (recorded, reported, expected) in [
+            (minimal.clone(), full.clone(), true),
+            (full.clone(), minimal.clone(), true),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":80,"cache_read_input_tokens":0}),
+                full.clone(),
+                false,
+            ),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":80}),
+                full.clone(),
+                true,
+            ),
+            (
+                json!({"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}),
+                full.clone(),
+                false,
+            ),
+            (
+                full.clone(),
+                json!({"input_tokens":100,"output_tokens":10,"reasoning_output_tokens":0}),
+                false,
+            ),
+            (
+                json!({"input_tokens":100}),
+                json!({"input_tokens":100,"output_tokens":0}),
+                false,
+            ),
+        ] {
+            let rows = parse_usage_pair(&recorded, &reported);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].codex_response_id.as_deref(),
+                expected.then_some("resp"),
+                "{recorded} / {reported}"
+            );
+            assert_eq!(
+                rows[0].tokens.cache_read,
+                reported["cached_input_tokens"].as_i64().unwrap_or(0)
+            );
+        }
+    }
+
+    #[test]
+    fn codex_invalid_splits_cannot_confirm_a_response_after_normalization() {
+        use serde_json::json;
+        let valid = json!({"input_tokens":100,"output_tokens":10,"cached_input_tokens":0,"reasoning_output_tokens":0});
+        for key in [
+            "cached_input_tokens",
+            "cache_read_input_tokens",
+            "reasoning_output_tokens",
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = json!(-1);
+            for (recorded, reported) in [(&invalid, &valid), (&valid, &invalid)] {
+                let rows = parse_usage_pair(recorded, reported);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(total_tokens(&rows), 110);
+                assert!(
+                    rows[0].codex_response_id.is_none(),
+                    "{recorded} / {reported}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_weak_confirmation_settles_usage_without_gateway_evidence() {
+        let ts = "2026-10-01T00:01:00Z";
+        for (id, turn, usage) in [
+            ("resp", "turn-1", (100, 79, 10)),
+            ("resp", "turn-1", (101, 80, 10)),
+            ("resp", "different", (100, 80, 10)),
+            (" ", "turn-1", (100, 80, 10)),
+        ] {
+            let file = create_test_file(
+                &(session_meta_line("codex_vscode")
+                    + &turn_lines(ts, "turn-1")
+                    + &record_line(ts, turn, id, usage)
+                    + &token_count_line(ts, (100, 80, 10), (100, 80, 10))),
+            );
+            let messages = parse_codex_file(file.path());
+            assert_eq!(messages.len(), 1);
+            assert_eq!(total_tokens(&messages), 110);
+            assert!(messages[0].codex_response_id.is_none(), "{turn}, {usage:?}");
+        }
     }
 
     #[test]
@@ -6099,6 +6450,10 @@ mod tests {
 
         assert_eq!(second.messages.len(), 1);
         assert_eq!(total_tokens(&second.messages), 110);
+        assert_eq!(
+            second.messages[0].codex_response_id.as_deref(),
+            Some("resp-1")
+        );
         assert!(second.state.pending_usage_record.is_none());
     }
 

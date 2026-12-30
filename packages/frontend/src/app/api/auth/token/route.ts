@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { authenticatePersonalToken } from "@/lib/auth/personalTokens";
 import { getBearerToken } from "@/lib/auth/bearerToken";
+import {
+  GITHUB_FORCED_PROBE_COOLDOWN_MS,
+  maybeRefreshStaleGitHubUserById,
+} from "@/lib/auth/syncGitHubUser";
 
 export async function GET(request: Request) {
   try {
@@ -27,11 +31,16 @@ export async function GET(request: Request) {
       );
     }
 
+    const forceProbe = new URL(request.url).searchParams.get("sync") === "1";
+    const refreshed = await maybeRefreshStaleGitHubUserById(authResult.userId, {
+      ...(forceProbe ? { ttlMs: GITHUB_FORCED_PROBE_COOLDOWN_MS } : {}),
+    });
+
     return NextResponse.json({
       user: {
-        username: authResult.username,
-        displayName: authResult.displayName,
-        avatarUrl: authResult.avatarUrl,
+        username: refreshed ? refreshed.username : authResult.username,
+        displayName: refreshed ? refreshed.displayName : authResult.displayName,
+        avatarUrl: refreshed ? refreshed.avatarUrl : authResult.avatarUrl,
       },
     });
   } catch (error) {

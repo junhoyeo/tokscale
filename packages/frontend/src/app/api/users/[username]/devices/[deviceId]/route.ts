@@ -7,6 +7,10 @@ import {
   getSingleUsernameMatch,
   usernameEqualsIgnoreCase,
 } from "@/lib/db/usernameLookup";
+import {
+  findCanonicalUsernameByPreviousUsername,
+  usernameRedirectStatus,
+} from "@/lib/db/previousUsernames";
 import { deviceDisplayLabel, toIsoString } from "@/lib/devices/shared";
 
 export const revalidate = 60;
@@ -28,7 +32,7 @@ interface RouteParams {
  * `deviceId` must be a valid uuid. Reject other shapes early so we don't even
  * touch the DB for obviously bogus input.
  */
-export async function GET(_request: Request, { params }: RouteParams) {
+export async function GET(request: Request, { params }: RouteParams) {
   try {
     const { username, deviceId } = await params;
 
@@ -52,6 +56,18 @@ export async function GET(_request: Request, { params }: RouteParams) {
 
     const user = getSingleUsernameMatch(matchingUsers, username);
     if (!user) {
+      const redirectedUsername = await findCanonicalUsernameByPreviousUsername(
+        db,
+        username,
+      );
+      if (redirectedUsername) {
+        const redirectUrl = new URL(request.url);
+        redirectUrl.pathname = `/api/users/${encodeURIComponent(redirectedUsername)}/devices/${encodeURIComponent(deviceId)}`;
+        return NextResponse.redirect(
+          redirectUrl,
+          usernameRedirectStatus(username, redirectedUsername),
+        );
+      }
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 

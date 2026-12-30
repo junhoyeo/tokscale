@@ -7,12 +7,14 @@ pub mod config;
 pub mod data;
 mod event;
 mod export;
+pub(crate) mod fuzzy;
 pub(crate) mod glyph_probe;
 pub mod i18n;
 mod keymap;
 pub(crate) mod privacy;
 pub mod remote;
 pub mod settings;
+mod stats;
 mod themes;
 pub(crate) mod ui;
 
@@ -39,7 +41,7 @@ use std::panic;
 
 use anyhow::Result;
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture},
     execute,
     terminal::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
@@ -360,6 +362,7 @@ pub fn run(
         restore_terminal_best_effort();
         return Err(error.into());
     }
+    let _ = execute!(stdout, EnableFocusChange);
 
     // From here on the TUI owns raw mode and the alternate screen for its
     // whole run. Background diagnostics (e.g. cache save warnings) must not
@@ -465,6 +468,7 @@ fn restore_terminal_best_effort() {
         io::stdout(),
         LeaveAlternateScreen,
         DisableMouseCapture,
+        DisableFocusChange,
         SetTitle("")
     );
     let _ = disable_raw_mode();
@@ -479,12 +483,22 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
         terminal.backend_mut(),
         LeaveAlternateScreen,
         DisableMouseCapture,
+        DisableFocusChange,
         SetTitle("")
     );
     let _ = terminal.show_cursor();
     // set_tui_active(false) drains deferred stderr, so it must be the last
     // restoration step rather than writing into the alternate screen.
     tokscale_core::tui_signal::set_tui_active(false);
+}
+
+/// Make every drawable cell differ from the previous frame. Only the new
+/// frame reaches the backend, so a lost screen recovers without a blank flash.
+fn invalidate_frame<B: Backend>(terminal: &mut Terminal<B>) {
+    for cell in &mut terminal.current_buffer_mut().content {
+        cell.set_skip(true);
+    }
+    terminal.swap_buffers();
 }
 
 fn run_loop_with_background(
@@ -503,9 +517,15 @@ fn run_loop_with_background(
             let _ = execute!(
                 terminal.backend_mut(),
                 EnterAlternateScreen,
-                EnableMouseCapture
+                EnableMouseCapture,
+                EnableFocusChange
             );
-            let _ = terminal.clear();
+            app.needs_redraw = true;
+        }
+
+        if app.needs_redraw {
+            app.needs_redraw = false;
+            invalidate_frame(terminal);
         }
 
         terminal.draw(|f| ui::render(f, app))?;
@@ -548,23 +568,30 @@ fn run_loop_with_background(
             ));
         }
 
-        match events.next()? {
-            Event::Tick => {
-                app.on_tick();
-            }
-            Event::Key(key) => {
+        let (input, tick) = events.next()?;
+        if tick {
+            app.on_tick();
+        }
+        match input {
+            Some(Event::Key(key)) => {
                 if app.handle_key_event(key) {
                     break;
                 }
             }
-            Event::Mouse(mouse) => {
-                app.handle_mouse_event(mouse);
+            Some(Event::Mouse(mouse, at)) => {
+                app.handle_mouse_event_at(mouse, at);
             }
-            Event::Resize(w, h) => {
+            Some(Event::Resize(w, h)) => {
                 app.handle_resize(w, h);
+                app.needs_redraw = true;
             }
+            Some(Event::FocusGained) => {
+                app.needs_redraw = true;
+            }
+            None => {}
         }
 
+        app.save_pending_sort();
         if app.should_quit {
             break;
         }
@@ -627,6 +654,29 @@ pub fn test_data_loading() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repaint_restores_lost_cells_and_overwrites_stray_text() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(12, 2)).unwrap();
+        let render = |frame: &mut Frame| {
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new("统计").bg(Color::White),
+                frame.area(),
+            );
+        };
+        terminal.draw(render).unwrap();
+        let expected = terminal.backend().buffer().clone();
+        terminal.backend_mut().clear().unwrap();
+        terminal
+            .backend_mut()
+            .draw(std::iter::once((10, 1, &ratatui::buffer::Cell::new("!"))))
+            .unwrap();
+        terminal.draw(render).unwrap();
+        assert_ne!(terminal.backend().buffer(), &expected);
+        invalidate_frame(&mut terminal);
+        terminal.draw(render).unwrap();
+        assert_eq!(terminal.backend().buffer(), &expected);
+    }
 
     #[test]
     fn panic_hook_restores_terminal_except_for_owned_loader_thread() {

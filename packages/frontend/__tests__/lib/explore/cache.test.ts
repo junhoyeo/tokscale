@@ -22,9 +22,9 @@ vi.mock("@/lib/db", async () => {
   const execute = async (query: SQL) => {
     const { sql: text, params } = dialect.sqlToQuery(query);
     state.queries.push(text);
-    // recentIdle: every use is older than the 7-day window. Window queries bind
-    // their start date first, and only "all" starts at the first date with data.
-    const idle = state.recentIdle && params[0] !== "2026-10-01";
+    // Only the all-time window binds this first date. Facts bind hide lists before dates.
+    const idle = state.recentIdle && !params.includes("2026-10-01");
+    if (text.includes("WHERE hidden_usage IS NOT NULL")) return []; // nobody hides anything here
     if (text.includes("SELECT revision::text")) {
       if (state.revisionError) throw new Error('relation "explore_cache_revision" does not exist');
       return state.revisionAvailable ? [{ revision: String(state.revision) }] : [];
@@ -91,6 +91,13 @@ vi.mock("@/lib/db", async () => {
   return { ...schema, db: { execute, delete: remove, transaction: async (cb: (transaction: typeof tx) => Promise<unknown>) => cb(tx) } };
 });
 
+// Keep these tests focused on Next's cache. PostgreSQL transaction coordination
+// is exercised separately with real independent connections.
+vi.mock("@/lib/explore/snapshot", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/explore/snapshot")>(),
+  refreshSnapshot: async (_slot: string, _version: string, _revision: string, compute: () => Promise<unknown>) => compute(),
+}));
+
 // Exercise the installed Next cache, not a mock that simply calls callbacks.
 const require = createRequire(import.meta.url);
 const { IncrementalCache } = require("next/dist/server/lib/incremental-cache/index.js");
@@ -148,8 +155,9 @@ afterEach(() => vi.restoreAllMocks());
 beforeEach(async () => {
   // Millisecond-granularity expiration must be after prior writes. Advance
   // the cache clock deterministically, without sleeping or changing TTLs.
+  // Next stamps writes and expirations with the monotonic clock, so both tick.
   vi.spyOn(Date, "now").mockImplementation(() => ++cacheTime);
-  vi.spyOn(performance, "now").mockImplementation(() => cacheTime - performance.timeOrigin);
+  vi.spyOn(performance, "now").mockImplementation(() => ++cacheTime - performance.timeOrigin);
   state.hidden = false;
   state.deleted = false;
   state.revision = 0;
@@ -223,6 +231,31 @@ describe("actual Next analytics cache", () => {
     expect(await render(load)).toBe(1);
   });
 
+  it("uses a previous period for a known model only, and retries the refresh on the next request", async () => {
+    const { getModelCatalog, getPeriodRollup, getPeriodModelMixes, getModelDetailCached } = await import("@/lib/explore/db");
+    const snapshot = await import("@/lib/explore/snapshot");
+    state.hidden = true;
+    const [rollup, mixes] = await render(() => Promise.all([getPeriodRollup("30d"), getPeriodModelMixes("30d")]));
+    state.hidden = false; // Ordinary new usage, same privacy revision.
+    await cache.revalidateTag("explore", { expire: 0 });
+    await render(getModelCatalog);
+    const busy = new snapshot.ExploreRefreshUnavailable("refresh in progress");
+    const refresh = vi.spyOn(snapshot, "refreshSnapshot").mockRejectedValue(busy);
+    const previous = vi.spyOn(snapshot, "previousPeriodSnapshot").mockResolvedValue({ rollup, mixes });
+    const detail = () => render(() => getModelDetailCached("gpt-5.5", "30d"));
+    const summary = await render(() => getPeriodRollup("30d", "gpt-5.5"));
+    expect(summary.models.find((m) => m.key === "gpt-5.5")?.activeUsers).toBe(1);
+    // A cold detail would now return two people beside a one-person rollup.
+    state.queries = [];
+    await expect(detail()).rejects.toBe(busy);
+    expect(dataQueries().some((sql) => sql.includes("WITH cells AS MATERIALIZED"))).toBe(false);
+    await expect(render(() => getPeriodRollup("30d", "new-model"))).rejects.toBe(busy);
+    previous.mockResolvedValue(null);
+    await expect(detail()).rejects.toBe(busy);
+    refresh.mockRestore();
+    expect((await detail())?.summary.activeUsers).toBe(2);
+  });
+
   it("does not reuse a detail built with stale dependencies after their SWR refresh", async () => {
     const { getModelDetailCached, getPeriodRollup } = await import("@/lib/explore/db");
     state.hidden = true;
@@ -260,7 +293,7 @@ describe("actual Next analytics cache", () => {
     expect(writes.length).toBeGreaterThan(10);
     expect(Math.max(...writes)).toBeLessThan(350000);
     expect(warn.mock.calls.flat().join(" ")).not.toContain("items over 2MB");
-    expect(dataQueries()).toHaveLength(4); // catalog, bounds, facts, user totals
+    expect(dataQueries()).toHaveLength(6); // catalog, bounds, facts, user totals, and a hide-list read for catalog and facts
     state.queries = [];
     const warmStart = elapsedNow();
     expect(await render(() => getPeriodRollup("all"))).toEqual(cold);
@@ -365,8 +398,8 @@ describe("actual Next analytics cache", () => {
     await render(() => getPeriodRollup("7d"));
     state.queries = [];
     expect(await render(() => getModelDetailCached("gpt-5.5", "7d"))).not.toBeNull();
-    expect(dataQueries()).toHaveLength(1);
-    expect(dataQueries()[0]).toContain("WITH cells AS MATERIALIZED");
+    expect(dataQueries()).toHaveLength(2); // the hide lists, then the detail scan
+    expect(dataQueries()[1]).toContain("WITH cells AS MATERIALIZED");
     state.queries = [];
     for (const key of ["missing-a", "missing-b"]) {
       expect(await render(() => getModelDetailCached(key, "30d"))).toBeNull();
@@ -409,11 +442,11 @@ describe("actual Next analytics cache", () => {
     const { getModelUsageCounts } = await import("@/lib/explore/db");
     const first = await render(() => getModelUsageCounts());
     expect(first.counts).toEqual({ "gpt-5.5": 2 });
-    expect(dataQueries()).toHaveLength(2);
-    expect(dataQueries()[1]).toContain("SELECT DISTINCT");
+    expect(dataQueries()).toHaveLength(3); // bounds, the hide lists, the counts
+    expect(dataQueries()[2]).toContain("SELECT DISTINCT");
     expect(dataQueries().join(" ")).not.toContain("AS first_seen");
     await render(() => getModelUsageCounts());
-    expect(dataQueries()).toHaveLength(2);
+    expect(dataQueries()).toHaveLength(3);
   });
 
   it.each(["hide", "show", "account", "submissions"])("immediately removes stale analytics after %s", async (action) => {

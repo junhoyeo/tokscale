@@ -246,6 +246,41 @@
       "when": 1795819465204,
       "tag": "0034_submission_daily_counts",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1796188509004,
+      "tag": "0035_user_previous_usernames",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1796610447983,
+      "tag": "0036_user_display_name_custom",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796823336666,
+      "tag": "0037_user_hidden_usage",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1798109414681,
+      "tag": "0038_explore_snapshots",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1798109999831,
+      "tag": "0039_invalidate_explore_snapshots",
+      "breakpoints": true
     }
   ]
 }

@@ -9,14 +9,14 @@
 //!    session.json (metadata) + messages.jsonl (conversation). This is the
 //!    VS Code-based Kiro IDE layout, distinct from the CLI's cli/*.json layout.
 //!
-//! Real per-turn token counts win when present and > 0. They are commonly
-//! zero (the Auto agent persists zeros), so usage is then ESTIMATED with a
-//! shared hybrid model across all three paths: fresh `input` is the turn's own
-//! new content — the user prompt bytes PLUS this turn's tool_result bytes (a
-//! tool_result is fresh input on the turn it first appears; on later turns it
-//! becomes resent context) — `cache_read` is the cumulative context
-//! (context_usage_percentage/100 * context_window) minus that fresh input
-//! clamped at zero, and `output` is estimated from response_size / 4.
+//! Real token counts take precedence when available. The hybrid estimate counts
+//! the turn's new user prompt and tool results as fresh input. It estimates cache
+//! read as total context minus fresh input, clamped at zero. CLI session files
+//! use the final context percentage, and SQLite uses each history request's
+//! percentage, falling back to its matching snapshot entry. Structured
+//! turns use their reported context window when available and sum the context
+//! samples when their count matches the distinct request IDs and any reported
+//! call count. Otherwise the structured estimate uses the last context sample.
 
 use super::utils::{
     back_anchor_timestamp, estimate_tokens, file_modified_timestamp_ms, for_each_json_line,
@@ -26,7 +26,7 @@ use super::{normalize_workspace_key, workspace_label_from_key, UnifiedMessage};
 use crate::TokenBreakdown;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const CLIENT_ID: &str = "kiro";
@@ -672,7 +672,9 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
         tool_result_chars: usize,
         prompt_timestamp_ms: Option<i64>,
         end_timestamp_ms: Option<i64>,
-        context_usage_percentage: f64,
+        context_usage_samples: Vec<Option<f64>>,
+        sample_request_count: Option<usize>,
+        context_window_tokens: Option<u32>,
         elapsed_ms: Option<i64>,
         request_count: i32,
         credits: f64,
@@ -757,25 +759,43 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                     "session_metadata"
                         if payload.get("key").and_then(|v| v.as_str()) == Some("contextUsage") =>
                     {
-                        if let Some(pct) = payload
-                            .get("value")
-                            .and_then(|v| v.get("usagePercentage"))
-                            .and_then(|v| v.as_f64())
-                        {
-                            if let Some(turn) = current_turn.as_mut() {
-                                turn.context_usage_percentage = pct;
-                            }
+                        if let Some(turn) = current_turn.as_mut() {
+                            let pct = payload
+                                .pointer("/value/usagePercentage")
+                                .and_then(Value::as_f64);
+                            turn.context_usage_samples.push(pct);
                         }
                     }
                     "usage_summary" => {
                         if let Some(turn) = current_turn.as_mut() {
+                            if let Some(tokens) = payload
+                                .pointer("/contextBreakdown/window/sizeTokens")
+                                .and_then(Value::as_u64)
+                                .and_then(|tokens| u32::try_from(tokens).ok())
+                                .filter(|&tokens| tokens > 0)
+                            {
+                                turn.context_window_tokens = Some(tokens);
+                            }
                             if let Some(elapsed) =
                                 payload.get("elapsedTime").and_then(Value::as_i64)
                             {
                                 turn.elapsed_ms = Some(elapsed);
                             }
+                            turn.sample_request_count = None;
                             if let Some(ids) = payload.get("requestIds").and_then(Value::as_array) {
                                 turn.request_count = ids.len() as i32;
+                                let model_calls_match = payload
+                                    .pointer("/contextBreakdown/modelCalls")
+                                    .is_none_or(|count| count.as_u64() == Some(ids.len() as u64));
+                                if ids.len() > 1 && model_calls_match {
+                                    let distinct_ids: HashSet<_> = ids
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .filter(|id| !id.trim().is_empty())
+                                        .collect();
+                                    turn.sample_request_count =
+                                        (distinct_ids.len() == ids.len()).then_some(ids.len());
+                                }
                             }
                             if let Some(summaries) =
                                 payload.get("promptTurnSummaries").and_then(Value::as_array)
@@ -831,16 +851,31 @@ fn parse_kiro_ide_session_file(path: &Path) -> Vec<UnifiedMessage> {
                 // Property 7 hybrid model: `input` is the turn's OWN new
                 // content — the user prompt bytes PLUS this turn's tool_result
                 // bytes (a tool_result is fresh input on the turn it first
-                // appears; on later turns it folds into `cache_read`). The
-                // cumulative `contextUsage.usagePercentage` becomes
-                // `cache_read` via `max(total_context - input, 0)`, and
-                // `output` is assistant text only.
+                // appears; on later turns it folds into `cache_read`).
+                // Context beyond fresh input is estimated as cache read.
+                // Output is assistant text only.
                 let input = estimate_tokens(turn.prompt_chars + turn.tool_result_chars);
-                let total_context = if turn.context_usage_percentage > 0.0 {
-                    ((DEFAULT_CONTEXT_WINDOW as f64) * turn.context_usage_percentage / 100.0)
-                        .floor() as i64
+                let window = turn
+                    .context_window_tokens
+                    .map(f64::from)
+                    .unwrap_or(DEFAULT_CONTEXT_WINDOW as f64);
+                let estimate_context = |pct: f64| (window * pct.max(0.0) / 100.0).floor() as i64;
+                let samples = turn.context_usage_samples;
+                // Samples carry no request IDs. Require their count to match
+                // the distinct requests listed in the turn summary.
+                let total_context = if turn.sample_request_count == Some(samples.len())
+                    && samples
+                        .iter()
+                        .all(|pct| pct.is_some_and(|pct| (0.0..=100.0).contains(&pct)))
+                {
+                    samples.into_iter().flatten().map(estimate_context).sum()
                 } else {
-                    0
+                    samples
+                        .into_iter()
+                        .rev()
+                        .flatten()
+                        .next()
+                        .map_or(0, estimate_context)
                 };
                 let cache_read = (total_context - input).max(0);
                 let output = estimate_tokens(turn.assistant_chars);
@@ -1059,20 +1094,26 @@ fn collect_kiro_snapshot_text(
     }
 }
 
-fn find_kiro_snapshot_model_id(value: &Value) -> Option<String> {
-    static KIRO_INTERNAL_MODELS: &[&str] = &["agent", "auto", "qdev"];
+fn concrete_kiro_model(model: &str) -> Option<&str> {
+    let model = model.trim();
+    (!model.is_empty()
+        && !["agent", "auto", "qdev"]
+            .iter()
+            .any(|id| model.eq_ignore_ascii_case(id)))
+    .then_some(model)
+}
 
+fn direct_kiro_model(value: &Value) -> Option<&str> {
+    ["model_id", "modelId", "model"]
+        .into_iter()
+        .find_map(|key| concrete_kiro_model(value.get(key)?.as_str()?))
+}
+
+fn find_kiro_snapshot_model_id(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
-            for key in ["model_id", "modelId", "model"] {
-                if let Some(model) = map.get(key).and_then(|v| v.as_str()) {
-                    let model = model.trim();
-                    if !model.is_empty()
-                        && !KIRO_INTERNAL_MODELS.contains(&model.to_lowercase().as_str())
-                    {
-                        return Some(model.to_string());
-                    }
-                }
+            if let Some(model) = direct_kiro_model(value) {
+                return Some(model.to_owned());
             }
 
             for key in [
@@ -1143,7 +1184,22 @@ fn parse_kiro_global_storage_file(path: &Path) -> Vec<UnifiedMessage> {
         Some(ws) => format!("{}/{}", ws, file_stem),
         None => file_stem.to_string(),
     };
-    let model_id = find_kiro_snapshot_model_id(&value).unwrap_or_else(|| "auto".to_string());
+    // Execution-linked snapshots can contain earlier turns from other models.
+    // Only promote an explicit top-level ID or the .chat envelope's metadata.
+    let execution_id = value.get("executionId").and_then(Value::as_str);
+    let model_id = if execution_id.is_some() {
+        direct_kiro_model(&value)
+            .or_else(|| {
+                if !is_kiro_chat_path(path) {
+                    return None;
+                }
+                concrete_kiro_model(value.pointer("/metadata/modelId")?.as_str()?)
+            })
+            .map(str::to_owned)
+    } else {
+        find_kiro_snapshot_model_id(&value)
+    }
+    .unwrap_or_else(|| UNKNOWN_MODEL.to_owned());
 
     let mut counts = KiroSnapshotTextCounts::default();
     collect_kiro_snapshot_text(&value, &mut counts, None);
@@ -1164,7 +1220,7 @@ fn parse_kiro_global_storage_file(path: &Path) -> Vec<UnifiedMessage> {
     // this snapshot when its execution is counted. `try_parse_kiro_execution_file`
     // already returned above for files that have `actions`, so this only tags
     // action-less chat/validation artifacts.
-    let dedup_key = match value.get("executionId").and_then(|id| id.as_str()) {
+    let dedup_key = match execution_id {
         Some(execution_id) => format!("{}:globalstorage:exec:{}", session_id, execution_id),
         None => format!("{}:globalstorage", session_id),
     };
@@ -1448,20 +1504,31 @@ fn try_parse_kiro_workspace_session(
 pub(crate) fn suppress_snapshots_covered_by_executions(
     messages: Vec<UnifiedMessage>,
 ) -> Vec<UnifiedMessage> {
-    let mut executed_sessions: std::collections::HashSet<(
-        Option<crate::sessions::SharedStr>,
-        String,
-    )> = std::collections::HashSet::new();
-    let mut executed_ids: std::collections::HashSet<(Option<crate::sessions::SharedStr>, String)> =
-        std::collections::HashSet::new();
-    let mut executed_session_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut executed_sessions = HashSet::new();
+    let mut executed_ids = HashSet::new();
+    let mut executed_session_ids = HashSet::new();
+    let mut chat_models = HashMap::new();
     for message in &messages {
-        let Some(execution_id) = message
-            .dedup_key
-            .as_deref()
-            .and_then(|key| key.strip_prefix("execution:"))
-        else {
+        let Some(key) = message.dedup_key.as_deref() else {
+            continue;
+        };
+        // None is sticky: disagreeing snapshots cannot identify the execution.
+        if let Some((_, id)) = key.split_once(":globalstorage:exec:") {
+            if !id.trim().is_empty()
+                && message.workspace_key.is_some()
+                && concrete_kiro_model(&message.model_id).is_some()
+            {
+                chat_models
+                    .entry((message.workspace_key.clone(), id.to_owned()))
+                    .and_modify(|prior: &mut Option<super::SharedStr>| {
+                        if prior.as_ref() != Some(&message.model_id) {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(message.model_id.clone()));
+            }
+        }
+        let Some(execution_id) = key.strip_prefix("execution:") else {
             continue;
         };
         executed_sessions.insert((
@@ -1477,6 +1544,30 @@ pub(crate) fn suppress_snapshots_covered_by_executions(
 
     messages
         .into_iter()
+        .map(|mut message| {
+            let Some(id) = message
+                .dedup_key
+                .as_deref()
+                .and_then(|key| key.strip_prefix("execution:"))
+            else {
+                return message;
+            };
+            if concrete_kiro_model(&message.model_id).is_some() {
+                return message;
+            }
+            if let Some(Some(model)) =
+                chat_models.get(&(message.workspace_key.clone(), id.to_owned()))
+            {
+                message.model_id = model.clone();
+                message.pricing_model_id = None;
+                if !message.has_authoritative_cost() {
+                    message.cost = 0.0;
+                    message.cost_source = super::CostSource::Unknown;
+                    message.estimate_status = super::EstimateStatus::Unpriced;
+                }
+            }
+            message
+        })
         .filter(|message| {
             let Some(key) = message.dedup_key.as_deref() else {
                 return true;
@@ -1544,6 +1635,7 @@ pub fn parse_kiro_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
         // conversation (skipped zero-token turns are not "emitted").
         let credit_sum = parsed.credit_sum();
 
+        let snapshot_context = parsed.snapshot_context_usage();
         let history = parsed.history.unwrap_or_default();
         let mut first_emitted_index: Option<usize> = None;
         for (index, turn) in history.into_iter().enumerate() {
@@ -1575,7 +1667,10 @@ pub fn parse_kiro_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
                 .request_count
                 .or_else(|| nested.and_then(|u| u.request_count));
 
-            let ctx_pct = meta.context_usage_percentage.unwrap_or(0.0);
+            let ctx_pct = meta
+                .context_usage_percentage
+                .or_else(|| snapshot_context.get(&index).copied())
+                .unwrap_or(0.0);
             let response_size = meta.response_size.unwrap_or(0);
 
             // Hybrid content/metadata estimation (task 8), used ONLY when no
@@ -1790,6 +1885,7 @@ struct KiroDbAssistantToolUse {
 #[derive(Debug, Deserialize)]
 struct KiroDbUserTurnMetadata {
     usage_info: Option<Vec<KiroDbUsageInfo>>,
+    requests: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1800,6 +1896,8 @@ struct KiroDbUsageInfo {
 
 #[derive(Debug, Deserialize)]
 struct KiroDbRequestMetadata {
+    request_id: Option<Value>,
+    message_id: Option<Value>,
     context_usage_percentage: Option<f64>,
     response_size: Option<usize>,
     // Byte length of the turn's user prompt text. Persisted by Kiro's Auto
@@ -1930,6 +2028,84 @@ impl KiroDbTurn {
 }
 
 impl KiroDbConversation {
+    fn snapshot_context_usage(&self) -> HashMap<usize, f64> {
+        let (Some(history), Some(requests)) = (
+            self.history.as_ref(),
+            self.user_turn_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.requests.as_ref())
+                .and_then(Value::as_array),
+        ) else {
+            return HashMap::new();
+        };
+
+        // The snapshot can repeat requests already counted in history. Use it
+        // only for a missing reading on a history row with both IDs matching
+        // and unambiguous on each side.
+        let mut snapshot = HashMap::new();
+        let mut snapshot_message_counts = HashMap::new();
+        for request in requests {
+            if let Some(id) = request.get("message_id").and_then(kiro_db_id) {
+                *snapshot_message_counts.entry(id).or_insert(0) += 1;
+            }
+            if let Some(id) = request.get("request_id").and_then(kiro_db_id) {
+                snapshot
+                    .entry(id)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(request));
+            }
+        }
+        if snapshot.is_empty() {
+            return HashMap::new();
+        }
+
+        // Discard repeated request IDs on either side, even if only one of
+        // the duplicate entries contains a percentage or matching message ID.
+        let mut matches = HashMap::new();
+        let mut history_message_counts = HashMap::new();
+        for (index, turn) in history.iter().enumerate() {
+            let Some(meta) = turn.request_metadata.as_ref() else {
+                continue;
+            };
+            if let Some(id) = meta
+                .message_id
+                .as_ref()
+                .and_then(kiro_db_id)
+                .filter(|id| snapshot_message_counts.contains_key(id))
+            {
+                *history_message_counts.entry(id).or_insert(0) += 1;
+            }
+            let Some(id) = meta.request_id.as_ref().and_then(kiro_db_id) else {
+                continue;
+            };
+            if let Some(request) = snapshot.get(id).copied().flatten() {
+                matches
+                    .entry(id)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some((index, meta, request)));
+            }
+        }
+
+        matches
+            .into_values()
+            .flatten()
+            .filter_map(|(index, meta, request)| {
+                let message_id = meta.message_id.as_ref().and_then(kiro_db_id)?;
+                if meta.context_usage_percentage.is_some()
+                    || request.get("message_id").and_then(kiro_db_id) != Some(message_id)
+                    || snapshot_message_counts.get(message_id) != Some(&1)
+                    || history_message_counts.get(message_id) != Some(&1)
+                {
+                    return None;
+                }
+                let percentage = request.get("context_usage_percentage")?.as_f64()?;
+                (0.0..=100.0)
+                    .contains(&percentage)
+                    .then_some((index, percentage))
+            })
+            .collect()
+    }
+
     /// Sum of `value` across `user_turn_metadata.usage_info` entries whose
     /// `unit == "credit"`. Returns `0.0` when the metadata or array is absent.
     /// This credit total drives provider-reported cost in task 9.
@@ -1946,6 +2122,10 @@ impl KiroDbConversation {
             })
             .unwrap_or(0.0)
     }
+}
+
+fn kiro_db_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -3028,6 +3208,98 @@ not valid json at all
                 "abc080c47e826767f65b27677d791c66/006924fffc3bc58648f10379cdfd77a6:globalstorage:exec:3067e447-2cda-47c9-a476-536a72d92f31"
             )
         );
+    }
+
+    #[test]
+    fn kiro_chat_metadata_supplies_model_without_counting_snapshot_twice() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir
+            .path()
+            .join("Kiro/User/globalStorage/kiro.kiroagent/workspace-a");
+        fs::create_dir_all(ws.join("executions")).unwrap();
+        let chat = ws.join("opaque.chat");
+        let execution = ws.join("executions/e1");
+        fs::write(
+            &chat,
+            r#"{
+            "executionId":"e1", "chat":[{"role":"bot","content":"ok"}],
+            "metadata":{"modelProvider":"qdev","modelId":" fixture-model "}
+        }"#,
+        )
+        .unwrap();
+        fs::write(
+            &execution,
+            r#"{
+            "executionId":"e1", "status":"succeed",
+            "actions":[{"actionType":"say","output":"a longer reply"}]
+        }"#,
+        )
+        .unwrap();
+        let mut messages = parse_kiro_file(&execution);
+        assert_eq!(messages[0].model_id, "auto");
+        let counts = messages[0].tokens.clone();
+        messages.extend(parse_kiro_file(&chat));
+        assert_eq!(messages[1].model_id, "fixture-model");
+        let kept = suppress_snapshots_covered_by_executions(messages);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].model_id, "fixture-model");
+        assert_eq!(kept[0].tokens, counts);
+    }
+
+    #[test]
+    fn kiro_execution_ignores_nested_and_non_chat_metadata() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir
+            .path()
+            .join("Kiro/User/globalStorage/kiro.kiroagent/workspace-a");
+        fs::create_dir_all(&ws).unwrap();
+        for (file, meta) in [("nested.chat", "qdev"), ("validation.json", "unrelated")] {
+            let snapshot = ws.join(file);
+            let data = serde_json::json!({
+                "executionId": "e1",
+                "chat": [{"role":"bot","content":"ok","modelId":"past-model"}],
+                "metadata": {"modelId": meta}
+            });
+            fs::write(&snapshot, data.to_string()).unwrap();
+            assert_eq!(parse_kiro_file(&snapshot)[0].model_id, "auto");
+        }
+    }
+
+    #[test]
+    fn kiro_execution_model_requires_unambiguous_workspace_evidence() {
+        let chat = |model: &str, ws| {
+            let mut m = make_globalstorage_message("chat", "chat:globalstorage:exec:e1", Some(ws));
+            m.model_id = model.into();
+            m
+        };
+        let execution = make_globalstorage_message("s", "execution:e1", Some("w"));
+        let kept = suppress_snapshots_covered_by_executions(vec![
+            execution.clone(),
+            chat("opus", "w"),
+            chat("sonnet", "w"),
+            chat("opus", "w"),
+        ]);
+        assert_eq!(kept[0].model_id, "auto");
+        let kept = suppress_snapshots_covered_by_executions(vec![
+            execution.clone(),
+            chat("opus", "elsewhere"),
+            chat(" auto ", "w"),
+            chat("QDEV", "w"),
+            chat(" ", "w"),
+        ]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].model_id, "auto");
+        let mut reported = execution.clone();
+        reported.cost = 0.25;
+        reported.mark_provider_reported_cost();
+        let kept = suppress_snapshots_covered_by_executions(vec![chat("opus", "w"), reported]);
+        assert_eq!(kept[0].model_id, "opus");
+        assert!(kept[0].has_authoritative_cost());
+        assert_eq!(kept[0].cost, 0.25);
+        let mut explicit = execution;
+        explicit.model_id = "sonnet".into();
+        let kept = suppress_snapshots_covered_by_executions(vec![explicit, chat("opus", "w")]);
+        assert_eq!(kept[0].model_id, "sonnet");
     }
 
     #[test]
@@ -4144,6 +4416,201 @@ not valid json at all
         }
         drop(conn);
         parse_kiro_sqlite(&db_path)
+    }
+
+    #[test]
+    fn test_kiro_sqlite_recovers_missing_context_from_matching_request() {
+        // Counter projection of the three requests in LoongSuite Pilot's
+        // round3_conv_raw.json capture. The snapshot contains only the first two.
+        let mut conversation = serde_json::json!({
+            "model_info": { "model_id": "auto", "context_window_tokens": 1_000_000 },
+            "history": [
+                { "request_metadata": { "request_id": "r1", "message_id": "m1",
+                    "context_usage_percentage": 0.7571, "user_prompt_length": 331, "response_size": 77 } },
+                { "request_metadata": { "request_id": "r2", "message_id": "m2",
+                    "context_usage_percentage": 0.7695, "response_size": 97 } },
+                { "request_metadata": { "request_id": "r3", "message_id": "m3",
+                    "context_usage_percentage": 0.77570003, "response_size": 110 } }
+            ],
+            "user_turn_metadata": {
+                "usage_info": [{ "value": 0.07503451542288557, "unit": "credit" }],
+                "requests": [
+                    { "request_id": "r1", "message_id": "m1", "context_usage_percentage": 0.7571 },
+                    { "request_id": "r2", "message_id": "m2", "context_usage_percentage": 0.7695 }
+                ]
+            }
+        });
+        for case in ["complete history", "missing second reading"] {
+            if case == "missing second reading" {
+                conversation["history"][1]["request_metadata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("context_usage_percentage");
+            }
+            let messages = parse_kiro_sqlite_rows(&[("/tmp", "round3", &conversation.to_string())]);
+            let prompt_tokens: Vec<_> = messages
+                .iter()
+                .map(|message| message.tokens.input + message.tokens.cache_read)
+                .collect();
+            assert_eq!(prompt_tokens, [7_571, 7_695, 7_757], "{case}");
+            assert_eq!(prompt_tokens.iter().sum::<i64>(), 23_023, "{case}");
+            assert_eq!(
+                messages.iter().map(|m| m.message_count).sum::<i32>(),
+                3,
+                "{case}"
+            );
+            assert_cost_approx(
+                messages.iter().map(|m| m.cost).sum(),
+                0.003001380616915423,
+                case,
+            );
+        }
+    }
+
+    #[test]
+    fn test_kiro_sqlite_snapshot_does_not_replace_or_add_requests() {
+        use serde_json::json;
+
+        let request = json!({
+            "request_id": "r1", "message_id": "m1", "context_usage_percentage": 75
+        });
+        let conversation = json!({
+            "model_info": { "context_window_tokens": 1000 },
+            "history": [{ "request_metadata": {
+                "request_id": "r1", "message_id": "m1", "context_usage_percentage": null,
+                "input_tokens": null, "response_size": 40
+            } }],
+            "user_turn_metadata": { "requests": [request] }
+        });
+        let requests = "/user_turn_metadata/requests";
+        let meta = "/history/0/request_metadata";
+        let cases = [
+            (
+                "different message ID",
+                format!("{requests}/0/message_id"),
+                json!("m2"),
+                1,
+                0,
+            ),
+            (
+                "duplicate snapshot",
+                requests.into(),
+                json!([request, request]),
+                1,
+                0,
+            ),
+            ("malformed snapshot", requests.into(), json!({}), 1, 0),
+            (
+                "invalid percentage",
+                format!("{requests}/0/context_usage_percentage"),
+                json!(101),
+                1,
+                0,
+            ),
+            ("empty ID", format!("{meta}/request_id"), json!(""), 1, 0),
+            ("numeric ID", format!("{meta}/message_id"), json!(1), 1, 0),
+            (
+                "explicit zero",
+                format!("{meta}/context_usage_percentage"),
+                json!(0),
+                1,
+                0,
+            ),
+            (
+                "existing percentage",
+                format!("{meta}/context_usage_percentage"),
+                json!(10),
+                1,
+                100,
+            ),
+            (
+                "measured input",
+                format!("{meta}/input_tokens"),
+                json!(12),
+                1,
+                12,
+            ),
+            (
+                "duplicate history",
+                "/history".into(),
+                json!([
+                    conversation["history"][0],
+                    { "request_metadata": { "request_id": "r1", "message_id": "m2", "response_size": 40 } }
+                ]),
+                2,
+                0,
+            ),
+            (
+                "snapshot-only request",
+                requests.into(),
+                json!([
+                    request,
+                    { "request_id": "r2", "message_id": "m2", "context_usage_percentage": 80 }
+                ]),
+                1,
+                750,
+            ),
+        ];
+        for (case, path, replacement, expected_rows, expected_prompt_tokens) in cases {
+            let mut updated = conversation.clone();
+            *updated.pointer_mut(&path).unwrap() = replacement;
+            let messages = parse_kiro_sqlite_rows(&[("/tmp", "guard", &updated.to_string())]);
+            let prompt_tokens: i64 = messages
+                .iter()
+                .map(|message| message.tokens.input + message.tokens.cache_read)
+                .sum();
+            assert_eq!(messages.len(), expected_rows, "{case}");
+            assert_eq!(prompt_tokens, expected_prompt_tokens, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_kiro_sqlite_snapshot_rejects_duplicate_message_ids() {
+        use serde_json::json;
+
+        let history = json!([
+            { "request_metadata": { "request_id": "r1", "message_id": "m1",
+                "context_usage_percentage": 75, "response_size": 40 } },
+            { "request_metadata": { "request_id": "r2", "message_id": "m1",
+                "response_size": 40 } }
+        ]);
+        let requests = json!([
+            { "request_id": "r1", "message_id": "m1", "context_usage_percentage": 75 },
+            { "request_id": "r2", "message_id": "m1", "context_usage_percentage": 75 }
+        ]);
+        for (case, history, requests, expected) in [
+            (
+                "both sides",
+                history.clone(),
+                requests.clone(),
+                vec![750, 0],
+            ),
+            (
+                "history only",
+                history.clone(),
+                json!([requests[1]]),
+                vec![750, 0],
+            ),
+            (
+                "snapshot only",
+                json!([history[1]]),
+                requests.clone(),
+                vec![0],
+            ),
+        ] {
+            let conversation = json!({
+                "model_info": { "context_window_tokens": 1000 },
+                "history": history,
+                "user_turn_metadata": { "requests": requests }
+            });
+            let messages =
+                parse_kiro_sqlite_rows(&[("/tmp", "duplicate", &conversation.to_string())]);
+            let prompt_tokens: Vec<_> = messages
+                .iter()
+                .map(|message| message.tokens.input + message.tokens.cache_read)
+                .collect();
+            assert_eq!(prompt_tokens, expected, "{case}");
+        }
     }
 
     // Wrap a slice of request_metadata JSON objects into a conversations_v2
@@ -5925,6 +6392,168 @@ not valid json at all
         assert_eq!(messages[0].cost_source, CostSource::ProviderReported);
         assert_eq!(messages[1].cost_source, CostSource::ProviderReported);
         assert_eq!(messages[2].cost_source, CostSource::Unknown);
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_uses_reported_window_for_its_own_turn() {
+        let dir = TempDir::new().unwrap();
+        let mut records = String::new();
+        for window in [
+            serde_json::json!({"sizeTokens": 1_000_000}),
+            serde_json::json!({"sizeTokens": 0}),
+            Value::Null,
+        ] {
+            for payload in [
+                serde_json::json!({"type": "user", "content": "12345678"}),
+                serde_json::json!({
+                    "type": "session_metadata", "key": "contextUsage",
+                    "value": {"usagePercentage": 20}
+                }),
+                serde_json::json!({"type": "assistant", "content": "abcd"}),
+                serde_json::json!({
+                    "type": "usage_summary",
+                    "requestIds": ["request"],
+                    "promptTurnSummaries": [{"unit": "credit", "usage": 1}],
+                    "contextBreakdown": {"window": window},
+                }),
+                serde_json::json!({"type": "turn_end"}),
+            ] {
+                records.push_str(&serde_json::json!({"payload": payload}).to_string());
+                records.push('\n');
+            }
+        }
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_window",
+            r#"{"modelId":"claude-sonnet-5-5"}"#,
+            &records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), 3);
+        for (message, cache_read) in messages.iter().zip([199_998, 39_998, 39_998]) {
+            assert_eq!(message.tokens.input, 2);
+            assert_eq!(message.tokens.output, 1);
+            assert_eq!(message.tokens.cache_read, cache_read);
+            assert_eq!(message.message_count, 1);
+            assert_cost_approx(message.cost, 0.04, "reported window");
+            assert!(message.has_authoritative_cost());
+        }
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_matches_context_samples_to_requests() {
+        use serde_json::json;
+
+        let dir = TempDir::new().unwrap();
+        let ids: &[&str] = &["first", "second", "third"];
+        let duplicates: &[&str] = &["first", "first", "third"];
+        let cases = [
+            ("matched", "[5,10,20]", Some(ids), Some(3), 70_000),
+            (
+                "equal samples",
+                "[5.0009,5.0009,0]",
+                Some(ids),
+                None,
+                20_002,
+            ),
+            ("missing", "[5,20]", Some(ids), Some(3), 40_000),
+            ("extra", "[5,10,15,20]", Some(ids), Some(3), 40_000),
+            ("malformed", "[5,null,20]", Some(ids), Some(3), 40_000),
+            ("out of range", "[5,110,20]", Some(ids), Some(3), 40_000),
+            ("no IDs", "[5,10,20]", None, Some(3), 40_000),
+            (
+                "duplicate IDs",
+                "[5,10,20]",
+                Some(duplicates),
+                Some(3),
+                40_000,
+            ),
+            ("count disagrees", "[5,10,20]", Some(ids), Some(4), 40_000),
+        ];
+        let mut records = String::new();
+        for (_, percentages, ids, model_calls, _) in &cases {
+            let mut payloads = vec![
+                json!({"type": "user", "content": "12345678"}),
+                json!({"type": "tool_result", "content": "abcd"}),
+            ];
+            let percentages: Vec<Value> = serde_json::from_str(percentages).unwrap();
+            payloads.extend(percentages.into_iter().map(|pct| {
+                json!({
+                    "type": "session_metadata", "key": "contextUsage",
+                    "value": {"usagePercentage": pct}
+                })
+            }));
+            payloads.extend([
+                json!({"type": "assistant", "content": "done"}),
+                json!({
+                    "type": "usage_summary",
+                    "requestIds": ids,
+                    "promptTurnSummaries": [{"unit": "credit", "usage": 1}],
+                    "contextBreakdown": model_calls.map(|count| json!({"modelCalls": count})),
+                }),
+                json!({"type": "turn_end"}),
+            ]);
+            for payload in payloads {
+                records.push_str(&json!({"payload": payload}).to_string());
+                records.push('\n');
+            }
+        }
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_context_samples",
+            r#"{"modelId":"claude-sonnet-5-5"}"#,
+            &records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), cases.len());
+        for (message, (case, _, ids, _, prompt_tokens)) in messages.iter().zip(cases) {
+            assert_eq!(message.tokens.input, 3, "{case}");
+            assert_eq!(message.tokens.output, 1, "{case}");
+            assert_eq!(message.tokens.cache_read, prompt_tokens - 3, "{case}");
+            assert_eq!(
+                message.message_count,
+                if ids.is_none() { 1 } else { 3 },
+                "{case}"
+            );
+            assert_cost_approx(message.cost, 0.04, case);
+            assert!(message.has_authoritative_cost(), "{case}");
+        }
+    }
+
+    #[test]
+    fn test_parse_kiro_ide_sums_requests_using_reported_window() {
+        let dir = TempDir::new().unwrap();
+        let records = r#"{"payload":{"type":"user","content":"12345678"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":5}}}
+{"payload":{"type":"tool_result","content":"abcd"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":10}}}
+{"payload":{"type":"assistant","content":"done"}}
+{"payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":20}}}
+{"payload":{"type":"usage_summary","requestIds":["first","second","third"],"promptTurnSummaries":[{"unit":"credit","usage":1}],"contextBreakdown":{"modelCalls":3,"window":{"sizeTokens":1000000}}}}
+{"payload":{"type":"turn_end"}}
+"#;
+        let path = create_ide_session_files(
+            &dir,
+            "ws",
+            "sess_reported_window_requests",
+            r#"{"modelId":"claude-sonnet-5-5"}"#,
+            records,
+        );
+        let messages = parse_kiro_file(&path);
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(message.tokens.input, 3);
+        assert_eq!(message.tokens.input + message.tokens.cache_read, 350_000);
+        assert_eq!(message.tokens.output, 1);
+        assert_eq!(message.message_count, 3);
+        assert_cost_approx(
+            message.cost,
+            0.04,
+            "three requests with the reported window",
+        );
+        assert!(message.has_authoritative_cost());
     }
 
     #[test]

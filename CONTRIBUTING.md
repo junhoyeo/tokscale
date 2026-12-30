@@ -2,6 +2,18 @@
 
 Thanks for your interest in improving Tokscale. This guide covers the development workflow and the most common contribution — adding support for a new AI coding client. For commit-message and pull-request conventions, see [`AGENTS.md`](./AGENTS.md).
 
+## New client adoption
+
+Before writing code for a new built-in client, verify that it meets **at least one** of these requirements:
+
+- **200+ followers** on the client's official X (Twitter) account. Personal accounts (including founders' accounts) and parent company accounts do not count.
+- **500+ GitHub stars** on the client's own repository.
+- **10,000+ downloads** of the client's official package from one public registry over the last seven complete UTC days.
+
+Use the client's own numbers. Do not count adoption of an upstream project or SDK, even for a fork. If you cannot verify at least one requirement from public sources, do not start work or open a PR.
+
+Include the count, date (UTC), and public source links in the PR description. Meeting a requirement qualifies the client for review, not automatic inclusion. Fixes to existing clients are exempt.
+
 ## Licensing and the CLA
 
 - The CLI and core library (`crates/`) are under the [MIT License](./LICENSE). The web app (`packages/frontend`) is under the GNU AGPL v3.0; see [`packages/frontend/LICENSING.md`](./packages/frontend/LICENSING.md).
@@ -44,7 +56,7 @@ CI routes changes to the smallest relevant checks: Rust format, Clippy, and test
 
 A "client" is one AI coding tool whose local session logs Tokscale scans, parses, and reports (Claude Code, Codex, Cursor, and so on). A complete integration spans three areas — the Rust core, the CLI, and the web frontend — and the frontend half is required even though the Rust build passes without it. The single most common mistake is registering a client only in Rust: the CLI then scans and submits usage for it, but the server rejects every submission that includes it. See [Registry enforcement](#registry-enforcement) for why.
 
-Work through the checklist in order.
+[Verify adoption](#new-client-adoption) first, then work through the checklist in order.
 
 ### 1. Register the client (Rust core)
 
@@ -90,14 +102,11 @@ In `crates/tokscale-cli/src/main.rs`, add the `ClientFilter` variant and its two
 
 ### 5. Register the client on the web frontend (required)
 
-This is the step that is easy to miss and that breaks real usage. Add the `id` to the frontend registry:
+Run `python3 scripts/generate-client-registry.py` (Python 3.10 or later) from the repository root after updating `clients.rs`. Commit the resulting `packages/frontend/src/lib/clients.generated.ts` change; do not edit that file by hand. Its `SUPPORTED_CLIENT_TYPES` list gates `POST /api/submit`: a submission containing an unrecognized client ID is rejected in full.
 
-- `packages/frontend/src/lib/types.ts` — add the `id` to `SUPPORTED_CLIENT_TYPES`. **This list gates `POST /api/submit`.** A submission that contains any client id not in this list is rejected in full, so a client missing here cannot submit at all.
-- `packages/frontend/src/lib/constants.ts` — add the `id` to all three per-client registries: `SOURCE_DISPLAY_NAMES` (human-readable name), `SOURCE_LOGOS` (logo URL — see step 6), and `SOURCE_COLORS` (a chart color that reads well in both light and dark themes).
+In `packages/frontend/src/lib/constants.ts`, add the `id` to `SOURCE_DISPLAY_NAMES` (human-readable name), `SOURCE_LOGOS` (logo URL; see step 6), and `SOURCE_COLORS` (a chart color that reads well in both light and dark themes). Each is a `Record<ClientType, …>`, so TypeScript reports missing entries once you regenerate the list.
 
-Because those three are `Record<ClientType, …>`, `tsc` fails to compile once the id is in `SUPPORTED_CLIENT_TYPES` until each has an entry — so if you start with `types.ts`, the type checker guides you through the rest.
-
-The frontend registry contract test also reads the Rust `define_clients!` list, validates each id through the submit schema, and checks its display name, logo, and color. Frontend CI is explicitly triggered by `clients.rs`, so adding a Rust client without completing this step fails before merge.
+Frontend CI runs when `clients.rs` changes. It checks that the generated list is up to date and verifies that each Rust client ID passes submission validation and has a display name, logo, and color.
 
 ### 6. Add the logo asset
 
@@ -124,7 +133,7 @@ Some registries fail the build when they are incomplete; others fail silently at
 | `define_clients!` sequential index | Rust compile-time assertion | Build fails |
 | `CLIENT_UI` array | Rust fixed-size array | Build fails |
 | `SOURCE_DISPLAY_NAMES` / `SOURCE_LOGOS` / `SOURCE_COLORS` | TypeScript `Record<ClientType>` + frontend registry contract test | Type check or CI test fails |
-| **`SUPPORTED_CLIENT_TYPES`** | **Frontend registry contract test, triggered by Rust registry changes** | **CI fails before a server-rejected client ships** |
+| **`SUPPORTED_CLIENT_TYPES`** | **Generated registry check and frontend registry contract test, triggered by Rust registry changes** | **CI fails before a server-rejected client ships** |
 | Scanner + `lib.rs` dispatch | Nothing | Client is defined but scans and reports no data |
 | Logo asset file | Frontend registry contract test, triggered by asset changes | CI fails for a missing GitHub CDN asset |
 

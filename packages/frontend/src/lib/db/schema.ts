@@ -17,6 +17,7 @@ import {
   check,
 } from "drizzle-orm/pg-core";
 import { relations, sql } from "drizzle-orm";
+import type { McpVisibility } from "@/lib/hiddenUsage/mcp";
 import {
   USERS_USERNAME_LOWER_UNIQUE_INDEX,
   usernameLowerExpression,
@@ -32,6 +33,13 @@ export const users = pgTable(
     githubId: integer("github_id").notNull().unique(),
     username: varchar("username", { length: 39 }).notNull().unique(),
     displayName: varchar("display_name", { length: 255 }),
+    /**
+     * When true, `display_name` was explicitly set by the user in Settings and
+     * must not be overwritten by GitHub OAuth logins or profile syncs until
+     * cleared. Intentionally unindexed — only read on already-indexed user
+     * lookups during auth/sync and settings updates.
+     */
+    displayNameCustom: boolean("display_name_custom").notNull().default(false),
     avatarUrl: text("avatar_url"),
     email: varchar("email", { length: 255 }),
     /**
@@ -48,6 +56,18 @@ export const users = pgTable(
      * join against users.
      */
     leaderboardHidden: boolean("leaderboard_hidden").notNull().default(false),
+    /**
+     * Clients and models the user chose not to list by name on public pages.
+     * Display only: totals, ranks and the stored usage rows are unchanged,
+     * and the profile shows what is hidden as one unnamed "hidden" amount.
+     * MCP visibility is also display-only and persists across submissions.
+     * See lib/hiddenUsage for the matching rules. NULL when nothing is hidden.
+     */
+    hiddenUsage: jsonb("hidden_usage").$type<{
+      clients: string[];
+      models: string[];
+      mcp?: McpVisibility;
+    }>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -73,12 +93,47 @@ export const usersRelations = relations(users, ({ many }) => ({
   apiTokens: many(apiTokens),
   submissions: many(submissions),
   submittedDevices: many(submittedDevices),
+  previousUsernames: many(userPreviousUsernames),
   groupMemberships: many(groupMembers, { relationName: "memberUser" }),
   createdGroups: many(groups, { relationName: "groupCreator" }),
   createdGroupInvites: many(groupInvites, { relationName: "groupInviteCreator" }),
   moderationActionsReceived: many(moderationActions, { relationName: "moderationTarget" }),
   moderationActionsTaken: many(moderationActions, { relationName: "moderationActor" }),
 }));
+
+// ============================================================================
+// USER PREVIOUS USERNAMES
+// ============================================================================
+export const userPreviousUsernames = pgTable(
+  "user_previous_usernames",
+  {
+    usernameLower: varchar("username_lower", { length: 39 }).primaryKey(),
+    username: varchar("username", { length: 39 }).notNull(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    changedAt: timestamp("changed_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_user_previous_usernames_user_id").on(table.userId),
+    check(
+      "user_previous_usernames_lower_check",
+      sql`${table.usernameLower} = lower(${table.username})`
+    ),
+  ]
+);
+
+export const userPreviousUsernamesRelations = relations(
+  userPreviousUsernames,
+  ({ one }) => ({
+    user: one(users, {
+      fields: [userPreviousUsernames.userId],
+      references: [users.id],
+    }),
+  })
+);
 
 // ============================================================================
 // SESSIONS
@@ -956,3 +1011,12 @@ export const exploreCacheRevision = pgTable(
   },
   (table) => [check("explore_cache_revision_singleton", sql`${table.id} = 1`)],
 );
+
+// One replaceable result per expensive Explore query, not a history of refreshes.
+export const exploreSnapshots = pgTable("explore_snapshots", {
+  slot: text("slot").primaryKey(),
+  version: text("version").notNull(),
+  revision: bigint("revision", { mode: "bigint" }).notNull(),
+  refreshedAt: timestamp("refreshed_at", { withTimezone: true }).notNull(),
+  payload: text("payload").notNull(),
+});

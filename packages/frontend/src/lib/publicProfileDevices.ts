@@ -8,6 +8,10 @@ import {
   normalizeUsernameCacheKey,
   usernameEqualsIgnoreCase,
 } from "@/lib/db/usernameLookup";
+import {
+  findCanonicalUsernameByPreviousUsername,
+  usernameRedirectStatus,
+} from "@/lib/db/previousUsernames";
 import { deviceDisplayLabel, toIsoString } from "@/lib/devices/shared";
 
 export interface PublicProfileDevicesRouteParams {
@@ -25,7 +29,7 @@ export interface PublicProfileDevicesRouteParams {
  * the user just submitted from is always first.
  */
 export async function getPublicProfileDevicesResponse(
-  _request: Request,
+  request: Request,
   { params }: PublicProfileDevicesRouteParams,
 ) {
   try {
@@ -44,38 +48,20 @@ export async function getPublicProfileDevicesResponse(
 
     const user = getSingleUsernameMatch(matchingUsers, username);
     if (!user) {
+      const redirectedUsername = await findCanonicalUsernameByPreviousUsername(
+        db,
+        username,
+      );
+      if (redirectedUsername) {
+        const redirectUrl = new URL(request.url);
+        redirectUrl.pathname = `/api/users/${encodeURIComponent(redirectedUsername)}/devices`;
+        return NextResponse.redirect(
+          redirectUrl,
+          usernameRedirectStatus(username, redirectedUsername),
+        );
+      }
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
-
-    const rows = await db
-      .select({
-        id: submittedDevices.id,
-        deviceKey: submittedDevices.deviceKey,
-        displayName: submittedDevices.displayName,
-        createdAt: submittedDevices.createdAt,
-        lastSubmittedAt: submittedDevices.lastSubmittedAt,
-        totalTokens: sql<string>`COALESCE(SUM(${dailyBreakdown.tokens}), 0)`,
-        totalCost: sql<string>`COALESCE(SUM(${dailyBreakdown.cost}), 0)`,
-        inputTokens: sql<string>`COALESCE(SUM(${dailyBreakdown.inputTokens}), 0)`,
-        outputTokens: sql<string>`COALESCE(SUM(${dailyBreakdown.outputTokens}), 0)`,
-        activeDays: sql<number>`COUNT(DISTINCT CASE WHEN ${dailyBreakdown.tokens} > 0 OR ${dailyBreakdown.cost} > 0 THEN ${dailyBreakdown.date} END)::int`,
-        firstDay: sql<string | null>`MIN(${dailyBreakdown.date})`,
-        lastDay: sql<string | null>`MAX(${dailyBreakdown.date})`,
-      })
-      .from(submittedDevices)
-      .leftJoin(dailyBreakdown, eq(dailyBreakdown.submittedDeviceId, submittedDevices.id))
-      .where(eq(submittedDevices.userId, user.id))
-      .groupBy(
-        submittedDevices.id,
-        submittedDevices.deviceKey,
-        submittedDevices.displayName,
-        submittedDevices.createdAt,
-        submittedDevices.lastSubmittedAt
-      )
-      .orderBy(
-        sql`${submittedDevices.lastSubmittedAt} DESC NULLS LAST`,
-        desc(submittedDevices.createdAt)
-      );
 
     return NextResponse.json({
       user: {
@@ -83,24 +69,7 @@ export async function getPublicProfileDevicesResponse(
         displayName: user.displayName,
         avatarUrl: user.avatarUrl,
       },
-      devices: rows.map((row) => ({
-        id: row.id,
-        deviceKey: row.deviceKey,
-        // Public consumers render the resolved fallback label; `customName`
-        // carries the raw nullable value so owners (settings UI) can
-        // distinguish "user typed this" from "fallback label".
-        displayName: deviceDisplayLabel(row.deviceKey, row.displayName),
-        customName: row.displayName,
-        createdAt: toIsoString(row.createdAt),
-        lastSubmittedAt: toIsoString(row.lastSubmittedAt),
-        totalTokens: Number(row.totalTokens) || 0,
-        totalCost: Number(row.totalCost) || 0,
-        inputTokens: Number(row.inputTokens) || 0,
-        outputTokens: Number(row.outputTokens) || 0,
-        activeDays: Number(row.activeDays) || 0,
-        firstDay: row.firstDay,
-        lastDay: row.lastDay,
-      })),
+      devices: await getPublicProfileDevices(user.id),
     });
   } catch (error) {
     console.error("Get user devices error:", error);
@@ -111,28 +80,67 @@ export async function getPublicProfileDevicesResponse(
   }
 }
 
-export async function loadPublicProfileDevicesForPage(
-  username: string,
-): Promise<unknown[]> {
-  const load = unstable_cache(
-    async (): Promise<unknown[]> => {
-      const response = await getPublicProfileDevicesResponse(
-        new Request(
-          `http://tokscale.internal/api/users/${encodeURIComponent(username)}/devices`,
-        ),
-        { params: Promise.resolve({ username }) },
-      );
-      if (!response.ok) return [];
+async function getPublicProfileDevices(userId: string) {
+  const rows = await db
+    .select({
+      id: submittedDevices.id,
+      deviceKey: submittedDevices.deviceKey,
+      displayName: submittedDevices.displayName,
+      createdAt: submittedDevices.createdAt,
+      lastSubmittedAt: submittedDevices.lastSubmittedAt,
+      totalTokens: sql<string>`COALESCE(SUM(${dailyBreakdown.tokens}), 0)`,
+      totalCost: sql<string>`COALESCE(SUM(${dailyBreakdown.cost}), 0)`,
+      inputTokens: sql<string>`COALESCE(SUM(${dailyBreakdown.inputTokens}), 0)`,
+      outputTokens: sql<string>`COALESCE(SUM(${dailyBreakdown.outputTokens}), 0)`,
+      activeDays: sql<number>`COUNT(DISTINCT CASE WHEN ${dailyBreakdown.tokens} > 0 OR ${dailyBreakdown.cost} > 0 THEN ${dailyBreakdown.date} END)::int`,
+      firstDay: sql<string | null>`MIN(${dailyBreakdown.date})`,
+      lastDay: sql<string | null>`MAX(${dailyBreakdown.date})`,
+    })
+    .from(submittedDevices)
+    .leftJoin(dailyBreakdown, eq(dailyBreakdown.submittedDeviceId, submittedDevices.id))
+    .where(eq(submittedDevices.userId, userId))
+    .groupBy(
+      submittedDevices.id,
+      submittedDevices.deviceKey,
+      submittedDevices.displayName,
+      submittedDevices.createdAt,
+      submittedDevices.lastSubmittedAt
+    )
+    .orderBy(
+      sql`${submittedDevices.lastSubmittedAt} DESC NULLS LAST`,
+      desc(submittedDevices.createdAt)
+    );
 
-      const data = (await response.json()) as { devices?: unknown };
-      return Array.isArray(data.devices) ? data.devices : [];
-    },
-    ["public-profile-devices-page", username],
+  return rows.map((row) => ({
+    id: row.id,
+    deviceKey: row.deviceKey,
+    // Public consumers render the resolved fallback label; `customName`
+    // carries the raw nullable value so owners (settings UI) can
+    // distinguish "user typed this" from "fallback label".
+    displayName: deviceDisplayLabel(row.deviceKey, row.displayName),
+    customName: row.displayName,
+    createdAt: toIsoString(row.createdAt),
+    lastSubmittedAt: toIsoString(row.lastSubmittedAt),
+    totalTokens: Number(row.totalTokens) || 0,
+    totalCost: Number(row.totalCost) || 0,
+    inputTokens: Number(row.inputTokens) || 0,
+    outputTokens: Number(row.outputTokens) || 0,
+    activeDays: Number(row.activeDays) || 0,
+    firstDay: row.firstDay,
+    lastDay: row.lastDay,
+  }));
+}
+
+export function loadPublicProfileDevicesForPage(user: {
+  id: string;
+  username: string;
+}) {
+  return unstable_cache(
+    () => getPublicProfileDevices(user.id),
+    ["public-profile-devices-page", user.id, user.username],
     {
       revalidate: 60,
-      tags: [`user:${normalizeUsernameCacheKey(username)}`],
+      tags: [`user:${normalizeUsernameCacheKey(user.username)}`],
     },
-  );
-
-  return load();
+  )();
 }

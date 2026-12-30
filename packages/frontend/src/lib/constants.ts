@@ -72,6 +72,8 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   workbuddy: "WorkBuddy",
   "devin-cli": "Devin CLI",
   "devin-desktop": "Devin Desktop",
+  "devin-cloud": "Devin Cloud",
+  "factory-cloud": "Factory Cloud",
   senpi: "Senpi (OmO Native)",
   augment: "Augment Code",
   kimchi: "Kimchi",
@@ -92,6 +94,8 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   qoder: "Qoder",
   capy: "Capy",
   raven: "Raven",
+  empryo: "Empryo",
+  codeaf: "Code AF",
   vllm: "vLLM",
 };
 
@@ -148,6 +152,8 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
     "https://static.workbuddy.cn/web/agents/008054d6beaaf4a83e2d049e982e1244560726dc/assets/share-logo.png",
   "devin-cli": `${GITHUB_CDN_BASE}/client-devin.jpg`,
   "devin-desktop": `${GITHUB_CDN_BASE}/client-devin.jpg`,
+  "devin-cloud": `${GITHUB_CDN_BASE}/client-devin.jpg`,
+  "factory-cloud": `${GITHUB_CDN_BASE}/client-droid.png`,
   senpi: `${GITHUB_CDN_BASE}/client-senpi.png`,
   augment: "https://github.com/augmentcode.png",
   kimchi: "https://github.com/getkimchi.png",
@@ -169,6 +175,8 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
   qoder: "https://github.com/alibaba.png",
   capy: `${GITHUB_CDN_BASE}/client-capy.png`,
   raven: "/assets/v2/agents/raven.png",
+  empryo: `${GITHUB_CDN_BASE}/client-empryo.png`,
+  codeaf: `${GITHUB_CDN_BASE}/client-codeaf.png`,
   vllm: "https://github.com/vllm-project.png",
 };
 
@@ -218,6 +226,8 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   workbuddy: "#2563EB",
   "devin-cli": "#334155",
   "devin-desktop": "#334155",
+  "devin-cloud": "#334155",
+  "factory-cloud": "#1F1D1C",
   senpi: "#2F6F63",
   augment: "#9333EA",
   kimchi: "#14B8A6",
@@ -238,6 +248,10 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   qoder: "#FF4D00",
   capy: "#B07C4F",
   raven: "#6366F1",
+  // Empryo's brand pigment: a green that stays legible on both paper themes.
+  empryo: "#1ACB1A",
+  // Code AF: a burnt orange that stays legible on both paper themes.
+  codeaf: "#C2410C",
   vllm: "#0874B9",
 };
 

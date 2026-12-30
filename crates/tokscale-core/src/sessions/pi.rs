@@ -270,6 +270,9 @@ pub struct PiSessionEntry {
     #[serde(rename = "modelId")]
     pub model_id: Option<String>,
     pub name: Option<String>,
+    /// OMP `session_init` records name the agent definition a subagent runs as.
+    #[serde(default, deserialize_with = "deserialize_standalone_field")]
+    pub agent: Option<String>,
     /// Present on `title_change` entries.
     pub title: Option<String>,
     #[serde(rename = "targetId")]
@@ -369,7 +372,7 @@ pub struct PiUsageCost {
 }
 
 impl PiUsage {
-    fn reported_cost(&self) -> Option<f64> {
+    pub(crate) fn reported_cost(&self) -> Option<f64> {
         self.cost
             .as_ref()
             .and_then(|cost| cost.total)
@@ -388,7 +391,7 @@ impl PiUsage {
         self.to_breakdown_inner(false)
     }
 
-    fn to_operation_breakdown(&self) -> TokenBreakdown {
+    pub(crate) fn to_operation_breakdown(&self) -> TokenBreakdown {
         self.to_breakdown_inner(true)
     }
 
@@ -426,7 +429,7 @@ impl PiUsage {
     }
 }
 
-fn is_generated_id(value: &str) -> bool {
+pub(crate) fn is_generated_id(value: &str) -> bool {
     (value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         || (value.len() == 36
             && value.bytes().enumerate().all(|(index, byte)| {
@@ -698,7 +701,7 @@ struct PiEmittedRecord<'a> {
     uses_reported_cost: bool,
 }
 
-const PI_TOOLS_SUMMARIES_MODEL: &str = "tools/summaries";
+pub(crate) const PI_TOOLS_SUMMARIES_MODEL: &str = "tools/summaries";
 
 /// Trimmed field value, or `None` when it is absent or only whitespace.
 /// Applied to the record types this parser newly counts, whose identifiers
@@ -942,6 +945,18 @@ fn parse_pi_format_file_inner(
             if let (Some(model), Some(provider)) = (clean_model, clean_provider) {
                 last_model = Some(model.to_string());
                 last_provider = Some(provider.to_string());
+            }
+            observer.observe_entry(&entry, None);
+            return ControlFlow::Continue(());
+        }
+
+        // OMP names a subagent's agent definition only on `session_init`; its
+        // file name is the task label, not the agent.
+        if entry.entry_type == "session_init" && client == ClientId::Omp.as_str() {
+            if let Some(name) = entry.agent.as_deref().map(str::trim).filter(|name| {
+                !name.is_empty() && accepts_replacement_field(name, options.lossy_line_reader)
+            }) {
+                agent = Some(name.to_string());
             }
             observer.observe_entry(&entry, None);
             return ControlFlow::Continue(());

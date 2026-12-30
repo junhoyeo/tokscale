@@ -7,6 +7,10 @@ import {
   getSingleUsernameMatch,
   usernameEqualsIgnoreCase,
 } from "@/lib/db/usernameLookup";
+import {
+  findCanonicalUsernameByPreviousUsername,
+  usernameRedirectStatus,
+} from "@/lib/db/previousUsernames";
 
 export async function GET(
   request: Request,
@@ -14,18 +18,29 @@ export async function GET(
 ) {
   try {
     const { username } = await params;
-    const session = await getSessionFromRequest(request);
     const userRows = await db
       .select({ id: users.id, username: users.username })
       .from(users)
       .where(usernameEqualsIgnoreCase(username))
       .limit(USERNAME_LOOKUP_LIMIT);
     const user = getSingleUsernameMatch(userRows, username);
-
     if (!user) {
+      const redirectedUsername = await findCanonicalUsernameByPreviousUsername(
+        db,
+        username,
+      );
+      if (redirectedUsername) {
+        const redirectUrl = new URL(request.url);
+        redirectUrl.pathname = `/api/users/${encodeURIComponent(redirectedUsername)}/groups`;
+        return NextResponse.redirect(
+          redirectUrl,
+          usernameRedirectStatus(username, redirectedUsername),
+        );
+      }
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
+    const session = await getSessionFromRequest(request);
     const showPrivate = session?.id === user.id;
     const rows = await db
       .select({

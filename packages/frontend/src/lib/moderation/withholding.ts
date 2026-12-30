@@ -28,8 +28,12 @@ export const WITHHOLDING_MAX_TOKENS_PER_MESSAGE = 100_000_000;
  * BB falls back to the cumulative `tokenUsage.total` when `last` is absent or
  * zero, so its first such snapshot is one message carrying accumulated tokens.
  * Claude and cc-mirror variants merge count-neutral advisor/tool-result tokens
- * into model buckets that can also contain counted assistant messages. Once
- * aggregated, those supplementary tokens cannot be subtracted reliably.
+ * into model buckets that can also contain counted assistant messages. Devin
+ * Cloud Analytics rows are grouped by UTC day, session, and model, and Factory
+ * Cloud Analytics rows by UTC day and model, rather than by individual
+ * inference. For Cursor we count usage events or CSV rows, not the individual
+ * model calls they may cover. The inference count cannot be recovered from
+ * these aggregates.
  *
  * Daily and lifetime token ceilings still apply to these clients, but dividing
  * their cumulative token bucket by `messages` does not measure a single LLM
@@ -43,8 +47,11 @@ export const NON_PER_INFERENCE_MESSAGE_CLIENTS = [
   "codex",
   "copilot",
   "crush",
+  "cursor",
+  "devin-cloud",
   "devin-desktop",
   "droid",
+  "factory-cloud",
   "fx",
   "goose",
   "grok",

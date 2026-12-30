@@ -26,44 +26,86 @@ pub fn capitalize(s: &str) -> String {
     }
 }
 
-/// Reads a secret from the platform credential store.
-///
-/// `service` means different things per platform, because the two stores have
-/// different lookup semantics and the same string cannot serve both:
-///
-/// * macOS: `security find-generic-password -s <service>` matches on the
-///   *service attribute alone* and ignores the account, so a bare service name
-///   resolves whatever account the item was stored under.
-/// * Windows: the Credential Manager has no service attribute. `CredReadW` is
-///   an exact match on the full `TargetName` and supports no wildcards, so the
-///   caller must pass a complete target name. For anything written by Go's
-///   `go-keyring` (which is what `gh` uses) that is `"<service>:<username>"`,
-///   never the bare `"<service>"` — see `copilot::gh_wincred_targets`.
-pub fn read_keychain(service: &str) -> Result<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("security")
-            .args(["find-generic-password", "-s", service, "-w"])
-            .output()?;
-        if !out.status.success() {
-            anyhow::bail!("Keychain lookup failed for service '{service}'");
+/// API region for providers that operate separate global and mainland-China hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApiRegion {
+    Global,
+    Cn,
+}
+
+/// Parses an optional region override (`cn`/`cn_zh`/`cn-zh`/`china`/`zh` or
+/// `global`/`global_en`/`global-en`/`intl`/`international`/`en`/`us`,
+/// case-insensitive). `None` or blank values default to [`ApiRegion::Global`].
+/// Unrecognized non-empty values return an error so a typo does not silently
+/// send regional credentials to the wrong host.
+pub(crate) fn parse_api_region(region: Option<&str>, env_name: &str) -> Result<ApiRegion> {
+    let Some(raw) = region.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ApiRegion::Global);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "cn" | "cn_zh" | "cn-zh" | "china" | "zh" => Ok(ApiRegion::Cn),
+        "global" | "global_en" | "global-en" | "intl" | "international" | "en" | "us" => {
+            Ok(ApiRegion::Global)
         }
-        Ok(String::from_utf8(out.stdout)?.trim_end().to_string())
+        _ => anyhow::bail!("Unrecognized {env_name} value `{raw}` (expected `cn` or `global`)"),
     }
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        // The caller supplies a full Windows target name here; this helper
-        // does not compose one, because the composition rule belongs to
-        // whichever library wrote the credential.
-        read_wincred(service)
-    }
+/// Returns true when a region string selects mainland-China API endpoints.
+pub(crate) fn is_cn_region(region: Option<&str>) -> bool {
+    matches!(parse_api_region(region, "API_REGION"), Ok(ApiRegion::Cn))
+}
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = service;
-        anyhow::bail!("Keychain lookup is only available on macOS and Windows");
+/// Returns the first non-empty trimmed `(name, value)` pair from `vars` via
+/// `lookup`. Empty or whitespace-only values are skipped so an exported blank
+/// variable does not mask a fallback variable.
+pub(super) fn first_non_empty_with_name_from(
+    vars: &[&'static str],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<(&'static str, String)> {
+    vars.iter().find_map(|&name| {
+        let value = lookup(name)?;
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some((name, trimmed.to_string()))
+        }
+    })
+}
+
+/// Reads the first non-empty trimmed `(name, value)` environment variable pair
+/// from `vars`.
+pub(crate) fn first_non_empty_env_with_name(
+    vars: &[&'static str],
+) -> Option<(&'static str, String)> {
+    first_non_empty_with_name_from(vars, |name| std::env::var(name).ok())
+}
+
+/// Reads the first non-empty trimmed environment variable from `vars`.
+pub(crate) fn first_non_empty_env(vars: &[&'static str]) -> Option<String> {
+    first_non_empty_env_with_name(vars).map(|(_, value)| value)
+}
+
+/// Reads a secret from the macOS Keychain by service name.
+///
+/// `security find-generic-password -s <service> -w` matches on the *service
+/// attribute alone* and ignores the account, so a bare service name resolves
+/// whatever account the item was stored under.
+///
+/// Compiled only on macOS so Windows callers cannot accidentally pass a bare
+/// macOS service name to `CredReadW`. Windows callers with a verified full
+/// `TargetName` contract must call `read_wincred` directly under
+/// `#[cfg(target_os = "windows")]` — see `copilot::read_gh_wincred`.
+#[cfg(target_os = "macos")]
+pub fn read_keychain(service: &str) -> Result<String> {
+    let out = std::process::Command::new("security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!("Keychain lookup failed for service '{service}'");
     }
+    Ok(String::from_utf8(out.stdout)?.trim_end().to_string())
 }
 
 /// Outcome of a credential-store lookup that keeps "absent" apart from
@@ -144,35 +186,35 @@ pub(super) fn classify_keychain_lookup(
     }
 }
 
-/// Looks up `service` and reports whether it is found, missing, or present
-/// but unreadable. Unlike [`read_keychain`], this distinguishes the last two
-/// on macOS. Other platforms keep [`read_keychain`]'s lookup unchanged and
-/// report every failure as `Missing`.
+/// Looks up `service` in the macOS Keychain and reports whether it is found,
+/// missing, or present but unreadable.
+///
+/// Compiled only on macOS so non-macOS callers cannot pass a bare service name
+/// into a Windows Credential Manager lookup; see `read_wincred` for the exact
+/// `TargetName` entry point on Windows.
+#[cfg(target_os = "macos")]
 pub fn keychain_lookup(service: &str) -> KeychainLookup {
-    #[cfg(target_os = "macos")]
-    {
-        let security = |args: &[&str]| {
-            std::process::Command::new("security")
-                .args(args)
-                .output()
-                .map(|out| SecurityRun {
-                    code: out.status.code(),
-                    stdout: out.stdout,
-                    stderr: out.stderr,
-                })
-        };
-        classify_keychain_lookup(
-            security(&["find-generic-password", "-s", service, "-w"]),
-            || security(&["find-generic-password", "-s", service]),
-        )
-    }
+    keychain_lookup_macos(service, None)
+}
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        read_keychain(service)
-            .map(KeychainLookup::Found)
-            .unwrap_or(KeychainLookup::Missing)
+#[cfg(target_os = "macos")]
+pub(super) fn keychain_lookup_macos(service: &str, account: Option<&str>) -> KeychainLookup {
+    let security = |args: &[&str]| {
+        std::process::Command::new("security")
+            .args(args)
+            .output()
+            .map(|out| SecurityRun {
+                code: out.status.code(),
+                stdout: out.stdout,
+                stderr: out.stderr,
+            })
+    };
+    let mut args = vec!["find-generic-password", "-s", service];
+    if let Some(account) = account {
+        args.extend(["-a", account]);
     }
+    args.push("-w");
+    classify_keychain_lookup(security(&args), || security(&args[..args.len() - 1]))
 }
 
 /// Reads a credential blob from the Windows Credential Manager.
@@ -540,6 +582,68 @@ mod tests {
         );
 
         assert_eq!(label, "resets Jul 18 08:43");
+    }
+
+    #[test]
+    fn parse_api_region_accepts_known_aliases_and_rejects_typos() {
+        for value in ["cn", "CN", " cn_zh ", "cn-zh", "China", "ZH"] {
+            assert_eq!(
+                parse_api_region(Some(value), "MINIMAX_API_REGION").unwrap(),
+                ApiRegion::Cn,
+                "expected CN for {value:?}"
+            );
+            assert!(is_cn_region(Some(value)));
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("global"),
+            Some("global_en"),
+            Some("global-en"),
+            Some("intl"),
+            Some("international"),
+            Some("en"),
+            Some("us"),
+        ] {
+            assert_eq!(
+                parse_api_region(value, "MINIMAX_API_REGION").unwrap(),
+                ApiRegion::Global,
+                "expected Global for {value:?}"
+            );
+            assert!(!is_cn_region(value));
+        }
+
+        let err = parse_api_region(Some("china-mainland"), "ZAI_API_REGION").unwrap_err();
+        assert!(err.to_string().contains("ZAI_API_REGION"));
+        assert!(err.to_string().contains("china-mainland"));
+    }
+
+    #[test]
+    fn first_non_empty_with_name_from_skips_blank_values_and_preserves_precedence() {
+        let env = |k: &str| match k {
+            "PRIMARY" => Some("   ".to_string()),
+            "FALLBACK" => Some("  secret-key \n".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            first_non_empty_with_name_from(&["PRIMARY", "FALLBACK"], env),
+            Some(("FALLBACK", "secret-key".to_string()))
+        );
+
+        let override_env = |k: &str| match k {
+            "ZAI_API_REGION" => Some("global".to_string()),
+            "GLM_API_REGION" => Some("cn".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            first_non_empty_with_name_from(&["ZAI_API_REGION", "GLM_API_REGION"], override_env),
+            Some(("ZAI_API_REGION", "global".to_string()))
+        );
+        assert_eq!(
+            first_non_empty_with_name_from(&["MISSING_A", "MISSING_B"], |_| None),
+            None
+        );
     }
 
     /// Accepts one request and then never finishes the response: with

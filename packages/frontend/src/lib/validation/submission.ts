@@ -92,6 +92,11 @@ const CcMirrorSourceSchema = z.string().regex(
 );
 const SourceSchema = z.union([z.enum(SUPPORTED_CLIENT_TYPES), CcMirrorSourceSchema]);
 
+// The 4.28.0 and 4.29.0 CLIs declare every default parser even when it
+// found no usage. Discard the retired ID only in those declarations; actual
+// usage and evidence must still name a supported source.
+const DeclaredParserSchema = SourceSchema.or(z.literal("sable"));
+
 const ClientContributionSchema = z.object({
   client: SourceSchema,
   modelId: z.string().min(1),
@@ -266,11 +271,17 @@ const SubmissionDataSchema = z.preprocess(normalizeLegacySources, z.object({
   // scans still identify their parser but cannot establish/advance a
   // cumulative rollout high-water.
   scanScope: z.object({
-    parserVersions: z.record(SourceSchema, NonNegativeIntegerSchema.min(1)),
+    parserVersions: z.record(DeclaredParserSchema, NonNegativeIntegerSchema.min(1))
+      .transform((versions) => {
+        delete versions.sable;
+        return versions;
+      }),
     fullHistory: z.boolean(),
     // New CLIs declare completeness per client. Absence preserves the legacy
     // meaning where `fullHistory` applies to every declared parser.
-    fullHistoryClients: z.array(SourceSchema).optional(),
+    fullHistoryClients: z.array(DeclaredParserSchema)
+      .transform((clients) => clients.filter((client) => client !== "sable"))
+      .optional(),
     // Clients a date-bounded scan read in full for every day it dates. Only
     // clients whose growth the receiver budgets per day can use it.
     completeDayClients: z.array(SourceSchema).optional(),

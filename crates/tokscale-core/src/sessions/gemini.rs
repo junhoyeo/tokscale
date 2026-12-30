@@ -481,7 +481,7 @@ fn build_messages_from_stats(
             } else {
                 (usage.input.max(0), usage.cached.max(0))
             };
-            UnifiedMessage::new(
+            let mut message = UnifiedMessage::new(
                 "gemini",
                 usage.model,
                 "google",
@@ -496,7 +496,9 @@ fn build_messages_from_stats(
                     reasoning: usage.reasoning.max(0),
                 },
                 0.0,
-            )
+            );
+            message.gemini_stats_aggregate = !usage.single_request;
+            message
         })
         .collect()
 }
@@ -549,13 +551,20 @@ struct GeminiHeadlessUsage {
     cached: i64,
     reasoning: i64,
     input_includes_cache: bool,
+    single_request: bool,
 }
 
 fn extract_gemini_usages(stats: &Value, model_hint: Option<String>) -> Vec<GeminiHeadlessUsage> {
     if let Some(models) = stats.get("models").and_then(|val| val.as_object()) {
         let mut usages = Vec::new();
         for (model, data) in models {
-            if let Some(usage) = extract_gemini_usage_from_value(model.clone(), data) {
+            // Headless telemetry sums per-model usage. Only an explicit count
+            // of one proves the tokens came from a single API request.
+            let single_request =
+                data.pointer("/api/totalRequests").and_then(Value::as_u64) == Some(1);
+            if let Some(usage) =
+                extract_gemini_usage_from_value(model.clone(), data, single_request)
+            {
                 usages.push(usage);
             }
         }
@@ -565,12 +574,20 @@ fn extract_gemini_usages(stats: &Value, model_hint: Option<String>) -> Vec<Gemin
         }
     }
 
-    extract_gemini_usage_from_value(model_hint.unwrap_or_else(|| "unknown".to_string()), stats)
-        .into_iter()
-        .collect()
+    extract_gemini_usage_from_value(
+        model_hint.unwrap_or_else(|| "unknown".to_string()),
+        stats,
+        false,
+    )
+    .into_iter()
+    .collect()
 }
 
-fn extract_gemini_usage_from_value(model: String, value: &Value) -> Option<GeminiHeadlessUsage> {
+fn extract_gemini_usage_from_value(
+    model: String,
+    value: &Value,
+    single_request: bool,
+) -> Option<GeminiHeadlessUsage> {
     let has_tokens_wrapper = value.get("tokens").is_some();
     let tokens = value.get("tokens").unwrap_or(value);
     let prompt_input = extract_i64(tokens.get("prompt"))
@@ -603,6 +620,7 @@ fn extract_gemini_usage_from_value(model: String, value: &Value) -> Option<Gemin
         output,
         cached,
         reasoning,
+        single_request,
         input_includes_cache: prompt_input.is_some()
             || wrapper_input.is_some()
             || net_input.is_none(),
@@ -786,6 +804,126 @@ mod tests {
         assert_eq!(messages[0].tokens.cache_read, 5);
         assert_eq!(messages[0].tokens.reasoning, 2);
         assert_eq!(messages[0].tokens.total(), 37);
+    }
+
+    fn assert_gemini_file_cost(
+        extension: &str,
+        content: &str,
+        model: &str,
+        pricing: crate::pricing::ModelPricing,
+        expected_aggregate: bool,
+        expected_cost: f64,
+    ) {
+        let file = tempfile::Builder::new()
+            .prefix("session-")
+            .suffix(extension)
+            .tempfile()
+            .unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        let messages = parse_gemini_file(file.path());
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert_eq!(message.model_id, model);
+        assert_eq!(message.tokens.input, 150_000);
+        assert_eq!(message.tokens.cache_read, 100_000);
+        assert_eq!(message.tokens.output, 5_000);
+        assert_eq!(message.tokens.cache_write, 0);
+        assert_eq!(message.tokens.cache_write_1h, 0);
+        let service = crate::pricing::PricingService::new(
+            HashMap::from([(format!("gemini/{model}"), pricing)]),
+            HashMap::new(),
+        );
+        let context = message.pricing_context();
+        let estimate = service.estimate_context(&context, &message.tokens);
+        assert!(estimate.coverage);
+        assert!(
+            (estimate.cost - expected_cost).abs() < 1e-12,
+            "expected ${expected_cost}, got ${} (aggregate: {})",
+            estimate.cost,
+            context.multi_call_aggregate,
+        );
+        assert_eq!(context.multi_call_aggregate, expected_aggregate);
+    }
+
+    fn gemini_31_pro_pricing() -> crate::pricing::ModelPricing {
+        crate::pricing::ModelPricing {
+            input_cost_per_token: Some(2e-6),
+            input_cost_per_token_above_200k_tokens: Some(4e-6),
+            output_cost_per_token: Some(12e-6),
+            output_cost_per_token_above_200k_tokens: Some(18e-6),
+            cache_read_input_token_cost: Some(0.2e-6),
+            cache_read_input_token_cost_above_200k_tokens: Some(0.4e-6),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gemini_headless_two_short_calls_cost_base() {
+        assert_gemini_file_cost(
+            ".json",
+            r#"{"stats":{"models":{"gemini-3.1-pro-preview":{"api":{"totalRequests":2},"tokens":{"prompt":250000,"cached":100000,"candidates":5000}}}}}"#,
+            "gemini-3.1-pro-preview",
+            gemini_31_pro_pricing(),
+            true,
+            0.38,
+        );
+    }
+
+    #[test]
+    fn gemini_headless_one_long_call_costs_long_context_rates() {
+        assert_gemini_file_cost(
+            ".json",
+            r#"{"stats":{"models":{"gemini-3.1-pro-preview":{"api":{"totalRequests":1},"tokens":{"prompt":250000,"cached":100000,"candidates":5000}}}}}"#,
+            "gemini-3.1-pro-preview",
+            gemini_31_pro_pricing(),
+            false,
+            0.73,
+        );
+    }
+
+    #[test]
+    fn gemini_headless_stream_without_request_count_costs_base() {
+        assert_gemini_file_cost(
+            ".jsonl",
+            r#"{"type":"init","session_id":"synthetic","model":"gemini-3.1-pro-preview"}
+{"type":"result","stats":{"models":{"gemini-3.1-pro-preview":{"input_tokens":250000,"cached":100000,"output_tokens":5000}}}}"#,
+            "gemini-3.1-pro-preview",
+            gemini_31_pro_pricing(),
+            true,
+            0.38,
+        );
+    }
+
+    #[test]
+    fn gemini_long_context_chat_stays_single_request() {
+        assert_gemini_file_cost(
+            ".json",
+            r#"{"sessionId":"synthetic","projectHash":"fixture","startTime":"2026-12-02T00:00:00Z","lastUpdated":"2026-12-02T00:00:03Z","messages":[{"id":"m1","type":"gemini","model":"gemini-3.1-pro-preview-customtools","tokens":{"input":250000,"cached":100000,"output":5000,"total":255000}}]}"#,
+            "gemini-3.1-pro-preview-customtools",
+            gemini_31_pro_pricing(),
+            false,
+            0.73,
+        );
+    }
+
+    #[test]
+    fn direct_gemini25_alias_after_redirect_keeps_existing_estimate() {
+        assert_gemini_file_cost(
+            ".json",
+            r#"{"sessionId":"synthetic","projectHash":"fixture","startTime":"2026-12-02T00:00:00Z","lastUpdated":"2026-12-02T00:00:03Z","messages":[{"id":"m1","type":"gemini","timestamp":"2026-12-02T00:00:03Z","model":"gemini-2.5-pro","tokens":{"input":250000,"cached":100000,"output":5000,"total":255000}}]}"#,
+            "gemini-2.5-pro",
+            crate::pricing::ModelPricing {
+                input_cost_per_token: Some(1.25e-6),
+                input_cost_per_token_above_200k_tokens: Some(2.5e-6),
+                output_cost_per_token: Some(10e-6),
+                output_cost_per_token_above_200k_tokens: Some(15e-6),
+                cache_read_input_token_cost: Some(0.125e-6),
+                cache_read_input_token_cost_above_200k_tokens: Some(0.25e-6),
+                ..Default::default()
+            },
+            false,
+            0.25,
+        );
     }
 
     #[test]

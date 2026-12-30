@@ -174,6 +174,7 @@ export async function acceptGroupInvite(token: string, session: SessionUser) {
   }
 
   if (
+    !invite.invitedUserId &&
     invite.invitedUsernameNormalized &&
     invite.invitedUsernameNormalized !== normalizedSessionUsername
   ) {

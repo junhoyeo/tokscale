@@ -1,7 +1,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathRoot {
     Home,
+    GeminiHome,
     ReasonixHome,
+    EmpryoConfig,
     XdgData,
     Config,
     /// The per-user application data directory, resolved via the `dirs` crate:
@@ -98,6 +100,22 @@ impl PathRoot {
     pub fn resolve_with_env_strategy(&self, home_dir: &str, use_env_roots: bool) -> String {
         match self {
             PathRoot::Home => home_dir.to_string(),
+            PathRoot::GeminiHome => {
+                let Some(home) = std::env::var("GEMINI_CLI_HOME")
+                    .ok()
+                    .filter(|value| use_env_roots && !value.trim().is_empty())
+                else {
+                    return join_home(home_dir, ".gemini");
+                };
+
+                // Older Tokscale versions treated the override as .gemini itself.
+                let root = std::path::Path::new(&home);
+                let gemini = root.join(".gemini");
+                if !gemini.join("tmp").is_dir() && root.join("tmp").is_dir() {
+                    return home;
+                }
+                gemini.to_string_lossy().into_owned()
+            }
             PathRoot::ReasonixHome => {
                 if use_env_roots {
                     if let Some(state_home) =
@@ -128,6 +146,7 @@ impl PathRoot {
                     join_home(home_dir, ".reasonix")
                 }
             }
+            PathRoot::EmpryoConfig => empryo_config_dir(home_dir, use_env_roots),
             PathRoot::XdgData => {
                 if use_env_roots {
                     std::env::var("XDG_DATA_HOME")
@@ -201,6 +220,37 @@ impl PathRoot {
     pub fn resolve(&self, home_dir: &str) -> String {
         self.resolve_with_env_strategy(home_dir, true)
     }
+}
+
+fn empryo_config_dir(home_dir: &str, use_env_roots: bool) -> String {
+    use std::path::PathBuf;
+
+    let var = if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "EMPRYO_HOME"
+    };
+    let env_root = use_env_roots
+        .then(|| std::env::var_os(var))
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let scan_home = || PathBuf::from(home_dir);
+    let config = if cfg!(windows) {
+        let local_app_data = env_root.unwrap_or_else(|| {
+            // Empryo's Windows fallback is the OS profile, not a HOME redirect.
+            let home = if use_env_roots {
+                dirs::home_dir().unwrap_or_else(scan_home)
+            } else {
+                scan_home()
+            };
+            home.join("AppData").join("Local")
+        });
+        local_app_data.join("Empryo")
+    } else {
+        env_root.unwrap_or_else(scan_home).join(".empryo")
+    };
+    config.to_string_lossy().into_owned()
 }
 
 fn clean_reasonix_env_dir(name: &str, home_dir: &str) -> Option<String> {
@@ -409,7 +459,7 @@ define_clients!(
             fallback_relative: ".claude",
         },
         relative: "projects",
-        pattern: "*.jsonl",
+        pattern: "*.jsonl|*.jsonl.zst",
         headless: false,
         parse_local: true,
         submit_default: true
@@ -446,10 +496,7 @@ define_clients!(
     Gemini = 4 => {
         id: "gemini",
         display: "Gemini CLI",
-        logo: Some("https://tokscale.ai/assets/logos/gemini.png"),root: PathRoot::EnvVar {
-            var: "GEMINI_CLI_HOME",
-            fallback_relative: ".gemini",
-        },
+        logo: Some("https://tokscale.ai/assets/logos/gemini.png"),root: PathRoot::GeminiHome,
         relative: "tmp",
         pattern: "*.json|*.jsonl",
         headless: false,
@@ -582,8 +629,11 @@ define_clients!(
     Copilot = 17 => {
         id: "copilot",
         display: "Copilot CLI",
-        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-copilot.jpg"),root: PathRoot::Home,
-        relative: ".copilot/otel",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-copilot.jpg"),root: PathRoot::EnvVar {
+            var: "COPILOT_HOME",
+            fallback_relative: ".copilot",
+        },
+        relative: "otel",
         pattern: "*.jsonl",
         headless: false,
         parse_local: true,
@@ -953,9 +1003,8 @@ define_clients!(
     },
     // MiniMax Code exposes authoritative per-call usage through
     // `mcode exec --output-format stream-json`. Tokscale captures those
-    // streams under its own headless root instead of scanning MiniMax Code's
-    // shared Desktop/Runtime session store, where the originating surface is
-    // not distinguishable.
+    // streams by default. Shared Desktop/CLI history is opt-in through a
+    // v2/sessions extra root because it lacks a marker for the originating surface.
     Mcode = 47 => {
         id: "mcode",
         display: "MiniMax Code",
@@ -971,14 +1020,15 @@ define_clients!(
     // aggregates per-request token usage into one snapshot per session under
     // `~/.fx/sessions/<sessionId>/usage-v2.json`; the sibling `session.json`
     // (`workspace_root`) and the shared `sessions/index.json` (session title)
-    // give the parser real workspace/session attribution.
+    // give the parser real workspace/session attribution. New fx stores
+    // cumulative usage in `v2/<sessionId>/log.jsonl` instead.
     Fx = 48 => {
         id: "fx",
         display: "Fx",
         logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-fx.png"),
         root: PathRoot::Home,
         relative: ".fx/sessions",
-        pattern: "usage-v2.json",
+        pattern: "fx-usage",
         headless: false,
         parse_local: true,
         submit_default: true
@@ -1198,7 +1248,70 @@ define_clients!(
         parse_local: true,
         submit_default: true
     },
-    Vllm = 63 => {
+    // The monthly ledger under configDir()/usage attributes requests to models;
+    // Empryo's session transcripts do not.
+    Empryo = 63 => {
+        id: "empryo",
+        display: "Empryo",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-empryo.png"),
+        root: PathRoot::EmpryoConfig,
+        relative: "usage",
+        pattern: "empryo-usage",
+        headless: false,
+        parse_local: true,
+        submit_default: true
+    },
+    // Devin Cloud sessions leave no token record on the user's machine.
+    // `tokscale devin-cloud sync` caches exact token rows from the Analytics
+    // API for teams whose billing strategy exposes them.
+    DevinCloud = 64 => {
+        id: "devin-cloud",
+        display: "Devin Cloud",
+        logo: None,
+        root: PathRoot::Config,
+        relative: "devin-cloud-cache",
+        pattern: "usage*.json",
+        headless: false,
+        parse_local: true,
+        // Analytics can include the whole team; public submission is opt-in.
+        submit_default: false
+    },
+    // Factory's managed cloud does not expose raw model tokens. Enterprise
+    // organizations can sync BYOK token totals from Factory's Analytics API;
+    // managed-inference credits are deliberately not converted into tokens.
+    FactoryCloud = 65 => {
+        id: "factory-cloud",
+        display: "Factory Cloud",
+        logo: None,
+        root: PathRoot::Config,
+        relative: "factory-cloud-cache",
+        pattern: "usage*.json",
+        headless: false,
+        parse_local: true,
+        // Excluded from default submissions: Factory Cloud rows are org-wide
+        // UTC day/model aggregates that overlap the same BYOK usage Droid
+        // already logs locally, so a default submit would double-count.
+        // Include explicitly with --client factory-cloud to submit them.
+        submit_default: false
+    },
+    // Code AF appends one counts-only record per model turn to a single
+    // append-only log under `v3` of its data directory; `CODEAF_HOME`
+    // relocates that directory. The resolved scan root includes v3.
+    Codeaf = 66 => {
+        id: "codeaf",
+        display: "Code AF",
+        logo: Some("https://raw.githubusercontent.com/junhoyeo/tokscale/main/.github/assets/client-codeaf.png"),
+        root: PathRoot::EnvVar {
+            var: "CODEAF_HOME",
+            fallback_relative: ".codeaf",
+        },
+        relative: "v3",
+        pattern: "usage.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
+    },
+    Vllm = 67 => {
         id: "vllm",
         display: "vLLM",
         logo: Some("https://github.com/vllm-project.png"),
@@ -1210,7 +1323,8 @@ define_clients!(
         pattern: "*.jsonl",
         headless: false,
         parse_local: true,
-        submit_default: true
+        // Endpoint receipts can repeat usage already logged by agent clients.
+        submit_default: false
     }
 );
 
@@ -1325,11 +1439,18 @@ mod tests {
     }
 
     #[test]
-    fn test_vllm_client_registered_for_local_reports_and_submissions() {
+    fn test_client_ids_match_registry_indices() {
+        for (index, client) in ClientId::iter().enumerate() {
+            assert_eq!(client as usize, index, "{client:?}");
+        }
+    }
+
+    #[test]
+    fn test_vllm_client_registered_for_local_reports_and_opt_in_submission() {
         let client = ClientId::from_str("vllm").unwrap();
         assert_eq!(client.display_name(), "vLLM");
-        assert!(client.data().parse_local);
-        assert!(client.data().submit_default);
+        assert!(client.parse_local());
+        assert!(!client.submit_default());
     }
 
     #[test]
@@ -2533,6 +2654,29 @@ mod tests {
         assert!(client.data().parse_local);
         assert!(client.data().submit_default);
         assert!(!client.data().headless);
+    }
+
+    #[test]
+    fn test_empryo_client_registered_as_local_session_source() {
+        let client = ClientId::from_str("empryo").expect("empryo client should be registered");
+        let home = tempfile::TempDir::new().unwrap();
+        let relative = if cfg!(windows) {
+            "AppData/Local/Empryo/usage"
+        } else {
+            ".empryo/usage"
+        };
+        assert_eq!(
+            client
+                .data()
+                .resolve_path_with_env_strategy(home.path().to_str().unwrap(), false),
+            native_join(home.path(), relative)
+        );
+        assert_eq!(client.data().relative_path, "usage");
+        assert_eq!(client.data().pattern, "empryo-usage");
+        assert!(client.data().parse_local);
+        assert!(client.data().submit_default);
+        assert!(!client.data().headless);
+        assert_eq!(client.display_name(), "Empryo");
     }
 
     #[test]
