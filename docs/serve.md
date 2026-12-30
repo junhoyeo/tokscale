@@ -109,7 +109,7 @@ When the last check is older than that, such as after the computer slept, `/v1/g
 
 A provider that is set up but could not be read, for example because its sign-in expired, is sent as `{"provider": "Claude", "metrics": [], "unavailable": true}`. The reason is not sent; `tokscale usage` shows it on the computer.
 
-Session rows match `tokscale sessions --json`, except that `workspacePath` is always `null` and `title` is `null` unless you pass `--titles`. A project whose name would show a full path, for example because its folder was deleted, is sent with only the last part of it.
+`/v1/sessions` replaces the local `sessionId` shown by `tokscale sessions --json` with a stable, opaque ID for each client and session. The ID never includes the raw account prefix, even with `--titles`. `workspacePath` is always `null`, and `title` is `null` unless you pass `--titles`. A project whose name would show a full path, for example because its folder was deleted, is sent with only the last part of it.
 
 Hours are totals from `tokscale hourly`, plus `reasoning`, without client or model names. `hour` is this computer's local time, such as `2026-12-23 14:00`, and hours without usage are left out. As in `tokscale hourly`, usage without a time of day counts at `00:00`.
 

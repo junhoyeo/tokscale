@@ -7147,6 +7147,22 @@ fn shared_project_labels<'a>(
 fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands::serve::Report> {
     use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
 
+    let factory_session = auto_sync_factory_cloud_for_local_report(&None, &clients);
+    let sources = clients.unwrap_or_else(|| {
+        ClientFilter::default_set()
+            .into_iter()
+            .map(|filter| filter.as_filter_str().to_string())
+            .collect()
+    });
+    let data = DataLoader::with_filters(None, None, None, None)
+        .with_projects_enabled(true)
+        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY, factory_session.as_deref())?;
+    Ok(serve_body(shared_sessions(data, titles)?))
+}
+
+fn shared_sessions(data: tui::data::UsageData, titles: bool) -> serde_json::Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+
     const MAX_SESSIONS: usize = 500;
 
     #[derive(serde::Serialize)]
@@ -7169,17 +7185,6 @@ fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands
         projects: Vec<Project<'a>>,
     }
 
-    let factory_session = auto_sync_factory_cloud_for_local_report(&None, &clients);
-    let sources = clients.unwrap_or_else(|| {
-        ClientFilter::default_set()
-            .into_iter()
-            .map(|filter| filter.as_filter_str().to_string())
-            .collect()
-    });
-    let data = DataLoader::with_filters(None, None, None, None)
-        .with_projects_enabled(true)
-        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY, factory_session.as_deref())?;
-
     let by_key: std::collections::HashMap<_, _> = data
         .projects
         .iter()
@@ -7190,7 +7195,7 @@ fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands
             .iter()
             .map(|project| (project.group_key.as_str(), project.label.as_str())),
     );
-    let mut rolled: Vec<_> = data.sessions_rolled.iter().collect();
+    let mut rolled = data.sessions_rolled;
     rolled.sort_by(|a, b| {
         (b.last_active_ms, &a.client, &a.session_id).cmp(&(
             a.last_active_ms,
@@ -7200,13 +7205,20 @@ fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands
     });
     let total_sessions = rolled.len();
     let sessions = rolled
-        .into_iter()
+        .iter_mut()
         .take(MAX_SESSIONS)
         .map(|session| {
             let project = session
                 .project_group_key
                 .as_deref()
                 .and_then(|key| by_key.get(key).copied());
+            // Aside embeds the account in the ID. Hash the entire (client, ID)
+            // pair only for sharing so equal suffixes stay distinct.
+            let mut id = Sha256::new();
+            id.update((session.client.len() as u64).to_be_bytes());
+            id.update(session.client.as_bytes());
+            id.update(session.session_id.as_bytes());
+            session.session_id = format!("{:x}", id.finalize());
             let mut row = SessionReportRow::new(session, project);
             row.workspace_path = None;
             row.workspace = match project {
@@ -7234,11 +7246,11 @@ fn serve_sessions(clients: Option<Vec<String>>, titles: bool) -> Result<commands
         })
         .collect();
     projects.sort_by(|a, b| b.cost.total_cmp(&a.cost).then(a.label.cmp(b.label)));
-    Ok(serve_body(serde_json::to_vec(&Sessions {
+    serde_json::to_vec(&Sessions {
         total_sessions,
         sessions,
         projects,
-    })?))
+    })
 }
 
 fn serve_hourly(
@@ -9824,6 +9836,51 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["unavailable"], true);
         assert_eq!(shared_usage(UsageFetchReport::default()).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn shared_sessions_keep_ids_opaque_even_with_titles() {
+        use crate::tui::data::{SessionUsage, UsageData};
+
+        let mut first = SessionUsage::new("aside", "account-one/session-one");
+        first.title = Some("private prompt".to_owned());
+        first.last_active_ms = 1;
+        let local = serde_json::to_value(SessionReportRow::new(&first, None)).unwrap();
+        assert_eq!(local["sessionId"], "account-one/session-one");
+
+        let render = |sessions_rolled, titles| {
+            let data = UsageData {
+                sessions_rolled,
+                ..Default::default()
+            };
+            let body = String::from_utf8(shared_sessions(data, titles).unwrap()).unwrap();
+            assert!(!body.contains("account-"));
+            assert!(!body.contains("session-"));
+            assert_eq!(body.contains("private prompt"), titles);
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        let mut recent = SessionUsage::new("aside", "account-two/session-one");
+        recent.last_active_ms = 2;
+        let report = render(
+            vec![
+                first.clone(),
+                recent,
+                SessionUsage::new("aside", "account-one/session-two"),
+                SessionUsage::new("claude", "account-one/session-one"),
+            ],
+            false,
+        );
+        let rows = report["sessions"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["title"].is_null()));
+        let ids: std::collections::HashSet<_> = rows
+            .iter()
+            .map(|row| row["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 4);
+
+        let titled = render(vec![first], true);
+        assert_eq!(titled["sessions"][0]["title"], "private prompt");
+        assert_eq!(titled["sessions"][0]["sessionId"], rows[1]["sessionId"]);
     }
 
     #[test]
