@@ -12,7 +12,7 @@
 //! enforces the unified `~/.config/tokscale/` location on macOS + Linux,
 //! while keeping the platform default on Windows.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Resolve the user's home directory, honoring `$HOME` on every platform.
 ///
@@ -108,6 +108,34 @@ pub fn get_config_dir() -> PathBuf {
     dirs::config_dir()
         .map(|d| d.join("tokscale"))
         .unwrap_or_else(|| PathBuf::from(".tokscale"))
+}
+
+/// Resolve the tokscale config dir for an optional `--home` override.
+///
+/// An explicit `TOKSCALE_CONFIG_DIR` still takes precedence so callers can pin
+/// one shared config root across accounts. Otherwise, when `home_dir` is set,
+/// resolve directly under that home (`<home>/.config/tokscale` on Unix,
+/// `<home>\AppData\Roaming\tokscale` on Windows) without consulting the
+/// caller's `XDG_CONFIG_HOME` or profile directory.
+pub fn get_config_dir_for_home(home_dir: Option<&Path>) -> PathBuf {
+    if let Some(custom) = std::env::var_os("TOKSCALE_CONFIG_DIR") {
+        if !custom.is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+
+    if let Some(home) = home_dir {
+        #[cfg(windows)]
+        {
+            return home.join("AppData").join("Roaming").join("tokscale");
+        }
+        #[cfg(not(windows))]
+        {
+            return home.join(".config").join("tokscale");
+        }
+    }
+
+    get_config_dir()
 }
 
 /// Resolve the tokscale cache dir as `<config_dir>/cache`.
@@ -459,5 +487,33 @@ mod tests {
         let mut env = guard();
         env.set("TOKSCALE_CONFIG_DIR", "");
         assert!(!is_config_dir_overridden());
+    }
+
+    #[test]
+    #[serial]
+    fn config_dir_for_home_uses_selected_home_and_ignores_caller_xdg() {
+        let mut env = guard();
+        env.remove("TOKSCALE_CONFIG_DIR");
+        env.set("HOME", "/tmp/tokscale-caller-home");
+        env.set("XDG_CONFIG_HOME", "/tmp/tokscale-caller-xdg");
+        let target = Path::new("/tmp/tokscale-target-home");
+        let expected = if cfg!(windows) {
+            target.join("AppData").join("Roaming").join("tokscale")
+        } else {
+            target.join(".config").join("tokscale")
+        };
+        assert_eq!(get_config_dir_for_home(Some(target)), expected);
+    }
+
+    #[test]
+    #[serial]
+    fn config_dir_for_home_prefers_explicit_tokscale_config_dir() {
+        let mut env = guard();
+        env.set("TOKSCALE_CONFIG_DIR", "/tmp/tokscale-shared-config");
+        let target = Path::new("/tmp/tokscale-target-home");
+        assert_eq!(
+            get_config_dir_for_home(Some(target)),
+            PathBuf::from("/tmp/tokscale-shared-config")
+        );
     }
 }

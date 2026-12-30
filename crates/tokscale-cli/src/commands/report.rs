@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 use unicode_normalization::UnicodeNormalization;
 
 use super::apple_fm;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokscale_core::content_extractor::SessionContent;
 use tokscale_core::content_extractor::{extract_session_content, metadata_only_content};
@@ -168,7 +168,7 @@ fn populate_wiki_from_sessions(db: &WikiDb, opts: &ReportOptions) -> Result<()> 
     })
     .map_err(|e| anyhow::anyhow!("{}", e))?;
 
-    let pricing = load_pricing_service();
+    let pricing = load_pricing_service(opts.home_dir.as_deref().map(Path::new));
 
     record_new_sessions(db, &parsed.messages, pricing.as_deref())
 }
@@ -1797,11 +1797,12 @@ where
 /// Loads the canonical pricing dataset for cost attribution, preferring a fresh
 /// fetch but falling back to any cached dataset so reports still work offline.
 /// Returns `None` only when no pricing data is available at all.
-fn load_pricing_service() -> Option<std::sync::Arc<PricingService>> {
-    let fresh = tokio::runtime::Runtime::new()
-        .ok()
-        .and_then(|rt| rt.block_on(async { PricingService::get_or_init().await.ok() }));
-    fresh.or_else(|| PricingService::load_cached_any_age().map(std::sync::Arc::new))
+fn load_pricing_service(home_dir: Option<&Path>) -> Option<std::sync::Arc<PricingService>> {
+    let fresh = tokio::runtime::Runtime::new().ok().and_then(|rt| {
+        rt.block_on(async { PricingService::get_or_init_for_home(home_dir).await.ok() })
+    });
+    fresh
+        .or_else(|| PricingService::load_cached_any_age_for_home(home_dir).map(std::sync::Arc::new))
 }
 
 /// Computes a message's cost. A provider-reported cost is used as-is, the same
