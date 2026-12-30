@@ -11,9 +11,9 @@
 //! # Token Semantics
 //!
 //! Code AF's `in`, `out`, and `cache_read` are already exclusive buckets, so
-//! they map directly. The log records no cache-write or reasoning counts and
-//! no cost, so rows leave the parser unpriced and Tokscale's pricing pass
-//! estimates them from the token counts. Rows carrying an `id` are
+//! they map directly. The log records no cache-write or reasoning counts.
+//! Preserve positive provider and receipt charges. List prices and rows
+//! without a confirmed charge use Tokscale's estimates. Rows carrying an `id` are
 //! deduplicated by it, since the append-only file is easy to duplicate when
 //! syncing a home directory between machines.
 
@@ -49,6 +49,11 @@ struct CodeafUsageRecord {
     kind: Option<String>,
     #[serde(default)]
     unbilled: bool,
+    // Optional pricing metadata must not invalidate otherwise usable token counts.
+    #[serde(default)]
+    price: serde_json::Value,
+    #[serde(default)]
+    usd: serde_json::Value,
 }
 
 /// Parse Code AF's append-only `usage.jsonl`.
@@ -131,6 +136,18 @@ pub fn parse_codeaf_file(path: &Path) -> Vec<UnifiedMessage> {
                 .map(SharedStr::from);
             if let Some(calls) = record.calls.filter(|calls| *calls > 0) {
                 message.message_count = calls;
+            }
+
+            // Code AF uses zero for unknown cost. "list" is a computed estimate.
+            if matches!(record.price.as_str(), Some("provider" | "receipt")) {
+                if let Some(cost) = record
+                    .usd
+                    .as_f64()
+                    .filter(|cost| cost.is_finite() && *cost > 0.0)
+                {
+                    message.cost = cost;
+                    message.mark_provider_reported_cost();
+                }
             }
 
             Some(message)

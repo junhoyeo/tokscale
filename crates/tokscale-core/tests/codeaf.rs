@@ -136,3 +136,48 @@ async fn codeaf_prices_two_short_calls_at_base_rates() {
     assert!((messages[0].cost - 0.48).abs() < 1e-7);
     assert!((messages[1].cost - 0.96).abs() < 1e-7);
 }
+
+#[tokio::test]
+#[serial]
+async fn codeaf_preserves_confirmed_charges_and_estimates_other_rows() {
+    let home = common::temp_home();
+    let dir = home.path().join(".codeaf/v3");
+    fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        (r#""price":"provider","usd":0.25"#, 0.25),
+        (r#""price":"receipt","usd":0.125"#, 0.125),
+        (r#""price":"list","usd":0.25"#, 0.0002),
+        (r#""usd":0.25"#, 0.0002),
+        (r#""price":"receipt","usd":0"#, 0.0002),
+        (r#""price":"provider","usd":-1"#, 0.0002),
+        (r#""price":"provider","usd":"invalid""#, 0.0002),
+        (r#""price":"receipt""#, 0.0002),
+    ];
+    let rows = cases.iter().map(|(fields, _)| {
+        format!(r#"{{"at":"2026-12-04T12:56:46Z","provider":"xai","model":"grok-4.5","in":100,{fields}}}"#)
+    }).collect::<Vec<_>>().join("\n");
+    fs::write(dir.join("usage.jsonl"), rows).unwrap();
+    let rates = ModelPricing {
+        input_cost_per_token: Some(0.000002),
+        ..Default::default()
+    };
+    let pricing = PricingService::new(
+        HashMap::from([("xai/grok-4.5".into(), rates)]),
+        HashMap::new(),
+    );
+    let messages = parse_local_unified_messages_with_pricing_uncached(
+        codeaf_options(home.path(), false),
+        Some(&pricing),
+    )
+    .await
+    .unwrap();
+    assert_eq!(messages.len(), cases.len());
+    for (message, (fields, expected)) in messages.iter().zip(cases) {
+        assert_eq!(message.tokens.input, 100);
+        assert!(
+            (message.cost - expected).abs() < 1e-9,
+            "{fields}: {}",
+            message.cost
+        );
+    }
+}
