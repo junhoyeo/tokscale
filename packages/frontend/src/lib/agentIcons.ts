@@ -16,6 +16,7 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   opencode: "/assets/v2/agents/client-opencode.webp",
   claude: "/assets/v2/agents/client-claude.webp",
   codex: "/assets/v2/agents/client-openai.webp",
+  t3code: "/assets/v2/agents/client-t3code.webp",
   mcode: "/assets/v2/agents/gh-minimax-ai.webp",
   copilot: "/assets/v2/agents/client-copilot.webp",
   gemini: "/assets/v2/agents/client-gemini.webp",

@@ -8989,8 +8989,12 @@ pub fn parse_local_clients_with_codex_rollouts(
             )
     });
     attribute_codex_responses(&home_dir, options.use_env_roots, &mut codex_msgs);
-    let codex_count = codex_msgs.len() as i32;
-    counts.set(ClientId::Codex, codex_count);
+    let t3_count = codex_msgs
+        .iter()
+        .filter(|m| m.client == sessions::codex::T3_CODE_CLIENT_ID)
+        .count();
+    counts.set(ClientId::T3Code, t3_count as i32);
+    counts.set(ClientId::Codex, (codex_msgs.len() - t3_count) as i32);
     messages.extend(codex_msgs.iter().map(unified_to_parsed));
     drop(codex_msgs);
 
@@ -24200,7 +24204,7 @@ mod tests {
         .unwrap();
 
         let shared_content = concat!(
-            r#"{"timestamp":"2026-06-22T08:00:00Z","type":"session_meta","payload":{"id":"55555555-5555-7555-8555-555555555555","source":"interactive","model_provider":"openai","cwd":"/repo"}}"#,
+            r#"{"timestamp":"2026-06-22T08:00:00Z","type":"session_meta","payload":{"id":"55555555-5555-7555-8555-555555555555","originator":"T3 Code","source":"vscode","model_provider":"openai","cwd":"/repo"}}"#,
             "\n",
             r#"{"timestamp":"2026-06-22T08:00:01Z","type":"turn_context","payload":{"model":"gpt-5.5"}}"#,
             "\n",
@@ -24230,11 +24234,32 @@ mod tests {
         {
             write_codex_sessions_and_archived_sessions_fixture(source_home.path());
 
-            let messages = parse_all_messages_with_pricing(
-                source_home.path().to_str().unwrap(),
-                &["codex".to_string()],
-                None,
-            );
+            let home = source_home.path().to_str().unwrap();
+            let clients = vec!["codex".to_string(), "t3code".to_string()];
+            for (selected, codex, t3) in [
+                (&clients[1..], 0, 1),
+                (&clients[..1], 2, 0),
+                (&clients[..], 2, 1),
+            ] {
+                let rows = parse_all_messages_with_pricing(home, selected, None);
+                assert_eq!(rows.len(), codex + t3);
+                assert_eq!(rows.iter().filter(|m| m.client == "t3code").count(), t3);
+                assert_eq!(rows.iter().filter(|m| m.client == "codex").count(), codex);
+                let local = parse_local_clients(LocalParseOptions {
+                    home_dir: Some(home.to_string()),
+                    use_env_roots: false,
+                    clients: Some(selected.to_vec()),
+                    since: None,
+                    until: None,
+                    year: None,
+                    scanner_settings: scanner::ScannerSettings::default(),
+                })
+                .unwrap();
+                assert_eq!(local.counts.get(ClientId::Codex), codex as i32);
+                assert_eq!(local.counts.get(ClientId::T3Code), t3 as i32);
+                assert_eq!(local.messages.len(), codex + t3);
+            }
+            let messages = parse_all_messages_with_pricing(home, &clients, None);
 
             // live-only + archived-only + shared (counted once, not twice).
             assert_eq!(
@@ -24254,6 +24279,10 @@ mod tests {
                 session_ids.contains("archived-only"),
                 "archived_sessions/archived-only.jsonl must be scanned and parsed"
             );
+
+            let t3: Vec<_> = messages.iter().filter(|m| m.client == "t3code").collect();
+            assert_eq!(t3.len(), 1);
+            assert_eq!(t3[0].tokens.input, 30);
 
             // 50 (live-only) + 70 (archived-only) + 30 (shared, once) = 150.
             assert_eq!(messages.iter().map(|m| m.tokens.input).sum::<i64>(), 150);

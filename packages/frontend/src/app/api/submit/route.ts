@@ -55,6 +55,7 @@ import {
   type DeviceParserStates,
   type ParserHighWaterPlan,
 } from "@/lib/db/parserHighWater";
+import { coversFamilyDay } from "@/lib/db/familyCoverage";
 import { MICODE_FAMILY, planMiCodeTransition } from "@/lib/db/micodeTransition";
 import {
   ANTIGRAVITY_FAMILY,
@@ -1326,6 +1327,26 @@ export async function POST(request: Request) {
               );
             }
           }
+          // Older Codex cells include T3 Code. Merging them independently
+          // would preserve the combined count and credit T3 Code again.
+          const codexFamily = ["codex", "t3code"] as const;
+          const crossesCodexSplit = Boolean(
+            (existingClientBreakdown.codex && incomingClientBreakdown.t3code) ||
+            (existingClientBreakdown.t3code && incomingClientBreakdown.codex)
+          );
+          let replaceCodexFamily = false;
+          if (crossesCodexSplit) {
+            for (const client of codexFamily) clientsToMerge.delete(client);
+            replaceCodexFamily = !isBackfill && incomingCostIsComplete &&
+              codexFamily.every((client) => data.scanScope?.parserVersions[client] === 1) &&
+              coversFamilyDay(
+                codexFamily.map((client) => existingClientBreakdown[client]),
+                codexFamily.map((client) => incomingClientBreakdown[client])
+              );
+            if (!replaceCodexFamily) {
+              warnings.push(`Day ${incomingDay.date}: Preserved Codex and T3 Code usage. Rescan both clients together with complete pricing and previously credited history.`);
+            }
+          }
           const mergeResult = mergeClientBreakdownsWithRegressionGuard(
             existingClientBreakdown,
             incomingClientBreakdown,
@@ -1352,6 +1373,13 @@ export async function POST(request: Request) {
             );
           }
           const mergedClientBreakdown = mergeResult.merged;
+          if (replaceCodexFamily) {
+            for (const client of codexFamily) {
+              const cell = incomingClientBreakdown[client];
+              if (cell) mergedClientBreakdown[client] = cell;
+              else delete mergedClientBreakdown[client];
+            }
+          }
           for (const [client, cell] of recountedCells) {
             // The corrected amounts are written as they are: where pricing
             // could not vouch for the proof's cost, the stored cost was left in

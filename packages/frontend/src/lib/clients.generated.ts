@@ -69,6 +69,7 @@ export const SUPPORTED_CLIENT_TYPES = [
   "factory-cloud",
   "codeaf",
   "vllm",
+  "t3code",
   "synthetic",
   "9router",
 ] as const;

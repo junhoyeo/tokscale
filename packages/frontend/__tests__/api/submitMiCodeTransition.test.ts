@@ -391,6 +391,33 @@ function cell(client: string, date = "2026-08-01", device = "device-one") {
   return days.find((d) => d.date === date && d.deviceId === device)?.sourceBreakdown[client];
 }
 
+describe("POST Codex and T3 Code attribution", () => {
+  const combined: Cell[] = [{ client: "codex", input: 1500, messages: 2 }];
+  const separated: Cell[] = [{ client: "codex", input: 500 }, { client: "t3code", input: 1000 }];
+  const versions = { codex: 1, t3code: 1 };
+
+  it("transfers legacy usage once and blocks an older combined resubmit", async () => {
+    await submit(payload(combined, { versions: { codex: 1 } }));
+    await submit(payload(separated, { versions }));
+    await submit(payload(separated, { versions }));
+    await submit(payload(combined, { versions: { codex: 1 } }));
+    expect(cell("codex")!.tokens).toBe(500);
+    expect(cell("t3code")!.tokens).toBe(1000);
+  });
+
+  it("keeps credited usage until the split covers the day", async () => {
+    await submit(payload(combined, { versions: { codex: 1 } }));
+    await submit(payload(separated.slice(1), { versions: { t3code: 1 } }));
+    await submit(payload(separated.slice(1), { versions }));
+    await submit(payload(separated, { versions, incomplete: true }));
+    expect(cell("codex")!.tokens).toBe(1500);
+    expect(cell("t3code")).toBeUndefined();
+    await submit(payload([{ client: "t3code", input: 1500, messages: 2 }], { versions }));
+    expect(cell("codex")).toBeUndefined();
+    expect(cell("t3code")!.tokens).toBe(1500);
+  });
+});
+
 describe("POST MiMo shared-store submission transition", () => {
   it("accepts the generation-2 wire contract through the real validator", async () => {
     const sender = readFileSync(resolve(__dirname, "../../../../crates/tokscale-cli/src/main.rs"), "utf8");

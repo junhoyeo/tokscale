@@ -1491,6 +1491,8 @@ pub enum ClientFilter {
     FactoryCloud,
     Codeaf,
     Vllm,
+    #[value(name = "t3code")]
+    T3Code,
     Synthetic,
 }
 
@@ -1569,6 +1571,7 @@ impl ClientFilter {
             Self::FactoryCloud => "factory-cloud",
             Self::Codeaf => "codeaf",
             Self::Vllm => "vllm",
+            Self::T3Code => "t3code",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1650,6 +1653,7 @@ impl ClientFilter {
             Self::FactoryCloud => Some(ClientId::FactoryCloud),
             Self::Codeaf => Some(ClientId::Codeaf),
             Self::Vllm => Some(ClientId::Vllm),
+            Self::T3Code => Some(ClientId::T3Code),
             Self::Synthetic => None,
         }
     }
@@ -1727,6 +1731,7 @@ impl ClientFilter {
             ClientId::FactoryCloud => Self::FactoryCloud,
             ClientId::Codeaf => Self::Codeaf,
             ClientId::Vllm => Self::Vllm,
+            ClientId::T3Code => Self::T3Code,
         }
     }
 

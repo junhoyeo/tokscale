@@ -1,15 +1,12 @@
 import type { ClientBreakdownData } from "./helpers";
-import { foldParserClientSnapshot, modelsForHighWater, type IncomingParserContribution } from "./parserHighWater";
+import { foldParserClientSnapshot, type IncomingParserContribution } from "./parserHighWater";
+import { coversFamilyDay } from "./familyCoverage";
 import { ownValue } from "../safeRecord";
 
 /** Wire contract shared with MICODE_SUBMISSION_PARSER_VERSION in the Rust CLI. */
 export const MICODE_SUBMISSION_PARSER_VERSION = 2;
 export const MICODE_FAMILY = ["micode", "micode-desktop"] as const;
 
-const COVERAGE_FIELDS = [
-  "tokens", "input", "output", "cacheRead", "cacheWrite", "reasoning", "messages",
-] as const;
-type Coverage = Record<(typeof COVERAGE_FIELDS)[number], number>;
 type StoredDay = { date: string; sourceBreakdown: unknown };
 type FamilyLayouts = Record<(typeof MICODE_FAMILY)[number], Record<string, ClientBreakdownData>>;
 
@@ -19,41 +16,6 @@ export interface MiCodeTransitionPlan {
   parserVersions?: Record<string, number>;
   layouts?: FamilyLayouts;
   warning?: string;
-}
-
-function addCoverage(target: Coverage, source: Partial<Coverage>): void {
-  for (const field of COVERAGE_FIELDS) target[field] += source[field] ?? 0;
-}
-
-function emptyCoverage(): Coverage {
-  return { tokens: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, messages: 0 };
-}
-
-function familyCoverage(cells: Array<ClientBreakdownData | undefined>) {
-  const total = emptyCoverage();
-  const models = new Map<string, Coverage>();
-  for (const cell of cells) {
-    if (!cell) continue;
-    addCoverage(total, cell);
-    // Share the credited-ledger normalization: legacy singleton modelId and
-    // scalar bucket/message remainders must not disappear from model coverage.
-    // An unattributed remainder stays "unknown", never a guessed new model.
-    for (const [id, model] of Object.entries(modelsForHighWater(cell))) {
-      const count = models.get(id) ?? emptyCoverage();
-      addCoverage(count, model);
-      models.set(id, count);
-    }
-  }
-  return { total, models };
-}
-
-function covers(previous: Coverage, incoming?: Coverage): boolean {
-  return COVERAGE_FIELDS.every((field) => {
-    const before = previous[field];
-    const after = incoming?.[field] ?? 0;
-    return Number.isSafeInteger(before) && Number.isSafeInteger(after)
-      && before >= 0 && after >= before;
-  });
 }
 
 /**
@@ -126,10 +88,9 @@ export function planMiCodeTransition(args: {
     "micode-desktop": foldParserClientSnapshot(args.contributions, "micode-desktop"),
   };
   for (const { date, breakdown } of existingBreakdowns) {
-    const previous = familyCoverage(MICODE_FAMILY.map((client) => ownValue(breakdown, client)));
-    const incoming = familyCoverage(MICODE_FAMILY.map((client) => ownValue(layouts[client], date)));
-    if (!covers(previous.total, incoming.total) || [...previous.models].some(
-      ([id, count]) => !covers(count, incoming.models.get(id))
+    if (!coversFamilyDay(
+      MICODE_FAMILY.map((client) => ownValue(breakdown, client)),
+      MICODE_FAMILY.map((client) => ownValue(layouts[client], date))
     )) return freeze(`the snapshot does not cover this device's credited MiMo day/model buckets (${date})`);
   }
   return {
