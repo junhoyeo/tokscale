@@ -2781,7 +2781,9 @@ fn parser_version(client: ClientId) -> u32 {
         ClientId::Mux => 1,
         ClientId::Crush => 1,
         // v1->v2: date recorded calls by the usage ledger.
-        ClientId::Goose => 2,
+        // v2->v3: split cache reads and writes out of the input. Refresh
+        // derived reports that priced them at the full input rate.
+        ClientId::Goose => 3,
         // v1->v2: fall back to session_meta / file mtime when usage timestamp is null.
         // v2->v3: resolve Antigravity Gemini 4 orchestrator, worker, and placeholder
         // aliases at parse time so v2 cached rows and derived totals invalidate.

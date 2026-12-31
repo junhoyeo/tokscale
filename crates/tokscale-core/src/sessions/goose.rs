@@ -9,14 +9,18 @@
 //! When `usage_ledger` exists, dated rows are dated by `created_timestamp`.
 //! Carried-forward and other uncovered totals stay on `sessions.created_at`.
 //! Both tables are read from one SQLite snapshot.
+//!
+//! Goose counts cache reads and writes inside `input_tokens`, so they are split
+//! out before pricing. Databases from before those columns report no cache.
 
 use super::utils::{
     open_readonly_sqlite_snapshot, resolved_provider, sqlite_for_each_row_on, timestamp_secs_to_ms,
 };
 use super::UnifiedMessage;
 use crate::TokenBreakdown;
+use rusqlite::Connection;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
@@ -52,12 +56,89 @@ fn parse_created_at(s: &str) -> f64 {
     0.0
 }
 
+/// Token counts as Goose stores them: `input` includes both cache counts.
+#[derive(Debug, Clone, Copy, Default)]
+struct GooseUsage {
+    input: i64,
+    output: i64,
+    total: i64,
+    cache_read: i64,
+    cache_write: i64,
+}
+
+impl GooseUsage {
+    fn zip(self, other: Self, combine: fn(i64, i64) -> i64) -> Self {
+        Self {
+            input: combine(self.input, other.input),
+            output: combine(self.output, other.output),
+            total: combine(self.total, other.total),
+            cache_read: combine(self.cache_read, other.cache_read),
+            cache_write: combine(self.cache_write, other.cache_write),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.input == 0 && self.output == 0 && self.total == 0
+    }
+
+    /// Map onto Tokscale's disjoint buckets, keeping the lifetime total equal
+    /// to what Goose recorded even if a cache count exceeds the input.
+    fn into_breakdown(self) -> TokenBreakdown {
+        let cache_read = self.cache_read.min(self.input);
+        let cache_write = self.cache_write.min(self.input - cache_read);
+        TokenBreakdown {
+            input: self.input - cache_read - cache_write,
+            output: self.output,
+            cache_read,
+            cache_write,
+            cache_write_1h: 0,
+            // INFERRED, not a real field: Goose's schema has no reasoning
+            // token column. We heuristically attribute any gap between the
+            // reported total and (input + output) to reasoning. This is a
+            // best-effort estimate, not a measured count.
+            reasoning: self
+                .total
+                .saturating_sub(self.input.saturating_add(self.output))
+                .max(0),
+        }
+    }
+}
+
+fn table_columns(conn: &Connection, db_path: &Path, table: &str) -> HashSet<String> {
+    let mut columns = HashSet::new();
+    sqlite_for_each_row_on(
+        conn,
+        db_path,
+        &format!("PRAGMA table_info({table})"),
+        None,
+        &mut |row| {
+            columns.insert(row.get::<_, String>(1)?);
+            Ok(())
+        },
+    );
+    columns
+}
+
+/// `column` if this database has it, otherwise `NULL`, because naming a missing
+/// column would fail the whole query.
+fn optional_column(columns: &HashSet<String>, column: &'static str) -> &'static str {
+    if columns.contains(column) {
+        column
+    } else {
+        "NULL"
+    }
+}
+
 pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
     let Some(conn) = open_readonly_sqlite_snapshot(db_path) else {
         return Vec::new();
     };
 
-    let query = r#"
+    let session_columns = table_columns(&conn, db_path, "sessions");
+    let ledger_columns = table_columns(&conn, db_path, "usage_ledger");
+
+    let query = format!(
+        r#"
         SELECT
             id,
             model_config_json,
@@ -68,43 +149,68 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             output_tokens,
             accumulated_total_tokens,
             accumulated_input_tokens,
-            accumulated_output_tokens
+            accumulated_output_tokens,
+            {}, {}, {}, {}
         FROM sessions
         WHERE model_config_json IS NOT NULL
           AND TRIM(model_config_json) != ''
-    "#;
-    let ledger_query = r#"
+    "#,
+        optional_column(&session_columns, "cache_read_tokens"),
+        optional_column(&session_columns, "cache_write_tokens"),
+        optional_column(&session_columns, "accumulated_cache_read_tokens"),
+        optional_column(&session_columns, "accumulated_cache_write_tokens"),
+    );
+    let ledger_query = format!(
+        r#"
         SELECT l.id, l.session_id, l.created_timestamp, l.model,
                l.input_tokens, l.output_tokens, l.total_tokens,
-               s.model_config_json, s.provider_name, l.cost_source
+               s.model_config_json, s.provider_name, l.cost_source,
+               {}, {}
         FROM usage_ledger l
         JOIN sessions s ON s.id = l.session_id
         WHERE s.model_config_json IS NOT NULL AND TRIM(s.model_config_json) != ''
           AND (COALESCE(l.input_tokens, 0) != 0
             OR COALESCE(l.output_tokens, 0) != 0
             OR COALESCE(l.total_tokens, 0) != 0)
-    "#;
+    "#,
+        // The `sessions` table has columns of the same name.
+        if ledger_columns.contains("cache_read_tokens") {
+            "l.cache_read_tokens"
+        } else {
+            "NULL"
+        },
+        if ledger_columns.contains("cache_write_tokens") {
+            "l.cache_write_tokens"
+        } else {
+            "NULL"
+        },
+    );
 
     let mut messages = Vec::new();
-    let mut ledger_all: HashMap<String, (i64, i64, i64)> = HashMap::new();
-    let mut ledger_dated: HashMap<String, (i64, i64, i64)> = HashMap::new();
+    let mut ledger_all: HashMap<String, GooseUsage> = HashMap::new();
+    let mut ledger_dated: HashMap<String, GooseUsage> = HashMap::new();
 
-    let ledger_scan = sqlite_for_each_row_on(&conn, db_path, ledger_query, None, &mut |row| {
+    let ledger_scan = sqlite_for_each_row_on(&conn, db_path, &ledger_query, None, &mut |row| {
         let ledger_id: i64 = row.get(0)?;
         let session_id: String = row.get(1)?;
         let created_timestamp: i64 = row.get(2)?;
         let ledger_model: Option<String> = row.get(3)?;
-        let input = row.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0);
-        let output = row.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0);
-        let total = row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0);
+        let count = |index: usize| -> rusqlite::Result<i64> {
+            Ok(row.get::<_, Option<i64>>(index)?.unwrap_or(0).max(0))
+        };
+        let usage = GooseUsage {
+            input: count(4)?,
+            output: count(5)?,
+            total: count(6)?,
+            cache_read: count(10)?,
+            cache_write: count(11)?,
+        };
         let model_config_json: Option<String> = row.get(7)?;
         let provider_name: Option<String> = row.get(8)?;
         let cost_source: Option<String> = row.get(9)?;
 
-        let entry = ledger_all.entry(session_id.clone()).or_insert((0, 0, 0));
-        entry.0 = entry.0.saturating_add(input);
-        entry.1 = entry.1.saturating_add(output);
-        entry.2 = entry.2.saturating_add(total);
+        let entry = ledger_all.entry(session_id.clone()).or_default();
+        *entry = entry.zip(usage, i64::saturating_add);
 
         let dated = created_timestamp > 0 && cost_source.as_deref() != Some("carried_forward");
         if !dated {
@@ -121,10 +227,8 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             return Ok(());
         };
 
-        let entry = ledger_dated.entry(session_id.clone()).or_insert((0, 0, 0));
-        entry.0 = entry.0.saturating_add(input);
-        entry.1 = entry.1.saturating_add(output);
-        entry.2 = entry.2.saturating_add(total);
+        let entry = ledger_dated.entry(session_id.clone()).or_default();
+        *entry = entry.zip(usage, i64::saturating_add);
 
         let billing_provider = provider_name.clone();
         let provider = resolved_provider(provider_name, &model_id, "goose");
@@ -134,18 +238,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             provider,
             session_id.clone(),
             timestamp_secs_to_ms(created_timestamp as f64),
-            TokenBreakdown {
-                input,
-                output,
-                cache_read: 0,
-                cache_write: 0,
-                cache_write_1h: 0,
-                reasoning: if total > input + output {
-                    (total - input - output).max(0)
-                } else {
-                    0
-                },
-            },
+            usage.into_breakdown(),
             0.0,
         )
         .with_billing(
@@ -159,7 +252,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
 
     let subtract_ledger = ledger_scan.prepared();
 
-    sqlite_for_each_row_on(&conn, db_path, query, Some("Goose session"), &mut |row| {
+    sqlite_for_each_row_on(&conn, db_path, &query, Some("Goose session"), &mut |row| {
         let session_id: String = row.get(0)?;
         let model_config_json: Option<String> = row.get(1)?;
         let provider_name: Option<String> = row.get(2)?;
@@ -180,30 +273,36 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
 
         let created_at_ts = parse_created_at(&created_at);
 
-        let mut input = accumulated_input_tokens
-            .or(input_tokens)
-            .unwrap_or(0)
-            .max(0);
-        let mut output = accumulated_output_tokens
-            .or(output_tokens)
-            .unwrap_or(0)
-            .max(0);
-        let mut total = accumulated_total_tokens
-            .or(total_tokens)
-            .unwrap_or(0)
-            .max(0);
+        // Take the cache counts from the same scope as the input they belong to.
+        let (cache_read, cache_write) = if accumulated_input_tokens.is_some() {
+            (
+                row.get::<_, Option<i64>>(12)?,
+                row.get::<_, Option<i64>>(13)?,
+            )
+        } else {
+            (
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, Option<i64>>(11)?,
+            )
+        };
+        let count = |value: Option<i64>| value.unwrap_or(0).max(0);
+        let mut usage = GooseUsage {
+            input: count(accumulated_input_tokens.or(input_tokens)),
+            output: count(accumulated_output_tokens.or(output_tokens)),
+            total: count(accumulated_total_tokens.or(total_tokens)),
+            cache_read: count(cache_read),
+            cache_write: count(cache_write),
+        };
 
         if subtract_ledger {
-            let (all_input, all_output, all_total) =
-                ledger_all.get(&session_id).copied().unwrap_or((0, 0, 0));
-            let (dated_input, dated_output, dated_total) =
-                ledger_dated.get(&session_id).copied().unwrap_or((0, 0, 0));
-            input = input.max(all_input).saturating_sub(dated_input);
-            output = output.max(all_output).saturating_sub(dated_output);
-            total = total.max(all_total).saturating_sub(dated_total);
+            let all = ledger_all.get(&session_id).copied().unwrap_or_default();
+            let dated = ledger_dated.get(&session_id).copied().unwrap_or_default();
+            usage = usage
+                .zip(all, i64::max)
+                .zip(dated, |total, dated| total.saturating_sub(dated).max(0));
         }
 
-        if input == 0 && output == 0 && total == 0 {
+        if usage.is_empty() {
             return Ok(());
         }
 
@@ -215,22 +314,7 @@ pub fn parse_goose_sqlite(db_path: &Path) -> Vec<UnifiedMessage> {
             provider,
             session_id.clone(),
             timestamp_secs_to_ms(created_at_ts),
-            TokenBreakdown {
-                input,
-                output,
-                cache_read: 0,
-                cache_write: 0,
-                cache_write_1h: 0,
-                // INFERRED, not a real field: Goose's schema has no reasoning
-                // token column. We heuristically attribute any gap between the
-                // reported total and (input + output) to reasoning. This is a
-                // best-effort estimate, not a measured count.
-                reasoning: if total > input + output {
-                    (total - input - output).max(0)
-                } else {
-                    0
-                },
-            },
+            usage.into_breakdown(),
             0.0,
         )
         .with_billing(
@@ -363,6 +447,109 @@ mod tests {
             (messages[0].tokens.input, messages[0].tokens.output),
             (200, 100)
         );
+    }
+
+    /// A database as Goose writes it since cache tokens were added.
+    fn create_goose_cache_db(path: &Path) -> Connection {
+        let conn = create_goose_db(path);
+        conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN cache_read_tokens INTEGER;
+             ALTER TABLE sessions ADD COLUMN cache_write_tokens INTEGER;
+             ALTER TABLE sessions ADD COLUMN accumulated_cache_read_tokens INTEGER;
+             ALTER TABLE sessions ADD COLUMN accumulated_cache_write_tokens INTEGER;
+             ALTER TABLE usage_ledger ADD COLUMN cache_read_tokens INTEGER;
+             ALTER TABLE usage_ledger ADD COLUMN cache_write_tokens INTEGER;",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn breakdown(input: i64, output: i64, cache_read: i64, cache_write: i64) -> TokenBreakdown {
+        TokenBreakdown {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cache_write_1h: 0,
+            reasoning: 0,
+        }
+    }
+
+    #[test]
+    fn cache_tokens_are_split_out_of_ledger_and_uncovered_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sessions.db");
+        let conn = create_goose_cache_db(&db_path);
+        insert_session(&conn, "session-1", 30_000, 300, 30_300);
+        conn.execute(
+            "UPDATE sessions SET cache_read_tokens = 1, cache_write_tokens = 2,
+                accumulated_cache_read_tokens = 24000, accumulated_cache_write_tokens = 3000",
+            [],
+        )
+        .unwrap();
+        insert_ledger(&conn, "session-1", 10_000, 100, 10_100, Some("estimated"));
+        conn.execute(
+            "UPDATE usage_ledger SET cache_read_tokens = 8000, cache_write_tokens = 1500",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let messages = parse_goose_sqlite(&db_path);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            by_key(&messages, "goose:session-1:1").tokens,
+            breakdown(500, 100, 8_000, 1_500)
+        );
+        assert_eq!(
+            by_key(&messages, "session-1").tokens,
+            breakdown(2_500, 200, 16_000, 1_500)
+        );
+        let total: i64 = messages.iter().map(|message| message.tokens.total()).sum();
+        assert_eq!(total, 30_300);
+    }
+
+    #[test]
+    fn cache_tokens_come_from_the_same_scope_as_the_session_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sessions.db");
+        let conn = create_goose_cache_db(&db_path);
+        // Upgraded session: totals predate the cache columns, so only the last
+        // call has cache counts and they say nothing about the total.
+        insert_session(&conn, "upgraded", 1_000, 10, 1_010);
+        conn.execute("UPDATE sessions SET cache_read_tokens = 400", [])
+            .unwrap();
+        insert_session(&conn, "current-only", 1_000, 10, 1_010);
+        conn.execute(
+            "UPDATE sessions SET cache_read_tokens = 400, accumulated_total_tokens = NULL,
+                accumulated_input_tokens = NULL, accumulated_output_tokens = NULL
+             WHERE id = 'current-only'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let messages = parse_goose_sqlite(&db_path);
+        assert_eq!(
+            by_key(&messages, "upgraded").tokens,
+            breakdown(1_000, 10, 0, 0)
+        );
+        assert_eq!(
+            by_key(&messages, "current-only").tokens,
+            breakdown(600, 10, 400, 0)
+        );
+    }
+
+    #[test]
+    fn cache_counts_above_the_input_do_not_change_the_total() {
+        let usage = GooseUsage {
+            input: 100,
+            output: 10,
+            total: 110,
+            cache_read: 150,
+            cache_write: 50,
+        };
+        assert_eq!(usage.into_breakdown(), breakdown(0, 10, 100, 0));
     }
 
     #[test]
