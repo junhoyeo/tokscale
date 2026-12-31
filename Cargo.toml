@@ -91,7 +91,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 dirs = "5"
 
 # SQLite database support (bundled for cross-compilation)
-rusqlite = { version = "0.32", features = ["bundled"] }
+# `fallible_uint` keeps the checked `u64`/`usize` column conversions that
+# rusqlite provided unconditionally through 0.32.
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 zstd = "0.13"
 
 # Lazy static initialization
