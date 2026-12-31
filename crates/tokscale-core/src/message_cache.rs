@@ -2560,7 +2560,8 @@ fn parser_version(client: ClientId) -> u32 {
         // first version to describe real cache entries — it is not carrying
         // an invalidation debt forward, and a further bump would have had
         // nothing to invalidate.
-        ClientId::OpenCodeReview => 3,
+        // v3->v4: take the cached part out of the prompt count.
+        ClientId::OpenCodeReview => 4,
         // v3 assigns CLI metering credits per turn instead of putting the
         // conversation sum on the first message. Reparse unchanged sources
         // so cached Unknown costs cannot be token-priced a second time.
@@ -8910,7 +8911,7 @@ mod tests {
         assert_eq!(parser_version(ClientId::Jcode), 8);
         assert_eq!(parser_version(ClientId::DevinCli), 8);
         assert_eq!(parser_version(ClientId::Zcode), 3);
-        assert_eq!(parser_version(ClientId::OpenCodeReview), 3);
+        assert_eq!(parser_version(ClientId::OpenCodeReview), 4);
         assert_eq!(parser_version(ClientId::Kiro), 9);
     }
 
