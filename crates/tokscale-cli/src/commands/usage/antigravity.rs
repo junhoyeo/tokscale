@@ -24,7 +24,10 @@ use tokio::io::AsyncReadExt;
 use super::{UsageAccount, UsageMetric, UsageOutput};
 
 const PROVIDER: &str = "Antigravity";
-const AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
+/// `agy` is the only quota source, and a run that times out hides Antigravity
+/// until [`AGY_RETRY_INTERVAL`] passes. A healthy run was measured at up to
+/// 12.8 s (#1921), so allow the same 30 s the HTTP providers get.
+const AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a failed `agy` quota run is reused instead of spawning `agy` again.
 /// Matches the TUI's remote-stats retry interval.
 const AGY_RETRY_INTERVAL: Duration = Duration::from_secs(300);
