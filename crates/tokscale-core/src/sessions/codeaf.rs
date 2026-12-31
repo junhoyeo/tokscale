@@ -42,6 +42,10 @@ struct CodeafUsageRecord {
     #[serde(default)]
     session: Option<String>,
     #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
     workspace: Option<String>,
     #[serde(default)]
     provider: Option<String>,
@@ -113,16 +117,42 @@ pub fn parse_codeaf_file(path: &Path) -> Vec<UnifiedMessage> {
                 .session
                 .as_deref()
                 .map(str::trim)
-                .filter(|session| !session.is_empty())
-                .unwrap_or("codeaf-usage");
+                .filter(|session| !session.is_empty());
+            // Code AF records the owning conversation, even for deeply nested work.
+            // Never link the shared fallback session or make a session its own parent.
+            let root = record
+                .root
+                .as_deref()
+                .map(str::trim)
+                .filter(|root| !root.is_empty());
+            let parent = session_id.and_then(|id| root.filter(|root| *root != id));
 
             let mut message = UnifiedMessage::new_with_dedup(
-                "codeaf", model, &provider, session_id, timestamp, tokens, 0.0, dedup_key,
+                "codeaf",
+                model,
+                &provider,
+                session_id.or(root).unwrap_or("codeaf-usage"),
+                timestamp,
+                tokens,
+                0.0,
+                dedup_key,
             )
             .with_billing(
                 (!provider.is_empty()).then_some(&provider),
                 BillingIdentityOrigin::ExplicitRecord,
             );
+            message.parent_session_id = parent.map(SharedStr::from);
+            // The seat identifies a model tier, not the role performing the call.
+            let role = record
+                .role
+                .as_deref()
+                .map(str::trim)
+                .filter(|role| !role.is_empty());
+            message.agent = Some(match role {
+                Some(role) => SharedStr::from(format!("Code AF {role}")),
+                None if parent.is_some() => SharedStr::from("Code AF Subagent"),
+                None => SharedStr::from("Code AF"),
+            });
             message.workspace_key = record
                 .workspace
                 .as_deref()
@@ -151,6 +181,38 @@ mod tests {
         file.write_all(contents.as_bytes()).unwrap();
         file.flush().unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn assigns_roles_and_links_only_distinct_child_sessions() {
+        let (_dir, path) = write_temp_log(
+            r#"
+{"at":"2026-12-04T12:56:45Z","model":"m","in":1,"seat":"worker","session":"a","root":"a","role":" "}
+{"at":"2026-12-04T12:56:46Z","model":"m","in":2,"session":"b","root":" a ","role":" worker "}
+{"at":"2026-12-04T12:56:47Z","model":"m","in":3,"session":"c","root":"a"}
+{"at":"2026-12-04T12:56:48Z","model":"m","in":4,"root":"a","role":"router"}
+"#,
+        );
+        let rows = parse_codeaf_file(&path);
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|m| {
+                (
+                    super::super::normalize_agent_name(m.agent.as_deref().unwrap()),
+                    m.session_id.as_ref(),
+                    m.parent_session_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("Code AF".to_string(), "a", None),
+                ("Code AF Worker".to_string(), "b", Some("a")),
+                ("Code AF Subagent".to_string(), "c", Some("a")),
+                ("Code AF Router".to_string(), "a", None),
+            ]
+        );
     }
 
     #[test]
