@@ -1,3 +1,4 @@
+use rusqlite::Connection;
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -13,9 +14,52 @@ pub struct SessionContent {
     pub client: String,
 }
 
+/// The text of the session's first user message that has any. OpenCode keeps the
+/// message's metadata in `message` and its content in `part`, one row per part.
+/// Parts marked `synthetic` hold text OpenCode added, such as attached files.
+fn opencode_first_prompt(conn: &Connection, session_id: &str) -> Option<String> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT m.id, json_extract(p.data, '$.text')
+            FROM message m
+            JOIN part p ON p.message_id = m.id
+            WHERE m.session_id = ?1
+            AND json_extract(m.data, '$.role') = 'user'
+            AND json_extract(p.data, '$.type') = 'text'
+            AND COALESCE(json_extract(p.data, '$.synthetic'), 0) = 0
+            AND TRIM(COALESCE(json_extract(p.data, '$.text'), '')) != ''
+            ORDER BY CAST(json_extract(m.data, '$.time.created') AS REAL), m.id, p.id
+            "#,
+        )
+        .ok()?;
+    let mut rows = stmt.query([session_id]).ok()?;
+
+    let mut first_message: Option<String> = None;
+    let mut texts: Vec<String> = Vec::new();
+    while let Ok(Some(row)) = rows.next() {
+        let message_id: String = row.get(0).ok()?;
+        if *first_message.get_or_insert_with(|| message_id.clone()) != message_id {
+            break;
+        }
+        texts.push(row.get(1).ok()?);
+    }
+
+    (!texts.is_empty()).then(|| truncate(&texts.join("\n"), MAX_CONTENT_CHARS))
+}
+
 pub fn extract_opencode_content(db_path: &Path, session_id: &str) -> Option<SessionContent> {
     let conn = open_readonly_sqlite_opt(db_path)?;
 
+    if let Some(text) = opencode_first_prompt(&conn, session_id) {
+        return Some(SessionContent {
+            session_id: session_id.to_string(),
+            first_user_message: Some(text),
+            client: "opencode".to_string(),
+        });
+    }
+
+    // Older shapes that kept the content inside the message row.
     let sql = r#"
         SELECT json_extract(data, '$.parts') as parts
         FROM message
@@ -205,9 +249,15 @@ pub fn extract_codex_content(jsonl_path: &Path, session_id: &str) -> Option<Sess
     })
 }
 
+/// User messages Gemini CLI writes itself: the environment that opens every
+/// recording, and the output of hooks.
+const GEMINI_INJECTED_PREFIXES: [&str; 2] = ["<session_context>", "<hook_context>"];
+
 /// Pull the first non-empty user message out of a parsed Gemini message object.
-/// Gemini chat recordings store user turns as `{"type":"user","content":"..."}`;
-/// some variants use `text` instead of `content` or `role` instead of `type`.
+/// Gemini chat recordings store user turns as `{"type":"user","content":[{"text":"..."}]}`,
+/// older ones with a plain string as `content`; some variants use `text` instead
+/// of `content` or `role` instead of `type`. Tool results are user messages too,
+/// but hold no text.
 fn gemini_user_text(msg: &Value) -> Option<String> {
     let role = msg
         .get("type")
@@ -217,14 +267,22 @@ fn gemini_user_text(msg: &Value) -> Option<String> {
     if role != "user" && role != "human" {
         return None;
     }
-    let text = msg
-        .get("content")
-        .or_else(|| msg.get("text"))
-        .and_then(|v| v.as_str())?;
-    if text.trim().is_empty() {
+    let text = match msg.get("content").or_else(|| msg.get("text"))? {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|text| text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let injected = GEMINI_INJECTED_PREFIXES
+        .iter()
+        .any(|prefix| text.trim_start().starts_with(prefix));
+    if text.trim().is_empty() || injected {
         None
     } else {
-        Some(truncate(text, MAX_CONTENT_CHARS))
+        Some(truncate(&text, MAX_CONTENT_CHARS))
     }
 }
 
@@ -506,6 +564,69 @@ mod tests {
             Some("Review the patch")
         );
         assert_eq!(content.client, "gemini");
+    }
+
+    #[test]
+    fn extract_gemini_content_reads_prompt_parts_after_session_context() {
+        // Records as Gemini CLI 0.74.1 writes them.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session-2026-12-31T00-24-997fa246.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"sessionId":"997fa246","projectHash":"355d","startTime":"2026-12-31T00:24:00.108Z","lastUpdated":"2026-12-31T00:24:00.108Z","kind":"main"}"#,
+                "\n",
+                r#"{"id":"u0","timestamp":"2026-12-31T00:24:00.108Z","type":"user","content":[{"text":"<session_context>\nThis is the Gemini CLI.\n</session_context>"}]}"#,
+                "\n",
+                r#"{"$set":{"lastUpdated":"2026-12-31T00:24:00.109Z"}}"#,
+                "\n",
+                r#"{"id":"u1","timestamp":"2026-12-31T00:24:00.116Z","type":"user","content":[{"functionResponse":{"id":"t0","name":"read_file","response":{"output":"hello"}}}]}"#,
+                "\n",
+                r#"{"id":"u2","timestamp":"2026-12-31T00:24:00.120Z","type":"user","content":[{"text":"Review the patch"},{"text":"and run the tests"}]}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let content = extract_gemini_content(&path, "997fa246").unwrap();
+        assert_eq!(
+            content.first_user_message.as_deref(),
+            Some("Review the patch\nand run the tests")
+        );
+    }
+
+    #[test]
+    fn extract_opencode_content_reads_the_first_prompt_from_the_part_table() {
+        // Columns and data as OpenCode 1.19.6 writes them.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+            CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+            INSERT INTO message VALUES
+                ('msg_1', 'ses_1', 1000, 1000, '{"role":"user","time":{"created":1000},"agent":"build"}'),
+                ('msg_2', 'ses_1', 2000, 2000, '{"role":"assistant","time":{"created":2000}}'),
+                ('msg_3', 'ses_1', 3000, 3000, '{"role":"user","time":{"created":3000},"agent":"build"}'),
+                ('msg_0', 'ses_2', 500, 500, '{"role":"user","time":{"created":500},"agent":"build"}');
+            INSERT INTO part VALUES
+                ('prt_1', 'msg_1', 'ses_1', 1000, 1000, '{"type":"text","text":"Fix the flaky login test"}'),
+                ('prt_2', 'msg_1', 'ses_1', 1000, 1000, '{"type":"text","synthetic":true,"text":"Called the Read tool"}'),
+                ('prt_3', 'msg_1', 'ses_1', 1000, 1000, '{"type":"text","text":"in auth.rs"}'),
+                ('prt_4', 'msg_2', 'ses_1', 2000, 2000, '{"type":"text","text":"Done."}'),
+                ('prt_5', 'msg_3', 'ses_1', 3000, 3000, '{"type":"text","text":"Thanks"}'),
+                ('prt_0', 'msg_0', 'ses_2', 500, 500, '{"type":"text","text":"Another session"}');
+            "#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let content = extract_opencode_content(&path, "ses_1").unwrap();
+        assert_eq!(
+            content.first_user_message.as_deref(),
+            Some("Fix the flaky login test\nin auth.rs")
+        );
     }
 
     #[test]
