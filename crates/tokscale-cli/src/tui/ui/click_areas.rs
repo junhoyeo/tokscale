@@ -387,11 +387,29 @@ mod tests {
             };
             // Both presses arrived long before they are handled.
             let first = Instant::now() - Duration::from_secs(5);
-            app.handle_mouse_event_at(press, first);
+            app.handle_mouse_event_at(press, Some(first));
             draw(&mut app, 126);
-            app.handle_mouse_event_at(press, first + Duration::from_millis(gap));
+            app.handle_mouse_event_at(press, Some(first + Duration::from_millis(gap)));
             assert_eq!(app.is_model_trend_active(), opens, "{gap} ms apart");
         }
+    }
+
+    #[test]
+    fn clicks_without_reliable_timestamps_select_row_without_opening_details() {
+        let mut app = app_on(Tab::Models, 1);
+        draw(&mut app, 126);
+        let area = row_area(&app, 2);
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse_event_at(press, None);
+        draw(&mut app, 126);
+        app.handle_mouse_event_at(press, None);
+        assert_eq!(app.selected_index, 2);
+        assert!(!app.is_model_trend_active());
     }
 
     #[test]
