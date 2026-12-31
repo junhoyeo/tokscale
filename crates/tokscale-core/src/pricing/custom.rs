@@ -294,11 +294,19 @@ impl CustomModelPricing {
 
 impl CustomPricing {
     pub fn default_path() -> PathBuf {
-        crate::paths::get_config_dir().join(CUSTOM_PRICING_FILENAME)
+        Self::path_for_home(None)
+    }
+
+    pub fn path_for_home(home_dir: Option<&Path>) -> PathBuf {
+        crate::paths::get_config_dir_for_home(home_dir).join(CUSTOM_PRICING_FILENAME)
     }
 
     pub fn load_from_default_path() -> Self {
-        Self::load_from_path(&Self::default_path())
+        Self::load_for_home(None)
+    }
+
+    pub fn load_for_home(home_dir: Option<&Path>) -> Self {
+        Self::load_from_path(&Self::path_for_home(home_dir))
     }
 
     pub fn load_from_path(path: &Path) -> Self {

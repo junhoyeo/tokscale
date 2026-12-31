@@ -7085,7 +7085,7 @@ async fn get_model_report_v2_in_scope(
         clients
     });
 
-    let pricing = load_pricing_for_local_parse().await;
+    let pricing = load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
     let mut sink = ModelReportSink::new(&options);
     let claude_desktop_cache = if recovery::applicable(&home_dir) {
         // The recovery overlay reconciles its ledger against the whole native
@@ -7224,7 +7224,7 @@ async fn get_monthly_report_v2_in_scope(
         clients
     });
 
-    let pricing = load_pricing_for_local_parse().await;
+    let pricing = load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
     let all_messages = parse_all_messages_with_coverage(
         &home_dir,
         &clients,
@@ -7363,7 +7363,7 @@ async fn get_hourly_report_in_scope(
         clients
     });
 
-    let pricing = load_pricing_for_local_parse().await;
+    let pricing = load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
     let all_messages = parse_all_messages_with_coverage(
         &home_dir,
         &clients,
@@ -8008,7 +8008,9 @@ pub async fn generate_graph_v2_with_factory_session(
     options: ReportOptions,
     verified_factory_session: Option<&str>,
 ) -> Result<GraphResultV2, String> {
-    let pricing = pricing::PricingService::get_or_init().await?;
+    let pricing =
+        pricing::PricingService::get_or_init_for_home(options.home_dir.as_deref().map(Path::new))
+            .await?;
     generate_graph_with_loaded_pricing(
         options,
         Some(&pricing),
@@ -8042,7 +8044,9 @@ pub async fn generate_submission_graph_v2_with_factory_session(
     full_history_clients: &BTreeSet<String>,
     verified_factory_session: Option<&str>,
 ) -> Result<GraphResultV2, String> {
-    let pricing = pricing::PricingService::get_or_init().await?;
+    let pricing =
+        pricing::PricingService::get_or_init_for_home(options.home_dir.as_deref().map(Path::new))
+            .await?;
     generate_graph_with_loaded_pricing(
         options,
         Some(&pricing),
@@ -8064,7 +8068,7 @@ async fn generate_local_graph_report_v2_in_scope(
     options: ReportOptions,
     factory_subscription_scope: FactorySubscriptionScope<'_>,
 ) -> Result<GraphResultV2, String> {
-    let pricing = load_pricing_for_local_parse().await;
+    let pricing = load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
     generate_graph_with_loaded_pricing(
         options,
         pricing.as_deref(),
@@ -8096,7 +8100,7 @@ pub async fn generate_source_graph_report_v2_with_factory_session(
     options: ReportOptions,
     verified_factory_session: Option<&str>,
 ) -> Result<GraphResultV2, String> {
-    let pricing = load_pricing_for_local_parse().await;
+    let pricing = load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
     generate_graph_with_loaded_pricing(
         options,
         pricing.as_deref(),
@@ -8608,23 +8612,27 @@ where
     fresh.ok().or_else(|| stale().map(Arc::new))
 }
 
-async fn load_pricing_for_local_parse() -> Option<Arc<pricing::PricingService>> {
+async fn load_pricing_for_local_parse(
+    home_dir: Option<&Path>,
+) -> Option<Arc<pricing::PricingService>> {
     if network::is_offline() {
-        return pricing::PricingService::get_or_init().await.ok();
+        return pricing::PricingService::get_or_init_for_home(home_dir)
+            .await
+            .ok();
     }
     if std::env::var("TOKSCALE_PRICING_CACHE_ONLY")
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false)
     {
-        return pricing::PricingService::load_cached_any_age().map(Arc::new);
+        return pricing::PricingService::load_cached_any_age_for_home(home_dir).map(Arc::new);
     }
 
     // Interactive/local views should pick up newly released model pricing as soon
     // as a fresh fetch succeeds, but still remain usable offline by falling back
     // to any cached dataset when the network path fails.
     select_local_parse_pricing(
-        pricing::PricingService::get_or_init().await,
-        pricing::PricingService::load_cached_any_age,
+        pricing::PricingService::get_or_init_for_home(home_dir).await,
+        || pricing::PricingService::load_cached_any_age_for_home(home_dir),
     )
 }
 
@@ -10372,7 +10380,7 @@ pub async fn parse_local_unified_messages(
     options: LocalParseOptions,
 ) -> Result<Vec<UnifiedMessage>, String> {
     let (home_dir, clients) = resolve_local_parse_request(&options)?;
-    let pricing = load_pricing_for_local_parse().await;
+    let pricing = load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
     parse_local_unified_messages_resolved(
         options,
         &home_dir,
@@ -10389,7 +10397,7 @@ pub async fn parse_local_unified_messages_with_factory_session(
     options: LocalParseOptions,
     verified_factory_session: Option<&str>,
 ) -> Result<Vec<UnifiedMessage>, String> {
-    let pricing = load_pricing_for_local_parse().await;
+    let pricing = load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
     parse_local_messages_with_session(options, pricing.as_deref(), verified_factory_session)
 }
 
@@ -10403,7 +10411,7 @@ pub async fn parse_local_unified_messages_deferred(
     options: LocalParseOptions,
 ) -> Result<(Vec<UnifiedMessage>, PendingSourceCacheSave), String> {
     let (home_dir, clients) = resolve_local_parse_request(&options)?;
-    let pricing = load_pricing_for_local_parse().await;
+    let pricing = load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
     parse_local_unified_messages_deferred_resolved(options, &home_dir, &clients, pricing.as_deref())
 }
 
@@ -36001,7 +36009,8 @@ mod tests {
         async fn collected_report(options: &ReportOptions) -> ModelReportV2 {
             let home = options.home_dir.clone().unwrap();
             let clients = options.clients.clone().unwrap();
-            let pricing = load_pricing_for_local_parse().await;
+            let pricing =
+                load_pricing_for_local_parse(options.home_dir.as_deref().map(Path::new)).await;
             let (messages, claude_desktop_cache) = parse_all_messages_with_coverage(
                 &home,
                 &clients,

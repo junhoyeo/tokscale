@@ -14,6 +14,7 @@ use custom::CustomPricing;
 use lookup::{LookupResult, PricingLookup, ResolutionEvidence, ResolutionKind};
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OnceCell};
@@ -584,12 +585,36 @@ impl PricingService {
         ))
     }
 
+    pub fn with_custom(&self, custom: CustomPricing) -> Self {
+        Self {
+            custom: Arc::new(custom),
+            lookup: Arc::clone(&self.lookup),
+            cost_estimates: None,
+            #[cfg(test)]
+            detailed_calculations: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
     fn from_cached_datasets(
         litellm_data: Option<HashMap<String, ModelPricing>>,
         openrouter_data: Option<HashMap<String, ModelPricing>>,
         models_dev_data: Option<HashMap<String, ModelPricing>>,
     ) -> Option<Self> {
-        let custom = CustomPricing::load_from_default_path();
+        Self::from_cached_datasets_with_custom(
+            CustomPricing::load_from_default_path(),
+            litellm_data,
+            openrouter_data,
+            models_dev_data,
+        )
+    }
+
+    fn from_cached_datasets_with_custom(
+        custom: CustomPricing,
+        litellm_data: Option<HashMap<String, ModelPricing>>,
+        openrouter_data: Option<HashMap<String, ModelPricing>>,
+        models_dev_data: Option<HashMap<String, ModelPricing>>,
+    ) -> Option<Self> {
         if litellm_data.is_none()
             && openrouter_data.is_none()
             && models_dev_data.is_none()
@@ -621,7 +646,12 @@ impl PricingService {
     }
 
     pub fn load_cached_any_age() -> Option<Self> {
-        Self::from_cached_datasets(
+        Self::load_cached_any_age_for_home(None)
+    }
+
+    pub fn load_cached_any_age_for_home(home_dir: Option<&Path>) -> Option<Self> {
+        Self::from_cached_datasets_with_custom(
+            CustomPricing::load_for_home(home_dir),
             litellm::load_cached_any_age(),
             openrouter::load_cached_any_age(),
             models_dev::load_cached_any_age(),
@@ -645,6 +675,18 @@ impl PricingService {
             ));
         }
         load_shared(&PRICING_SERVICE, RELOAD_INTERVAL, Self::fetch_inner).await
+    }
+
+    pub async fn get_or_init_for_home(
+        home_dir: Option<&Path>,
+    ) -> Result<Arc<PricingService>, String> {
+        let base = Self::get_or_init().await?;
+        match home_dir {
+            Some(home) => Ok(Arc::new(
+                base.with_custom(CustomPricing::load_for_home(Some(home))),
+            )),
+            None => Ok(base),
+        }
     }
 
     /// Fetch and persist each catalog independently, bypassing its freshness TTL.

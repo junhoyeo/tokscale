@@ -10994,3 +10994,120 @@ fn test_bb_client_e2e_cold_and_warm() {
     assert_eq!(json["totalOutput"].as_i64(), Some(400), "mutated");
     assert_eq!(json["entries"][0]["cacheRead"].as_i64(), Some(300));
 }
+
+#[test]
+fn test_home_override_loads_target_custom_pricing() {
+    let tmp = TempDir::new().expect("failed to create temp dir");
+    let home_a = tmp.path().join("home-a");
+    let home_b = tmp.path().join("home-b");
+    let home_b_unpriced = tmp.path().join("home-b-unpriced");
+    let home_empty = tmp.path().join("home-empty");
+    let shared_config = tmp.path().join("shared-config");
+
+    let write_codex_session = |home: &Path| {
+        let sessions = home.join(".codex/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("test.jsonl"),
+            concat!(
+                r#"{"type":"turn_context","payload":{"model":"mock-model"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-12-02T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"output_tokens":3000,"reasoning_output_tokens":1000,"total_tokens":13000}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+    };
+    let explicit_home_config = |home: &Path| {
+        if cfg!(windows) {
+            home.join("AppData/Roaming/tokscale")
+        } else {
+            home.join(".config/tokscale")
+        }
+    };
+    let write_rate = |config_dir: &Path, rate: f64| {
+        fs::create_dir_all(config_dir).unwrap();
+        fs::write(
+            config_dir.join("custom-pricing.json"),
+            format!(
+                r#"{{"models":{{"mock-model":{{"input_cost_per_million_tokens":{rate},"output_cost_per_million_tokens":{rate}}}}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_empty).unwrap();
+    write_codex_session(&home_b);
+    write_codex_session(&home_b_unpriced);
+    write_rate(&explicit_home_config(&home_a), 10.0);
+    write_rate(&explicit_home_config(&home_b), 100.0);
+    write_rate(&shared_config, 50.0);
+
+    let report_cost = |caller_home: &Path,
+                       target_home: Option<&Path>,
+                       config_override: Option<&Path>,
+                       subcommand: &str|
+     -> f64 {
+        let mut cmd = offline_cmd_with_home(caller_home);
+        if let Some(config_dir) = config_override {
+            cmd.env("TOKSCALE_CONFIG_DIR", config_dir);
+        } else {
+            cmd.env_remove("TOKSCALE_CONFIG_DIR");
+        }
+        cmd.args(["--no-spinner", "--offline"]);
+        if let Some(target) = target_home {
+            cmd.arg("--home").arg(target);
+        }
+        match subcommand {
+            "graph" => {
+                cmd.args(["graph", "-c", "codex"]);
+            }
+            other => {
+                cmd.args([other, "--json", "-c", "codex"]);
+            }
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{subcommand} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if subcommand == "graph" {
+            json["summary"]["totalCost"].as_f64().unwrap()
+        } else {
+            json["totalCost"].as_f64().unwrap()
+        }
+    };
+
+    for subcommand in ["models", "hourly", "monthly", "graph"] {
+        let from_b = report_cost(&home_b, None, None, subcommand);
+        let from_a_with_home_b = report_cost(&home_a, Some(&home_b), None, subcommand);
+        let from_empty_with_home_b = report_cost(&home_empty, Some(&home_b), None, subcommand);
+        let with_config_override =
+            report_cost(&home_a, Some(&home_b), Some(&shared_config), subcommand);
+        let from_a_with_unpriced_b = report_cost(&home_a, Some(&home_b_unpriced), None, subcommand);
+
+        assert!(
+            (from_b - 1.30).abs() < 1e-6,
+            "{subcommand}: B's own report should be $1.30, got {from_b}"
+        );
+        assert!(
+            (from_a_with_home_b - 1.30).abs() < 1e-6,
+            "{subcommand}: --home B from A should use B's custom pricing ($1.30), got {from_a_with_home_b}"
+        );
+        assert!(
+            (from_empty_with_home_b - 1.30).abs() < 1e-6,
+            "{subcommand}: --home B from empty home should use B's custom pricing ($1.30), got {from_empty_with_home_b}"
+        );
+        assert!(
+            (with_config_override - 0.65).abs() < 1e-6,
+            "{subcommand}: explicit TOKSCALE_CONFIG_DIR should take precedence ($0.65), got {with_config_override}"
+        );
+        assert!(
+            from_a_with_unpriced_b.abs() < 1e-6,
+            "{subcommand}: --home without custom-pricing.json must not inherit caller A's rates, got {from_a_with_unpriced_b}"
+        );
+    }
+}
