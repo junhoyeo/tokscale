@@ -160,7 +160,8 @@ pub(super) fn open_credential_db(path: &Path) -> Result<Option<Connection>> {
     db.set_limit(
         Limit::SQLITE_LIMIT_LENGTH,
         (2 * MAX_CREDENTIAL_BYTES) as i32,
-    );
+    )
+    .map_err(credential_db_error)?;
     db.busy_timeout(std::time::Duration::from_millis(500))
         .map_err(credential_db_error)?;
     db.pragma_update(None, "trusted_schema", false)
@@ -934,7 +935,7 @@ mod tests {
     fn v2_sqlite_diagnostics_explain_failures_without_database_text() {
         for (code, hint) in [
             (rusqlite::ffi::SQLITE_BUSY, "locked"),
-            (rusqlite::ffi::SQLITE_CANTOPEN, "open the database"),
+            (rusqlite::ffi::SQLITE_CANTOPEN, "open database"),
         ] {
             let err = credential_db_error(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(code),
