@@ -63,7 +63,8 @@ fn collect_mcp_server_keys(path: &Path, names: &mut BTreeSet<String>) {
         Err(_) => return,
     };
 
-    let value: serde_json::Value = match serde_json::from_str(&content) {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content.as_str());
+    let value: serde_json::Value = match serde_json::from_str(content) {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -180,6 +181,21 @@ mod tests {
             names.into_iter().collect::<Vec<_>>(),
             vec!["github", "slack"]
         );
+    }
+
+    #[test]
+    fn test_collect_mcp_server_keys_reads_file_saved_with_a_bom() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("mcp.json");
+        fs::write(
+            &path,
+            concat!("\u{feff}", r#"{"mcpServers":{"slack":{"command":"npx"}}}"#),
+        )
+        .unwrap();
+
+        let mut names = BTreeSet::new();
+        collect_mcp_server_keys(&path, &mut names);
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["slack"]);
     }
 
     #[test]

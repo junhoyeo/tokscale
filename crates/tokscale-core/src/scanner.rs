@@ -403,7 +403,8 @@ fn prime_agent_session_dir_from_settings_files(
 ) -> Option<PrimeSessionDirSetting> {
     fn read_session_dir(path: &Path) -> Option<Option<String>> {
         let content = std::fs::read_to_string(path).ok()?;
-        let settings: Value = serde_json::from_str(&content).ok()?;
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content.as_str());
+        let settings: Value = serde_json::from_str(content).ok()?;
         match settings.as_object()?.get("sessionDir")? {
             Value::Null => Some(None),
             Value::String(path) => Some(Some(path.clone())),
@@ -8298,6 +8299,35 @@ mod tests {
         assert_eq!(
             expand_tilde_path_with_home(r"~\sessions", home),
             PathBuf::from(r"~\sessions")
+        );
+    }
+
+    #[test]
+    fn test_prime_agent_session_dir_reads_settings_saved_with_a_bom() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let global = home.join("global-settings.json");
+        let project = home.join("project-settings.json");
+        fs::write(
+            &global,
+            concat!("\u{feff}", r#"{"sessionDir":"~/global-sessions"}"#),
+        )
+        .unwrap();
+        fs::write(
+            &project,
+            concat!("\u{feff}", r#"{"sessionDir":"~/project-sessions"}"#),
+        )
+        .unwrap();
+
+        let setting = prime_agent_session_dir_from_settings_files(
+            &global,
+            Some(&project),
+            home.to_str().unwrap(),
+            Some(home),
+        );
+        assert_eq!(
+            setting,
+            Some(PrimeSessionDirSetting::Path(home.join("project-sessions")))
         );
     }
 
