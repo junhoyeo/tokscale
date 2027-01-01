@@ -468,6 +468,19 @@ impl PricingService {
             // flat to 1M context since the 2026-05-27 permanent cut).
             ("xiaomi/mimo-v2.5", 0.14e-6, 0.28e-6, 0.0028e-6, None),
             ("mimo/mimo-v2.5", 0.14e-6, 0.28e-6, 0.0028e-6, None),
+            // Modal's standard DeepSeek V4.1 Flash 1214 endpoint. OMP logs
+            // can contain the short model name ds-v41-flash-1214 or the full
+            // model name. Neither spelling should fall through to OpenRouter's
+            // batch tariff. EU and Fast have separate rates. Verified 2027-01-01:
+            // https://modal.com/docs/guide/model-api-pricing
+            ("modal/ds-v41-flash-1214", 0.25e-6, 1e-6, 0.005e-6, None),
+            (
+                "modal/deepseek-v4.1-flash-1214",
+                0.25e-6,
+                1e-6,
+                0.005e-6,
+                None,
+            ),
             // Tencent Hunyuan HY3: $0.132/$0.528 per 1M, $0.033 cache-hit;
             // HY4-Preview: $0.834/$2.501 per 1M, $0.042 cache-hit. Neither
             // publishes a separate cache-write tariff. No live dataset
@@ -3167,6 +3180,100 @@ mod tests {
         let composer1 = overrides.get("composer-1").expect("composer-1 override");
         assert_eq!(composer1.cache_creation_input_token_cost, None);
         assert!(!composer1.covers_usage(&usage));
+    }
+
+    #[test]
+    fn modal_deepseek_1214_uses_standard_rates_instead_of_openrouter_batch() {
+        let batch = ModelPricing {
+            input_cost_per_token: Some(0.05e-6),
+            output_cost_per_token: Some(0.15e-6),
+            cache_read_input_token_cost: Some(0.0),
+            ..Default::default()
+        };
+        let batch_id = "deepseek/deepseek-v4.1-flash-1214:batch";
+        let standard = ModelPricing {
+            input_cost_per_token: Some(0.15e-6),
+            output_cost_per_token: Some(0.60e-6),
+            cache_read_input_token_cost: Some(0.003e-6),
+            ..Default::default()
+        };
+        let service = PricingService::new(
+            HashMap::new(),
+            HashMap::from([
+                (batch_id.into(), batch),
+                ("deepseek/deepseek-v4.1-flash-1214".into(), standard),
+            ]),
+        );
+        let usage = TokenBreakdown {
+            input: 1_000_000,
+            output: 2_000_000,
+            cache_read: 3_000_000,
+            ..Default::default()
+        };
+        for id in ["ds-v41-flash-1214", "deepseek-v4.1-flash-1214"] {
+            let context = PricingContext::explicit(id, Some("modal"));
+            let estimate = service.estimate_context(&context, &usage);
+            let result = estimate.selected.unwrap();
+            assert_eq!(result.matched_key, format!("modal/{id}"));
+            assert_eq!(result.evidence.kind, ResolutionKind::ProviderScoped);
+            assert!(estimate.coverage);
+            assert!((estimate.cost - 2.265).abs() < 1e-10);
+        }
+        // An explicit request for the batch SKU must keep its own rate.
+        let explicit = service.lookup_with_source(batch_id, None).unwrap();
+        assert_eq!(explicit.matched_key, batch_id);
+        assert_eq!(explicit.pricing.input_cost_per_token, Some(0.05e-6));
+    }
+
+    #[test]
+    fn modal_deepseek_1214_keeps_other_endpoints_and_tiers_separate() {
+        let service = PricingService::new(HashMap::new(), HashMap::new());
+        let id = "ds-v41-flash-1214";
+        assert!(!service
+            .lookup_with_source(id, None)
+            .unwrap()
+            .evidence
+            .is_submission_safe());
+        for (model, provider) in [
+            (id, "other"),
+            ("ds-v41-flash-1017", "modal"),
+            ("ds-v41-flash-1214-fast", "modal"),
+            ("ds-v41-flash-1214-eu", "modal"),
+            ("deepseek-v4.1-flash-1214:free", "modal"),
+            ("deepseek-v4.1-flash-1214-fast", "modal"),
+            ("deepseek-v4.1-flash-1017", "modal"),
+            ("deepseek-v4.1-flash-1214", "huggingface"),
+        ] {
+            assert!(
+                service
+                    .lookup_with_source_and_provider(model, None, Some(provider))
+                    .is_none(),
+                "{provider}/{model}"
+            );
+        }
+        let usage = TokenBreakdown {
+            cache_write: 1,
+            ..Default::default()
+        };
+        assert!(!service.covers_usage_with_provider(id, Some("modal"), &usage));
+    }
+
+    #[test]
+    fn modal_deepseek_1214_live_provider_price_wins_over_archive() {
+        let live = ModelPricing {
+            input_cost_per_token: Some(0.2e-6),
+            output_cost_per_token: Some(0.8e-6),
+            ..Default::default()
+        };
+        let service = PricingService::new(
+            HashMap::from([("modal/ds-v41-flash-1214".into(), live)]),
+            HashMap::new(),
+        );
+        let result = service
+            .lookup_with_source_and_provider("ds-v41-flash-1214", None, Some("modal"))
+            .unwrap();
+        assert_eq!(result.source, "LiteLLM");
+        assert_eq!(result.pricing.input_cost_per_token, Some(0.2e-6));
     }
 
     #[test]

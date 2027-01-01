@@ -344,6 +344,18 @@ Press `g` in the TUI or use `--group-by` in `--light`/`--json` mode to control h
 | **Client + Session + Model** | `--group-by client,session,model` | | One row per client, session, and model — useful for multi-agent runners that join on `session_id` |
 | **Machine + Model** | `--group-by machine,model` | | One row per machine label and model — see [Per-machine usage](#per-machine-usage) |
 
+To group two names for the same model, add an entry to `modelAliases` in `~/.config/tokscale/settings.json`. If OMP records Modal's DeepSeek V4.1 Flash 1214 as `ds-v41-flash-1214`, this example folds it into the full name in local reports.
+
+```json
+{
+  "modelAliases": {
+    "ds-v41-flash-1214": "deepseek-v4.1-flash-1214"
+  }
+}
+```
+
+Aliases apply across providers. They change local grouping only. Pricing, graph exports and submissions keep the original model IDs. Use `--group-by client,provider,model` to compare the providers' costs separately.
+
 **`--group-by model`** (most consolidated)
 
 | Clients | Providers | Model | Cost |
