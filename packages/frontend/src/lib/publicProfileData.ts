@@ -321,6 +321,22 @@ async function getPublicProfileData(
   const [stats] = statsResult;
   const [latestSubmission] = latestSubmissionResult;
 
+  // Count each device before filtering names or merging clients. One device
+  // may only report per-model counts while another reports a client total.
+  const messagesByDate = new Map<string, number>();
+  for (const day of rawDailyData) {
+    let messages = messagesByDate.get(day.date) ?? 0;
+    for (const client of Object.values(day.sourceBreakdown ?? {})) {
+      messages +=
+        client.messages ||
+        Object.values(client.models ?? {}).reduce(
+          (sum, model) => sum + (model.messages || 0),
+          0,
+        );
+    }
+    messagesByDate.set(day.date, messages);
+  }
+
   // Hidden clients and models are not listed by name anywhere below. Totals,
   // ranks and day scalars keep them; their share is reported as one unnamed
   // amount (`hiddenUsage`), and the token-type totals derived from client
@@ -771,7 +787,7 @@ async function getPublicProfileData(
       totals: {
         tokens: day.tokens,
         cost: day.cost,
-        messages: 0, // Not tracked in breakdown
+        messages: messagesByDate.get(day.date) ?? 0,
       },
       intensity: intensity as 0 | 1 | 2 | 3 | 4,
       tokenBreakdown: {
