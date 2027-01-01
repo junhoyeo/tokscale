@@ -21,6 +21,12 @@ struct QwenLine {
 
     #[serde(rename = "usageMetadata")]
     usage_metadata: Option<UsageMetadata>,
+
+    /// Set on every record that `/branch` copies into a forked session. The
+    /// copy repeats the source record's usage, which the source session's
+    /// own transcript already counts.
+    #[serde(rename = "forkedFrom")]
+    forked_from: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +163,11 @@ pub fn parse_qwen_file(path: &Path) -> Vec<UnifiedMessage> {
             return;
         }
 
+        // Qwen Code's own usage history drops forked rows for the same reason.
+        if qwen_line.forked_from.is_some() {
+            return;
+        }
+
         let usage = match qwen_line.usage_metadata {
             Some(u) => u,
             None => return,
@@ -279,6 +290,26 @@ mod tests {
         assert_eq!(messages[0].tokens.cache_write, 0);
         assert_eq!(messages[0].workspace_key, None);
         assert_eq!(messages[0].workspace_label, None);
+    }
+
+    #[test]
+    fn test_parse_qwen_skips_usage_copied_by_branch() {
+        let source = r#"{"uuid": "u1", "parentUuid": null, "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:24:56.857Z", "sessionId": "source", "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20}}
+{"uuid": "u2", "parentUuid": "u1", "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:25:00.000Z", "sessionId": "source", "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 40}}"#;
+        let branch = r#"{"uuid": "u1", "parentUuid": null, "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:24:56.857Z", "sessionId": "branch", "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20}, "forkedFrom": {"sessionId": "source", "messageUuid": "u1"}}
+{"uuid": "u2", "parentUuid": "u1", "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:25:00.000Z", "sessionId": "branch", "usageMetadata": {"promptTokenCount": 300, "candidatesTokenCount": 40}, "forkedFrom": {"sessionId": "source", "messageUuid": "u2"}}
+{"uuid": "u3", "parentUuid": "u2", "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:30:00.000Z", "sessionId": "branch", "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 60}}"#;
+        let (_source_dir, source_path) = create_project_test_file(source, "proj", "source");
+        let (_branch_dir, branch_path) = create_project_test_file(branch, "proj", "branch");
+
+        let source_messages = parse_qwen_file(&source_path);
+        let branch_messages = parse_qwen_file(&branch_path);
+
+        assert_eq!(source_messages.len(), 2);
+        assert_eq!(branch_messages.len(), 1);
+        assert_eq!(branch_messages[0].session_id, "branch");
+        assert_eq!(branch_messages[0].tokens.input, 500);
+        assert_eq!(branch_messages[0].tokens.output, 60);
     }
 
     #[test]

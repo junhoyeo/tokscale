@@ -2777,7 +2777,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3: an explicit `totalTokenCount: 0` (OpenAI-compatible
         // provider without `total_tokens`) keeps the reasoning inside the
         // candidates instead of counting it twice.
-        ClientId::Qwen => 3,
+        // v3->v4: leave usage that `/branch` copied to its source session.
+        ClientId::Qwen => 4,
         ClientId::Mux => 1,
         ClientId::Crush => 1,
         // v1->v2: date recorded calls by the usage ledger.
@@ -8920,8 +8921,8 @@ mod tests {
     }
 
     #[test]
-    fn test_qwen_parser_version_invalidates_v2_entries() {
-        assert_eq!(parser_version(ClientId::Qwen), 3);
+    fn test_qwen_parser_version_invalidates_v3_entries() {
+        assert_eq!(parser_version(ClientId::Qwen), 4);
     }
 
     #[test]
