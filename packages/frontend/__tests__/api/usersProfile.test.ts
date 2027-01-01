@@ -561,7 +561,8 @@ describe("GET /api/users/[username]", () => {
       {
         ...row,
         sourceBreakdown: {
-          codex: { ...usage, messages: 2, models: { public: { ...usage, messages: 2 } } },
+          // The client count wins even when its model reports a different count.
+          codex: { ...usage, messages: 2, models: { public: { ...usage, messages: 7 } } },
           claude: { ...usage, messages: 3, modelId: "other" },
         },
       },
