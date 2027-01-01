@@ -89,6 +89,16 @@
       "pullRequestNo": 1860,
       "body": "I have read the CLA Document and I hereby sign the CLA",
       "commentUrl": "https://github.com/junhoyeo/tokscale/pull/1860#issuecomment-8198993864"
+    },
+    {
+      "id": 19569045,
+      "name": "calpa",
+      "comment_id": 8270674851,
+      "created_at": "2027-01-01T02:01:10Z",
+      "repoId": 1107676388,
+      "pullRequestNo": 1925,
+      "body": "I have read the CLA Document and I hereby sign the CLA",
+      "commentUrl": "https://github.com/junhoyeo/tokscale/pull/1925#issuecomment-8270674851"
     }
   ]
 }
