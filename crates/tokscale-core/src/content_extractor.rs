@@ -16,8 +16,9 @@ pub struct SessionContent {
 
 /// The text of the session's first user message that has any. OpenCode keeps the
 /// message's metadata in `message` and its content in `part`, one row per part.
-/// Parts marked `synthetic` hold text OpenCode added, such as attached files, and
-/// parts marked `ignored` text that is not sent to the model, such as a plugin's.
+/// Parts marked `synthetic` hold text OpenCode added, such as attached files.
+/// Parts marked `ignored` hold text that isn't sent to the model, such as a
+/// plugin's status message.
 fn opencode_first_prompt(conn: &Connection, session_id: &str) -> Option<String> {
     let mut stmt = conn
         .prepare(
