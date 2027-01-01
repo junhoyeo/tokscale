@@ -56,6 +56,35 @@ struct Sub {
     product_name: Option<String>,
     #[serde(alias = "next_renew_time", alias = "nextRenewTime")]
     next_renew_time: Option<String>,
+    #[serde(alias = "in_current_period")]
+    in_current_period: Option<bool>,
+    #[serde(alias = "auto_renew")]
+    auto_renew: Option<serde_json::Value>,
+}
+
+impl SubResp {
+    fn current(&self) -> Option<&Sub> {
+        let plans = self.data.as_deref()?;
+        // A subscription can have multiple valid periods, including queued ones.
+        // Older responses may omit the current-period flag altogether.
+        plans
+            .iter()
+            .find(|p| p.in_current_period == Some(true))
+            .or_else(|| plans.iter().find(|p| p.in_current_period.is_none()))
+    }
+}
+
+impl Sub {
+    fn renewal_label(&self) -> &'static str {
+        // nextRenewTime can be populated even when auto-renewal is off.
+        match self.auto_renew.as_ref() {
+            Some(serde_json::Value::Bool(true)) => "renews",
+            Some(serde_json::Value::Bool(false)) => "period ends",
+            Some(n) if n.as_u64() == Some(1) => "renews",
+            Some(n) if n.as_u64() == Some(0) => "period ends",
+            _ => "cycle date",
+        }
+    }
 }
 
 /// Z.ai does not document whether its epoch fields are seconds or
@@ -284,39 +313,34 @@ async fn fetch_from_origin(
     let quota = fetch_quota(client, origin, api_key).await?;
     let sub = fetch_sub(client, origin, api_key).await.ok();
 
-    let base_plan = sub
-        .as_ref()
-        .and_then(|s| s.data.as_ref())
-        .and_then(|d| d.first())
-        .and_then(|s| s.product_name.clone())
-        .or_else(|| {
-            quota
-                .data
-                .as_ref()
-                .and_then(|d| d.level.clone())
-                .map(|l| capitalize(&l))
-        });
-
-    let next_renew = sub
-        .as_ref()
-        .and_then(|s| s.data.as_ref())
-        .and_then(|d| d.first())
-        .and_then(|s| s.next_renew_time.clone());
-
-    let plan = match (base_plan, next_renew.as_deref()) {
-        (Some(tier), Some(renew)) if !renew.trim().is_empty() => {
-            Some(format!("{tier} (renews {})", renew.trim()))
+    let current = sub.as_ref().and_then(SubResp::current);
+    let base_plan = current.and_then(|s| s.product_name.clone()).or_else(|| {
+        quota
+            .data
+            .as_ref()
+            .and_then(|d| d.level.as_deref())
+            .map(capitalize)
+    });
+    let next_renew = current
+        .and_then(|s| s.next_renew_time.as_deref())
+        .map(str::trim)
+        .filter(|date| !date.is_empty());
+    let plan = match (current, next_renew) {
+        (Some(period), Some(date)) => {
+            let label = period.renewal_label();
+            Some(match base_plan {
+                Some(tier) => format!("{tier} ({label} {date})"),
+                None => format!("{} {date}", capitalize(label)),
+            })
         }
-        (Some(tier), _) => Some(tier),
-        (None, Some(renew)) if !renew.trim().is_empty() => Some(format!("Renews {}", renew.trim())),
-        (None, _) => None,
+        _ => base_plan,
     };
 
     let mut session_metric = None;
     let mut weekly_metric = None;
     let mut search_metric = None;
 
-    let search_reset = next_renew.as_deref().and_then(parse_reset_time_str);
+    let search_reset = next_renew.and_then(parse_reset_time_str);
 
     if let Some(limits) = quota.data.as_ref().and_then(|d| d.limits.as_ref()) {
         build_metrics(
@@ -531,6 +555,45 @@ mod tests {
         let sub = sub_resp.data.as_ref().unwrap().first().unwrap();
         assert_eq!(sub.product_name.as_deref(), Some("GLM Coding Max"));
         assert_eq!(sub.next_renew_time.as_deref(), Some("2026-11-30"));
+    }
+
+    #[test]
+    fn current_subscription_prefers_explicit_period_and_skips_queued_plans() {
+        let mut response: SubResp = serde_json::from_value(serde_json::json!({
+            "data": [
+                {"productName": "Legacy"},
+                {"productName": "Queued", "inCurrentPeriod": false},
+                {"productName": "Active", "inCurrentPeriod": true}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            response.current().unwrap().product_name.as_deref(),
+            Some("Active")
+        );
+        response.data.as_mut().unwrap().pop();
+        assert_eq!(
+            response.current().unwrap().product_name.as_deref(),
+            Some("Legacy")
+        );
+        response.data.as_mut().unwrap().remove(0);
+        assert!(response.current().is_none());
+    }
+
+    #[test]
+    fn renewal_wording_requires_an_explicit_auto_renew_flag() {
+        use serde_json::json;
+        for (fields, expected) in [
+            (json!({"autoRenew": 1}), "renews"),
+            (json!({"autoRenew": 0}), "period ends"),
+            (json!({"autoRenew": true}), "renews"),
+            (json!({"auto_renew": false}), "period ends"),
+            (json!({"autoRenew": 2}), "cycle date"),
+            (json!({}), "cycle date"),
+        ] {
+            let sub: Sub = serde_json::from_value(fields).unwrap();
+            assert_eq!(sub.renewal_label(), expected);
+        }
     }
 
     #[test]
@@ -833,7 +896,15 @@ mod tests {
                 r#"{
                     "data": [
                         {
+                            "productName": "Queued plan",
+                            "inCurrentPeriod": false,
+                            "autoRenew": 1,
+                            "nextRenewTime": "2027-06-30"
+                        },
+                        {
                             "productName": "GLM Coding Pro",
+                            "inCurrentPeriod": true,
+                            "autoRenew": 0,
                             "nextRenewTime": "2026-12-31"
                         }
                     ]
@@ -864,11 +935,15 @@ mod tests {
         assert_eq!(output.provider, "Z.ai");
         assert_eq!(
             output.plan.as_deref(),
-            Some("GLM Coding Pro (renews 2026-12-31)")
+            Some("GLM Coding Pro (period ends 2026-12-31)")
         );
         assert_eq!(output.metrics.len(), 2);
         assert_eq!(output.metrics[0].label, "Session");
         assert_eq!(output.metrics[0].used_percent, 25.0);
+        assert_eq!(
+            output.metrics[1].resets_at,
+            parse_reset_time_str("2026-12-31")
+        );
         assert_eq!(output.metrics[1].label, "Web Search");
         assert_eq!(
             output.metrics[1].remaining_label.as_deref(),
