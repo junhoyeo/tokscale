@@ -544,6 +544,54 @@ describe("GET /api/users/[username]", () => {
     expect(mockState.limitCalls[0]).toBe(2);
   });
 
+  it("counts client or model messages once per device before hiding names", async () => {
+    const date = "2026-04-30";
+    mockState.pushSelectResult([{
+      id: "user-1", username: "alice", createdAt: "2026-01-01T00:00:00.000Z",
+      hiddenUsage: { clients: ["claude"], models: ["private-model"] },
+    }]);
+    mockState.pushSelectResult([{
+      totalTokens: 40, totalCost: 4, inputTokens: 40, outputTokens: 0,
+      submissionCount: 2, earliestDate: date, latestDate: date,
+    }]);
+    mockState.pushSelectResult([]);
+    const usage = { tokens: 10, cost: 1, input: 10, output: 0 };
+    const row = { date, tokens: 20, cost: "2.0000", inputTokens: 20, outputTokens: 0 };
+    mockState.pushSelectResult([
+      {
+        ...row,
+        sourceBreakdown: {
+          // The client count wins even when its model reports a different count.
+          codex: { ...usage, messages: 2, models: { public: { ...usage, messages: 7 } } },
+          claude: { ...usage, messages: 3, modelId: "other" },
+        },
+      },
+      {
+        ...row,
+        sourceBreakdown: {
+          codex: {
+            tokens: 20, cost: 2, input: 20, output: 0, messages: 0,
+            models: {
+              public: { ...usage, messages: 4 },
+              "private-model": { ...usage, messages: 5 },
+            },
+          },
+        },
+      },
+    ]);
+    mockState.pushExecuteResult([{ rank: 1 }]);
+
+    const response = await GET(new Request("http://localhost:3000/api/users/alice"), {
+      params: Promise.resolve({ username: "alice" }),
+    });
+    const body = await response.json();
+    expect(response.status).toBe(200);
+    expect(body.contributions).toHaveLength(1);
+    expect(body.contributions[0].totals).toMatchObject({ tokens: 40, cost: 4, messages: 14 });
+    expect(body.contributions[0].clients).toMatchObject([{ client: "codex" }]);
+    expect(Object.keys(body.contributions[0].clients[0].models)).toEqual(["public"]);
+  });
+
   it("aggregates same-date rows from multiple submitted devices into one profile contribution", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-12T12:00:00.000Z"));
@@ -695,6 +743,7 @@ describe("GET /api/users/[username]", () => {
         totals: expect.objectContaining({
           tokens: 27,
           cost: 1.25,
+          messages: 2,
         }),
         tokenBreakdown: expect.objectContaining({
           input: 17,
@@ -853,6 +902,7 @@ describe("GET /api/users/[username]", () => {
     expect(body.contributions[0].clients[0].models).toEqual({
       "gpt-5.5": expect.objectContaining({ tokens: 25, cost: 1.75 }),
     });
+    expect(body.contributions[1].totals.messages).toBe(2);
     expect(body.contributions[1].clients[0].client).toBe("kilo");
     expect(body.contributions[1].clients[0].models).toEqual({
       "k-1": expect.objectContaining({ tokens: 10, cost: 0.5 }),
