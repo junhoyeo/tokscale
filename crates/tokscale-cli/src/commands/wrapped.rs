@@ -1714,7 +1714,11 @@ fn format_gpt_5_series_model_name(model: &str, suffix: &str) -> Option<String> {
 /// merged by this name, so `claude-opus-4-6` must not become "Claude Opus 4".
 fn format_claude_model_name(model: &str, suffix: &str) -> Option<String> {
     let lower = model.to_lowercase();
-    let (_, name) = lower.rsplit_once("claude")?;
+    let (prefix, name) = lower.rsplit_once("claude")?;
+    // Gateway prefixes end with a separator, other words that contain the name do not.
+    if prefix.ends_with(|ch: char| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
     let separators = ['-', '_', '.', ' ', '@'];
     let name = name.trim_start_matches(separators);
     let (family, version) = name.split_at(name.find(|ch: char| !ch.is_ascii_alphabetic())?);
@@ -1731,8 +1735,13 @@ fn format_claude_model_name(model: &str, suffix: &str) -> Option<String> {
             matches!(part.len(), 1..=2) && part.chars().all(|ch| ch.is_ascii_digit())
         });
     let major = numbers.next()?;
-    let minor = numbers
-        .next()
+    // GitHub Copilot writes 4.1 as "41".
+    let (major, compact_minor) = match major.split_at(1) {
+        (digit, minor) if !minor.is_empty() && digit >= "3" => (digit, Some(minor)),
+        _ => (major, None),
+    };
+    let minor = compact_minor
+        .or_else(|| numbers.next())
         .filter(|minor| *minor != "0")
         .map(|minor| format!(".{minor}"))
         .unwrap_or_default();
@@ -2176,6 +2185,9 @@ mod tests {
             ("claude-opus-4-6[1m]", "Claude Opus 4.6"),
             ("claude-opus-4-6(high)", "Claude Opus 4.6"),
             ("claude-opus4-6", "Claude Opus 4.6"),
+            ("claude-opus-41", "Claude Opus 4.1"),
+            ("claude-sonnet-45", "Claude Sonnet 4.5"),
+            ("myclaude-opus-4-6", "Myclaude Opus 4 6"),
             ("bedrock/claude_platform/claude-opus-4-6", "Claude Opus 4.6"),
             ("Claude Opus 4.6 (Thinking)", "Claude Opus 4.6"),
             ("claude-opus-4-7-high", "Claude Opus 4.7 High"),
