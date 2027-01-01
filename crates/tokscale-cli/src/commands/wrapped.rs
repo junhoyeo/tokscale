@@ -1529,6 +1529,9 @@ fn format_model_name(model: &str) -> String {
     if let Some(display) = format_gpt_5_series_model_name(&cleaned, &suffix) {
         return display;
     }
+    if let Some(display) = format_claude_model_name(&cleaned, &suffix) {
+        return display;
+    }
 
     let normalized = cleaned
         .to_lowercase()
@@ -1536,32 +1539,14 @@ fn format_model_name(model: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>();
 
-    if normalized.contains("claudeopus45") {
-        return format!("Claude Opus 4.5{}", suffix);
-    }
     if normalized.contains("claude4opus") {
         return format!("Claude 4 Opus{}", suffix);
-    }
-    if normalized.contains("claudeopus4") {
-        return format!("Claude Opus 4{}", suffix);
-    }
-    if normalized.contains("claudesonnet45") {
-        return format!("Claude Sonnet 4.5{}", suffix);
     }
     if normalized.contains("claude4sonnet") {
         return format!("Claude 4 Sonnet{}", suffix);
     }
-    if normalized.contains("claudesonnet4") {
-        return format!("Claude Sonnet 4{}", suffix);
-    }
-    if normalized.contains("claudehaiku45") {
-        return format!("Claude Haiku 4.5{}", suffix);
-    }
     if normalized.contains("claude4haiku") {
         return format!("Claude 4 Haiku{}", suffix);
-    }
-    if normalized.contains("claudehaiku4") {
-        return format!("Claude Haiku 4{}", suffix);
     }
     if normalized.contains("claude37sonnet") {
         return format!("Claude 3.7 Sonnet{}", suffix);
@@ -1723,6 +1708,46 @@ fn format_gpt_5_series_model_name(model: &str, suffix: &str) -> Option<String> {
 
     display.push_str(suffix);
     Some(display)
+}
+
+/// Name a `claude-<family>-<version>` id with its full version. Models are
+/// merged by this name, so `claude-opus-4-6` must not become "Claude Opus 4".
+fn format_claude_model_name(model: &str, suffix: &str) -> Option<String> {
+    let lower = model.to_lowercase();
+    let (prefix, name) = lower.rsplit_once("claude")?;
+    // Gateway prefixes end with a separator, other words that contain the name do not.
+    if prefix.ends_with(|ch: char| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let separators = ['-', '_', '.', ' ', '@'];
+    let name = name.trim_start_matches(separators);
+    let (family, version) = name.split_at(name.find(|ch: char| !ch.is_ascii_alphabetic())?);
+    // "claude-v2" has no family.
+    if family.len() < 2 {
+        return None;
+    }
+
+    // A longer number is a release date, and 4.0 is the same model as 4.
+    let mut numbers = version
+        .trim_start_matches(separators)
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .take_while(|part| {
+            matches!(part.len(), 1..=2) && part.chars().all(|ch| ch.is_ascii_digit())
+        });
+    let major = numbers.next()?;
+    // GitHub Copilot writes 4.1 as "41".
+    let (major, compact_minor) = match major.split_at(1) {
+        (digit, minor) if !minor.is_empty() && digit >= "3" => (digit, Some(minor)),
+        _ => (major, None),
+    };
+    let minor = compact_minor
+        .or_else(|| numbers.next())
+        .filter(|minor| *minor != "0")
+        .map(|minor| format!(".{minor}"))
+        .unwrap_or_default();
+
+    let family = capitalize_word(family);
+    Some(format!("Claude {family} {major}{minor}{suffix}"))
 }
 
 fn exact_model_display_name(model: &str) -> Option<&'static str> {
@@ -2145,6 +2170,41 @@ mod tests {
             "Claude 3.5 Sonnet"
         );
         assert_eq!(format_model_name("claude-3-opus-20240229"), "Claude 3 Opus");
+    }
+
+    #[test]
+    fn test_format_model_name_keeps_the_claude_version() {
+        for (model, expected) in [
+            ("claude-opus-4", "Claude Opus 4"),
+            ("claude-opus-4-0", "Claude Opus 4"),
+            ("claude-opus-4-1-20250805", "Claude Opus 4.1"),
+            ("claude-opus-4-5-20251101", "Claude Opus 4.5"),
+            ("claude-opus-4-6", "Claude Opus 4.6"),
+            ("claude-opus-4.6", "Claude Opus 4.6"),
+            ("claude-opus-4-6-thinking", "Claude Opus 4.6"),
+            ("claude-opus-4-6[1m]", "Claude Opus 4.6"),
+            ("claude-opus-4-6(high)", "Claude Opus 4.6"),
+            ("claude-opus4-6", "Claude Opus 4.6"),
+            ("claude-opus-41", "Claude Opus 4.1"),
+            ("claude-sonnet-45", "Claude Sonnet 4.5"),
+            ("myclaude-opus-4-6", "Myclaude Opus 4 6"),
+            ("bedrock/claude_platform/claude-opus-4-6", "Claude Opus 4.6"),
+            ("Claude Opus 4.6 (Thinking)", "Claude Opus 4.6"),
+            ("claude-opus-4-7-high", "Claude Opus 4.7 High"),
+            ("anthropic/claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            ("claude-sonnet-4@20250514", "Claude Sonnet 4"),
+            (
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "Claude Sonnet 4.5",
+            ),
+            ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
+            ("claude-opus-5", "Claude Opus 5"),
+            ("claude-opus-5-5", "Claude Opus 5.5"),
+            ("claude-4-opus", "Claude 4 Opus"),
+            ("claude-4.5-sonnet", "Claude 4.5 Sonnet"),
+        ] {
+            assert_eq!(format_model_name(model), expected, "{model}");
+        }
     }
 
     #[test]
