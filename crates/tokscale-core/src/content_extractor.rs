@@ -16,7 +16,8 @@ pub struct SessionContent {
 
 /// The text of the session's first user message that has any. OpenCode keeps the
 /// message's metadata in `message` and its content in `part`, one row per part.
-/// Parts marked `synthetic` hold text OpenCode added, such as attached files.
+/// Parts marked `synthetic` hold text OpenCode added, such as attached files, and
+/// parts marked `ignored` text that is not sent to the model, such as a plugin's.
 fn opencode_first_prompt(conn: &Connection, session_id: &str) -> Option<String> {
     let mut stmt = conn
         .prepare(
@@ -28,6 +29,7 @@ fn opencode_first_prompt(conn: &Connection, session_id: &str) -> Option<String> 
             AND json_extract(m.data, '$.role') = 'user'
             AND json_extract(p.data, '$.type') = 'text'
             AND COALESCE(json_extract(p.data, '$.synthetic'), 0) = 0
+            AND COALESCE(json_extract(p.data, '$.ignored'), 0) = 0
             AND TRIM(COALESCE(json_extract(p.data, '$.text'), '')) != ''
             ORDER BY CAST(json_extract(m.data, '$.time.created') AS REAL), m.id, p.id
             "#,
@@ -606,11 +608,13 @@ mod tests {
             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
             INSERT INTO message VALUES
+                ('msg_a', 'ses_1', 900, 900, '{"role":"user","time":{"created":900},"agent":"build"}'),
                 ('msg_1', 'ses_1', 1000, 1000, '{"role":"user","time":{"created":1000},"agent":"build"}'),
                 ('msg_2', 'ses_1', 2000, 2000, '{"role":"assistant","time":{"created":2000}}'),
                 ('msg_3', 'ses_1', 3000, 3000, '{"role":"user","time":{"created":3000},"agent":"build"}'),
                 ('msg_0', 'ses_2', 500, 500, '{"role":"user","time":{"created":500},"agent":"build"}');
             INSERT INTO part VALUES
+                ('prt_a', 'msg_a', 'ses_1', 900, 900, '{"type":"text","ignored":true,"text":"Plugin: context loaded"}'),
                 ('prt_1', 'msg_1', 'ses_1', 1000, 1000, '{"type":"text","text":"Fix the flaky login test"}'),
                 ('prt_2', 'msg_1', 'ses_1', 1000, 1000, '{"type":"text","synthetic":true,"text":"Called the Read tool"}'),
                 ('prt_3', 'msg_1', 'ses_1', 1000, 1000, '{"type":"text","text":"in auth.rs"}'),
