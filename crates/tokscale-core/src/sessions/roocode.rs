@@ -53,6 +53,24 @@ struct UiMessageEntry {
 struct UiModelInfo {
     provider_id: Option<String>,
     model_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "served_model"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routed_model"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "response_model"
+    )]
+    response_model: Option<String>,
 }
 
 pub fn parse_roocode_file(path: &Path) -> Vec<UnifiedMessage> {
@@ -103,7 +121,14 @@ pub(crate) fn parse_roo_kilo_file(path: &Path, source: &str) -> Vec<UnifiedMessa
         let model = entry
             .model_info
             .as_ref()
-            .and_then(|info| info.model_id.clone())
+            .and_then(|info| {
+                super::utils::resolve_routed_model(
+                    info.served_model.as_deref(),
+                    info.routed_model.as_deref(),
+                    info.response_model.as_deref(),
+                    info.model_id.as_deref(),
+                )
+            })
             .map(|model| model.trim().to_string())
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| model_id.clone());
@@ -908,5 +933,45 @@ after"#;
         let (model, agent) = extract_model_and_agent(content);
         assert_eq!(model, "gpt-5.1");
         assert_eq!(agent.as_deref(), Some("reviewer"));
+    }
+
+    #[test]
+    fn test_routed_and_served_models_override_router_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let task_dir = dir.path().join("task-routed");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let path = task_dir.join("ui_messages.json");
+        let content = r#"[
+            {
+                "type": "say",
+                "say": "api_req_started",
+                "ts": 1700000000000,
+                "modelInfo": {
+                    "providerId": "router",
+                    "modelId": "router-alias",
+                    "servedModel": "thinkingmachines/inkling-2-small"
+                },
+                "text": "{\"tokensIn\":100,\"tokensOut\":20,\"cost\":0.0}"
+            },
+            {
+                "type": "say",
+                "say": "api_req_started",
+                "ts": 1700000001000,
+                "modelInfo": {
+                    "providerId": "anthropic",
+                    "modelId": "claude-sonnet-4",
+                    "served_model": "   "
+                },
+                "text": "{\"tokensIn\":50,\"tokensOut\":10,\"cost\":0.0}"
+            }
+        ]"#;
+        std::fs::write(&path, content).unwrap();
+
+        let messages = parse_roocode_file(&path);
+        let models: Vec<&str> = messages.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            models,
+            vec!["thinkingmachines/inkling-2-small", "claude-sonnet-4"]
+        );
     }
 }

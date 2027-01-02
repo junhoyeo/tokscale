@@ -15,6 +15,24 @@ struct QwenLine {
     #[serde(rename = "type")]
     msg_type: Option<String>,
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     timestamp: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
@@ -176,7 +194,14 @@ pub fn parse_qwen_file(path: &Path) -> Vec<UnifiedMessage> {
         }
 
         // Use model from line or fallback to "unknown"
-        let model = qwen_line.model.unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let model = super::utils::resolve_routed_model(
+            qwen_line.served_model.as_deref(),
+            qwen_line.routed_model.as_deref(),
+            qwen_line.response_model.as_deref(),
+            qwen_line.model.as_deref(),
+        )
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
         // Resolve session ID: prefer JSON sessionId, fallback to path-derived
         let line_session_id =

@@ -22,6 +22,24 @@ struct Record {
     role: String,
     timestamp: Option<serde_json::Value>,
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "served_model"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routed_model"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "response_model"
+    )]
+    response_model: Option<String>,
     provider: Option<String>,
     response_id: Option<String>,
     usage: Option<Usage>,
@@ -113,12 +131,19 @@ fn record_to_message(
     if tokens.total() == 0 && cost == 0.0 {
         return None;
     }
-    let model = record
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
+    let model = super::utils::resolve_routed_model_override(
+        record.served_model.as_deref(),
+        record.routed_model.as_deref(),
+        record.response_model.as_deref(),
+    )
+    .or_else(|| {
+        record
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or("unknown");
     // Explicit vendor ids stay authoritative; only the route ids Aside is
     // known to write are rewritten, and a route that names no vendor falls
     // back to the delimiter-aware model-family inference.

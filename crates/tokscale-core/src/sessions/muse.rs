@@ -104,7 +104,9 @@ pub fn parse_muse_file(path: &Path) -> Vec<UnifiedMessage> {
         let Some(usage) = event.get("usage") else {
             return;
         };
-        let Some(model_raw) = string_field(event, "model") else {
+        let Some(model_raw) =
+            super::utils::value_routed_model(event).or_else(|| string_field(event, "model"))
+        else {
             return;
         };
 

@@ -66,6 +66,24 @@ struct KiroRtsModelState {
 #[derive(Debug, Deserialize)]
 struct KiroModelInfo {
     model_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     context_window_tokens: Option<i64>,
 }
 
@@ -212,7 +230,14 @@ pub fn parse_kiro_file(path: &Path) -> Vec<UnifiedMessage> {
         .as_ref()
         .and_then(|state| state.rts_model_state.as_ref())
         .and_then(|state| state.model_info.as_ref())
-        .and_then(|info| info.model_id.as_deref())
+        .and_then(|info| {
+            super::utils::resolve_routed_model(
+                info.served_model.as_deref(),
+                info.routed_model.as_deref(),
+                info.response_model.as_deref(),
+                info.model_id.as_deref(),
+            )
+        })
         .filter(|model| !model.trim().is_empty())
         .unwrap_or(UNKNOWN_MODEL)
         .to_string();

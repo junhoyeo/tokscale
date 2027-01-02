@@ -144,7 +144,7 @@ fn unified_message(message: &PiMessage, session_id: String) -> Option<UnifiedMes
         .filter(|provider| !provider.trim().is_empty() && !is_generated_id(provider));
     let (model, provider_id) = match message.role.as_deref() {
         Some("assistant") => {
-            let model = message.model.as_deref()?;
+            let model = message.routed_model().or(message.model.as_deref())?;
             let provider_id = provider
                 .or_else(|| inferred_provider_from_model(model))
                 .unwrap_or(CLIENT_ID);

@@ -123,6 +123,24 @@ pub struct CodexPayload {
     /// `turn_context` or with none at all. Kept as a raw value so another
     /// entry type's `state` field of a different shape cannot fail the line.
     pub state: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
 }
 
 /// Lenient `Option<i64>` deserializer for `CodexPayload::started_at`. Coerces
@@ -159,6 +177,24 @@ pub struct CodexThreadSettings {
 pub struct CodexInfo {
     pub model: Option<String>,
     pub model_name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     pub service_tier: Option<String>,
     pub last_token_usage: Option<CodexTokenUsage>,
     pub total_token_usage: Option<CodexTokenUsage>,
@@ -2564,26 +2600,45 @@ pub(crate) fn parse_codex_file_incremental(
 }
 
 fn extract_model(payload: &CodexPayload) -> Option<String> {
-    payload
-        .model_info
-        .as_ref()
-        .and_then(|mi| mi.slug.clone())
-        .filter(|s| !s.is_empty())
-        .or(payload.model.clone().filter(|s| !s.is_empty()))
-        .or(payload.model_name.clone().filter(|s| !s.is_empty()))
-        .or(payload.info.as_ref().and_then(extract_model_from_info))
+    super::utils::resolve_routed_model_override(
+        payload.served_model.as_deref(),
+        payload.routed_model.as_deref(),
+        payload.response_model.as_deref(),
+    )
+    .map(str::to_string)
+    .or_else(|| {
+        payload
+            .model_info
+            .as_ref()
+            .and_then(|mi| mi.slug.clone())
+            .filter(|s| !s.is_empty())
+    })
+    .or_else(|| payload.model.clone().filter(|s| !s.is_empty()))
+    .or_else(|| payload.model_name.clone().filter(|s| !s.is_empty()))
+    .or_else(|| payload.info.as_ref().and_then(extract_model_from_info))
 }
 
 fn extract_world_state_model(payload: &CodexPayload) -> Option<String> {
-    extract_string(payload.state.as_ref().and_then(|state| state.get("model")))
-        .filter(|model| !model.is_empty())
+    payload
+        .state
+        .as_ref()
+        .and_then(super::utils::value_routed_model)
+        .map(str::to_string)
+        .or_else(|| {
+            extract_string(payload.state.as_ref().and_then(|state| state.get("model")))
+                .filter(|model| !model.is_empty())
+        })
 }
 
 fn extract_model_from_info(info: &CodexInfo) -> Option<String> {
-    info.model
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or(info.model_name.clone().filter(|s| !s.is_empty()))
+    super::utils::resolve_routed_model_override(
+        info.served_model.as_deref(),
+        info.routed_model.as_deref(),
+        info.response_model.as_deref(),
+    )
+    .map(str::to_string)
+    .or_else(|| info.model.clone().filter(|s| !s.is_empty()))
+    .or_else(|| info.model_name.clone().filter(|s| !s.is_empty()))
 }
 
 fn normalize_service_tier(tier: Option<&str>) -> Option<String> {
@@ -2771,7 +2826,21 @@ fn extract_headless_usage(value: &Value) -> Option<CodexHeadlessUsage> {
 }
 
 fn extract_model_from_value(value: &Value) -> Option<String> {
-    extract_string(value.get("model"))
+    super::utils::value_routed_model(value)
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("data")
+                .and_then(super::utils::value_routed_model)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            value
+                .get("response")
+                .and_then(super::utils::value_routed_model)
+                .map(str::to_string)
+        })
+        .or_else(|| extract_string(value.get("model")))
         .or_else(|| extract_string(value.get("model_name")))
         .or_else(|| {
             value
@@ -7223,5 +7292,33 @@ mod tests {
             SETTLED_USAGE_RECORD_LIMIT
         );
         assert_eq!(state.settled_usage_records.front().unwrap().input, 4);
+    }
+
+    #[test]
+    fn test_routed_and_served_models_override_router_alias() {
+        let content = concat!(
+            r#"{"type":"turn.completed","model":"router-alias","served_model":"thinkingmachines/inkling-2-small","usage":{"input_tokens":120,"output_tokens":30}}"#,
+            "\n",
+            r#"{"type":"response.completed","response":{"model":"auto","routedModel":"nvidia/nemotron-3.5-lightning","usage":{"input_tokens":80,"output_tokens":20}}}"#,
+            "\n",
+            r#"{"type":"turn.completed","model":"gpt-5.4","served_model":"  ","routed_model":null,"usage":{"input_tokens":50,"output_tokens":10}}"#,
+            "\n"
+        );
+        let file = tempfile::Builder::new()
+            .suffix(".jsonl")
+            .tempfile()
+            .unwrap();
+        std::fs::write(file.path(), content).unwrap();
+
+        let messages = parse_codex_file(file.path());
+        let models: Vec<&str> = messages.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            models,
+            vec![
+                "thinkingmachines/inkling-2-small",
+                "nvidia/nemotron-3.5-lightning",
+                "gpt-5.4",
+            ]
+        );
     }
 }

@@ -325,9 +325,11 @@ where
 
 impl PiSessionEntry {
     fn routed_model(&self) -> Option<&str> {
-        non_blank_trimmed(self.served_model.as_deref())
-            .or_else(|| non_blank_trimmed(self.routed_model.as_deref()))
-            .or_else(|| non_blank_trimmed(self.response_model.as_deref()))
+        super::utils::resolve_routed_model_override(
+            self.served_model.as_deref(),
+            self.routed_model.as_deref(),
+            self.response_model.as_deref(),
+        )
     }
 
     fn has_damaged_timestamp(&self) -> bool {
@@ -382,10 +384,12 @@ pub struct PiMessage {
 }
 
 impl PiMessage {
-    fn routed_model(&self) -> Option<&str> {
-        non_blank_trimmed(self.served_model.as_deref())
-            .or_else(|| non_blank_trimmed(self.routed_model.as_deref()))
-            .or_else(|| non_blank_trimmed(self.response_model.as_deref()))
+    pub(crate) fn routed_model(&self) -> Option<&str> {
+        super::utils::resolve_routed_model_override(
+            self.served_model.as_deref(),
+            self.routed_model.as_deref(),
+            self.response_model.as_deref(),
+        )
     }
 }
 

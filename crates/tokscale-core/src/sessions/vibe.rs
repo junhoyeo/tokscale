@@ -69,13 +69,14 @@ const DEFAULT_MODEL_ALIAS: &str = "mistral-medium-latest";
 /// then the session's own `config.models` table (single-entry for a default
 /// install), then the published default alias.
 fn resolve_model(meta: &Value) -> String {
-    let pinned = meta
-        .pointer("/config/active_model")
-        .and_then(Value::as_str)
-        .or_else(|| meta.get("active_model").and_then(Value::as_str))
-        .or_else(|| meta.get("model").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|model| !model.is_empty());
+    let pinned = super::utils::value_routed_model(meta).or_else(|| {
+        meta.pointer("/config/active_model")
+            .and_then(Value::as_str)
+            .or_else(|| meta.get("active_model").and_then(Value::as_str))
+            .or_else(|| meta.get("model").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+    });
     if let Some(model) = pinned {
         return model.to_string();
     }

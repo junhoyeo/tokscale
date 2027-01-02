@@ -563,13 +563,17 @@ fn parse_usage_record(
         .and_then(|d| d.get("usage"))
         .unwrap_or(event);
 
-    let model_id = usage
-        .get("model")
-        .or_else(|| usage.get("copilot_usage_model"))
-        .or_else(|| usage.get("modelDisplayName"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
+    let model_id = super::utils::value_routed_model(usage)
+        .or_else(|| super::utils::value_routed_model(event))
+        .or_else(|| {
+            usage
+                .get("model")
+                .or_else(|| usage.get("copilot_usage_model"))
+                .or_else(|| usage.get("modelDisplayName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+        })
         .or(current_model)
         .unwrap_or("unknown");
     let provider_id = inferred_provider_from_model(model_id).unwrap_or("github-copilot");

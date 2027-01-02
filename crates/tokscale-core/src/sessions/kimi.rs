@@ -329,6 +329,24 @@ struct KimiCodeWireLine {
     #[serde(rename = "type")]
     line_type: String,
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     usage: Option<TokenUsage>,
     #[serde(rename = "usageScope")]
     usage_scope: Option<String>,
@@ -501,10 +519,13 @@ pub fn parse_kimi_code_file(path: &Path) -> Vec<UnifiedMessage> {
         // usage.record can contain only a symbolic config reference, while the
         // preceding llm.request records the concrete model sent to the provider.
         if wire_line.line_type == "llm.request" {
-            if let Some(model) = wire_line
-                .model
-                .as_deref()
-                .and_then(concrete_kimi_code_model)
+            if let Some(model) = super::utils::resolve_routed_model(
+                wire_line.served_model.as_deref(),
+                wire_line.routed_model.as_deref(),
+                wire_line.response_model.as_deref(),
+                wire_line.model.as_deref(),
+            )
+            .and_then(concrete_kimi_code_model)
             {
                 latest_request_model = Some(model);
             }
@@ -543,12 +564,15 @@ pub fn parse_kimi_code_file(path: &Path) -> Vec<UnifiedMessage> {
             return;
         };
 
-        let model = wire_line
-            .model
-            .as_deref()
-            .and_then(concrete_kimi_code_model)
-            .or_else(|| latest_request_model.clone())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let model = super::utils::resolve_routed_model(
+            wire_line.served_model.as_deref(),
+            wire_line.routed_model.as_deref(),
+            wire_line.response_model.as_deref(),
+            wire_line.model.as_deref(),
+        )
+        .and_then(concrete_kimi_code_model)
+        .or_else(|| latest_request_model.clone())
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
         // `time` is Unix milliseconds, so only positivity is checked here —
         // deliberately not routed through `parse_timestamp_value`, whose

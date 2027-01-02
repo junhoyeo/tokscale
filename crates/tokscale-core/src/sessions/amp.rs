@@ -17,6 +17,27 @@ pub struct AmpUsageEvent {
     pub timestamp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,6 +72,27 @@ pub struct AmpTokens {
 pub struct AmpMessageUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     #[serde(rename = "inputTokens")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_tokens: Option<i64>,
@@ -167,7 +209,13 @@ fn parse_amp_ledger_records(
     events
         .into_iter()
         .filter_map(|event| {
-            let model = event.model?;
+            let model = super::utils::resolve_routed_model(
+                event.served_model.as_deref(),
+                event.routed_model.as_deref(),
+                event.response_model.as_deref(),
+                event.model.as_deref(),
+            )?
+            .to_string();
             let explicit_timestamp = parse_amp_timestamp(event.timestamp);
             let timestamp =
                 fallback_amp_timestamp(explicit_timestamp, thread_created_ms, file_mtime_ms);
@@ -221,7 +269,13 @@ fn parse_amp_message_records(
             }
 
             let usage = msg.usage?;
-            let model = usage.model?;
+            let model = super::utils::resolve_routed_model(
+                usage.served_model.as_deref(),
+                usage.routed_model.as_deref(),
+                usage.response_model.as_deref(),
+                usage.model.as_deref(),
+            )?
+            .to_string();
             let message_id = msg.message_id.unwrap_or(0).max(0);
             let explicit_timestamp = parse_amp_timestamp(usage.timestamp);
             let timestamp = explicit_timestamp

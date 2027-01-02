@@ -272,6 +272,24 @@ struct OpenClawMessage {
     timestamp: Option<i64>,
     provider: Option<String>,
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     api: Option<String>,
     /// Set by OpenClaw's Codex extension on the assistant message it mirrors
     /// from an app-server turn (see [`CODEX_MIRROR_IDEMPOTENCY_PREFIX`]).
@@ -391,7 +409,13 @@ fn ingest_openclaw_entry(
                 .map(|turn| (turn.thread.to_string(), turn.turn.map(str::to_string)));
             let usage = msg.usage?;
 
-            let message_model = msg.model.and_then(non_empty);
+            let message_model = super::utils::resolve_routed_model_override(
+                msg.served_model.as_deref(),
+                msg.routed_model.as_deref(),
+                msg.response_model.as_deref(),
+            )
+            .map(str::to_string)
+            .or_else(|| msg.model.and_then(non_empty));
             let model = message_model
                 .clone()
                 .or_else(|| state.current_model.clone().and_then(non_empty))
@@ -2897,5 +2921,22 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].tokens.output, 0);
         assert_eq!(messages[0].tokens.reasoning, 5);
+    }
+
+    #[test]
+    fn test_routed_and_served_models_override_router_alias() {
+        let dir = TempDir::new().unwrap();
+        let content = concat!(
+            r#"{"type":"message","id":"a1","message":{"role":"assistant","provider":"router","model":"router-alias","served_model":"thinkingmachines/inkling-2-small","content":[],"usage":{"input":10,"output":5},"timestamp":1700000000000}}"#,
+            "\n",
+            r#"{"type":"message","id":"a2","message":{"role":"assistant","provider":"openai","model":"gpt-5.2","served_model":"   ","routedModel":null,"content":[],"usage":{"input":20,"output":8},"timestamp":1700000001000}}"#,
+            "\n"
+        );
+
+        let session_path = create_test_session(&dir, "session.jsonl", content);
+        let messages = parse_openclaw_session(Path::new(&session_path), "test-session");
+
+        let models: Vec<&str> = messages.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(models, vec!["thinkingmachines/inkling-2-small", "gpt-5.2"]);
     }
 }

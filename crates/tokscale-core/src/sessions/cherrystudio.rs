@@ -295,12 +295,16 @@ pub fn parse_cherrystudio_file(path: &Path) -> Vec<UnifiedMessage> {
             .unwrap_or(0)
             .max(0);
 
-        let model = message
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let model = super::utils::map_routed_model(message)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            });
         if model.is_empty() || model == "<synthetic>" || model.eq_ignore_ascii_case("unknown") {
             return;
         }

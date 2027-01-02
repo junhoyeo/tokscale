@@ -76,6 +76,24 @@ struct AugmentTurn {
 #[derive(Debug, Deserialize)]
 struct AugmentExchange {
     model_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     request_id: Option<String>,
     #[serde(default)]
     response_nodes: Vec<AugmentResponseNode>,
@@ -203,11 +221,18 @@ pub fn parse_augment_file(path: &Path) -> Vec<UnifiedMessage> {
         let tokens = usage.to_breakdown();
 
         let model = model_id(
-            exchange
-                .model_id
-                .as_deref()
-                .filter(|m| !m.trim().is_empty())
-                .or(Some(default_model.as_str())),
+            super::utils::resolve_routed_model_override(
+                exchange.served_model.as_deref(),
+                exchange.routed_model.as_deref(),
+                exchange.response_model.as_deref(),
+            )
+            .or_else(|| {
+                exchange
+                    .model_id
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+            })
+            .or(Some(default_model.as_str())),
         );
         let provider = provider_for_model(&model);
         let timestamp = turn

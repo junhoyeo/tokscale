@@ -45,7 +45,10 @@
 //! presence is preserved rather than defaulted: a snapshot that never carried a
 //! cost must not be submitted as an authoritative $0.00. See `reported_cost`.
 
-use super::utils::{file_modified_timestamp_ms, read_file_or_none};
+use super::utils::{
+    deserialize_optional_string, file_modified_timestamp_ms, non_blank_trimmed, read_file_or_none,
+    resolve_routed_model_override,
+};
 use super::{
     normalize_workspace_key, workspace_label_from_key, BillingIdentityOrigin, CostSource,
     SharedStr, UnifiedMessage,
@@ -384,25 +387,6 @@ struct FxForkOrigin {
     seq: u64,
 }
 
-fn deserialize_optional_string<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    Ok(serde_json::Value::deserialize(deserializer)?
-        .as_str()
-        .map(str::to_string))
-}
-
-fn non_blank_owned(value: Option<String>) -> Option<String> {
-    value.and_then(|s| {
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
-}
-
-fn non_blank_trimmed(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|s| !s.is_empty())
-}
-
 #[derive(Deserialize)]
 struct FxModelCall {
     at_ms: Option<i64>,
@@ -523,10 +507,13 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
                 // matches nothing leaves the rest for later calls.
                 let claimed = frame.data.and_then(|call| {
                     let index = unclaimed.iter().position(|usage| call.added(usage))?;
-                    let raw_model = non_blank_owned(call.served_model)
-                        .or_else(|| non_blank_owned(call.routed_model))
-                        .or_else(|| non_blank_owned(call.response_model))
-                        .or_else(|| non_blank_owned(call.model))?;
+                    let raw_model = resolve_routed_model_override(
+                        call.served_model.as_deref(),
+                        call.routed_model.as_deref(),
+                        call.response_model.as_deref(),
+                    )
+                    .or_else(|| non_blank_trimmed(call.model.as_deref()))?
+                    .to_string();
                     let tokens = unclaimed.remove(index);
                     // Both lists are in reply order, so older usage has no call.
                     unattributed.extend(unclaimed.drain(..index));
@@ -687,11 +674,13 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
 
     let mut messages = Vec::new();
     for model_usage in snapshot.models.as_deref().unwrap_or(&[]) {
-        let raw_model = non_blank_trimmed(model_usage.served_model.as_deref())
-            .or_else(|| non_blank_trimmed(model_usage.routed_model.as_deref()))
-            .or_else(|| non_blank_trimmed(model_usage.response_model.as_deref()))
-            .or_else(|| non_blank_trimmed(model_usage.model.as_deref()))
-            .unwrap_or(UNKNOWN_MODEL);
+        let raw_model = resolve_routed_model_override(
+            model_usage.served_model.as_deref(),
+            model_usage.routed_model.as_deref(),
+            model_usage.response_model.as_deref(),
+        )
+        .or_else(|| non_blank_trimmed(model_usage.model.as_deref()))
+        .unwrap_or(UNKNOWN_MODEL);
         let tokens = model_usage.tokens.breakdown();
         if tokens.total() == 0 {
             continue;

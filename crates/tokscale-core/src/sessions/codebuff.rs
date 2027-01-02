@@ -280,7 +280,9 @@ pub(crate) fn extract_assistant_usage(msg: &Value) -> AssistantUsage {
     let mut usage = AssistantUsage::default();
 
     if let Some(meta) = metadata {
-        if let Some(model) = meta.get("model").and_then(|v| v.as_str()) {
+        if let Some(model) = super::utils::value_routed_model(meta)
+            .or_else(|| meta.get("model").and_then(|v| v.as_str()))
+        {
             usage.model = Some(model.to_string());
         }
         if let Some(u) = meta.get("usage") {
@@ -334,11 +336,9 @@ fn extract_usage_from_run_state(metadata: &Value) -> Option<AssistantUsage> {
         {
             entry_usage.merge_fallback(parse_usage_object(u));
         }
-        if let Some(model) = provider_options
-            .get("codebuff")
-            .and_then(|c| c.get("model"))
-            .and_then(|v| v.as_str())
-        {
+        if let Some(model) = provider_options.get("codebuff").and_then(|c| {
+            super::utils::value_routed_model(c).or_else(|| c.get("model").and_then(|v| v.as_str()))
+        }) {
             entry_usage.model = Some(model.to_string());
         }
         if entry_usage.has_signal() || entry_usage.model.is_some() {
@@ -413,7 +413,9 @@ fn parse_usage_object(value: &Value) -> AssistantUsage {
     if let Some(credits) = value.get("credits").and_then(|v| v.as_f64()) {
         usage.credits = credits;
     }
-    if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
+    if let Some(model) = super::utils::value_routed_model(value)
+        .or_else(|| value.get("model").and_then(|v| v.as_str()))
+    {
         usage.model = Some(model.to_string());
     }
 

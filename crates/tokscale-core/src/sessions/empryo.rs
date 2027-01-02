@@ -43,6 +43,24 @@ struct EmpryoUsageRecord {
     ts: i64,
     #[serde(rename = "modelId")]
     model_id: String,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     #[serde(default)]
     provider: String,
     #[serde(default)]
@@ -115,7 +133,12 @@ pub fn parse_empryo_file(path: &Path) -> Vec<UnifiedMessage> {
             if record.ts <= 0 {
                 return None;
             }
-            let model_id = record.model_id.trim();
+            let model_id = super::utils::resolve_routed_model_override(
+                record.served_model.as_deref(),
+                record.routed_model.as_deref(),
+                record.response_model.as_deref(),
+            )
+            .unwrap_or_else(|| record.model_id.trim());
             if model_id.is_empty() {
                 return None;
             }

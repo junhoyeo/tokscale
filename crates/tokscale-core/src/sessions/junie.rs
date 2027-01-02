@@ -82,7 +82,9 @@ pub fn parse_junie_file(path: &Path) -> Vec<UnifiedMessage> {
             // filter), while multiple distinct rows inside one event still get
             // distinct indices. Genuinely-distinct LLM calls differ in their
             // `timestampMs` (already in the key), so they stay separate.
-            let Some(model_raw) = string_field(usage, "model") else {
+            let Some(model_raw) =
+                super::utils::value_routed_model(usage).or_else(|| string_field(usage, "model"))
+            else {
                 continue;
             };
             let model_id = pricing::aliases::resolve_alias(model_raw)

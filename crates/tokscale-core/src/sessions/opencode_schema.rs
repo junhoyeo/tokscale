@@ -17,8 +17,8 @@
 //! opposite of the point.
 
 use super::utils::{
-    open_readonly_sqlite_snapshot, sqlite_for_each_row_on, sqlite_for_each_row_on_with_params,
-    SqliteScan,
+    deserialize_optional_string, open_readonly_sqlite_snapshot, resolve_routed_model_override,
+    sqlite_for_each_row_on, sqlite_for_each_row_on_with_params, SqliteScan,
 };
 use super::{
     normalize_opencode_agent_name, normalize_workspace_key, workspace_label_from_key,
@@ -113,9 +113,12 @@ impl OpenCodeSchemaMessage {
     /// Resolve a concrete served/routed model id carried on the top-level
     /// message, ignoring blank values so callers fall back cleanly to `modelID`.
     pub(crate) fn resolve_routed_model_id(&self) -> Option<String> {
-        non_blank_trimmed(self.served_model.as_deref())
-            .or_else(|| non_blank_trimmed(self.routed_model.as_deref()))
-            .or_else(|| non_blank_trimmed(self.response_model.as_deref()))
+        resolve_routed_model_override(
+            self.served_model.as_deref(),
+            self.routed_model.as_deref(),
+            self.response_model.as_deref(),
+        )
+        .map(str::to_string)
     }
 
     /// Resolve the model id, preferring concrete served/routed model fields
@@ -124,9 +127,12 @@ impl OpenCodeSchemaMessage {
         self.resolve_routed_model_id()
             .or_else(|| {
                 self.model.as_ref().and_then(|m| {
-                    non_blank_trimmed(m.served_model.as_deref())
-                        .or_else(|| non_blank_trimmed(m.routed_model.as_deref()))
-                        .or_else(|| non_blank_trimmed(m.response_model.as_deref()))
+                    resolve_routed_model_override(
+                        m.served_model.as_deref(),
+                        m.routed_model.as_deref(),
+                        m.response_model.as_deref(),
+                    )
+                    .map(str::to_string)
                 })
             })
             .or_else(|| self.model_id.clone())
@@ -179,22 +185,6 @@ pub struct OpenCodeSchemaModel {
     pub response_model: Option<String>,
     #[serde(rename = "providerID", default)]
     pub provider_id: Option<String>,
-}
-
-fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(serde_json::Value::deserialize(deserializer)?
-        .as_str()
-        .map(str::to_string))
-}
-
-fn non_blank_trimmed(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 #[derive(Debug, Deserialize)]

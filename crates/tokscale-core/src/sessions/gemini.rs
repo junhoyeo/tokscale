@@ -41,6 +41,24 @@ pub struct GeminiMessage {
     pub message_type: String,
     pub tokens: Option<Value>,
     pub model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
 }
 
 fn first_i64(value: &Value, keys: &[&str]) -> Option<i64> {
@@ -235,8 +253,13 @@ fn parse_gemini_session(session: GeminiSession, fallback_timestamp: i64) -> Vec<
             None => continue,
         };
 
-        let model = match msg.model {
-            Some(m) => m,
+        let model = match super::utils::resolve_routed_model(
+            msg.served_model.as_deref(),
+            msg.routed_model.as_deref(),
+            msg.response_model.as_deref(),
+            msg.model.as_deref(),
+        ) {
+            Some(m) => m.to_string(),
             None => continue,
         };
 
@@ -297,7 +320,10 @@ fn parse_direct_gemini_token_message(
     session_id: &str,
     fallback_timestamp: i64,
 ) -> Option<UnifiedMessage> {
-    let model = extract_string(value.get("model")).or(model_hint)?;
+    let model = super::utils::value_routed_model(value)
+        .map(str::to_string)
+        .or_else(|| extract_string(value.get("model")))
+        .or(model_hint)?;
     let tokens_value = value.get("tokens")?;
     let tokens = deserialize_tokens(tokens_value)?;
     let timestamp = extract_timestamp_from_value(value).unwrap_or(fallback_timestamp);
@@ -361,7 +387,10 @@ fn parse_gemini_headless_jsonl(path: &Path, fallback_timestamp: i64) -> GeminiPa
 
         let event_type = value.get("type").and_then(|val| val.as_str()).unwrap_or("");
         if event_type == "init" {
-            if let Some(model) = extract_string(value.get("model")) {
+            if let Some(model) = super::utils::value_routed_model(&value)
+                .map(str::to_string)
+                .or_else(|| extract_string(value.get("model")))
+            {
                 current_model = Some(model);
             }
             if let Some(id) =
@@ -378,7 +407,10 @@ fn parse_gemini_headless_jsonl(path: &Path, fallback_timestamp: i64) -> GeminiPa
         }
 
         if event_type == "gemini" || value.get("tokens").is_some() {
-            if let Some(model) = extract_string(value.get("model")) {
+            if let Some(model) = super::utils::value_routed_model(&value)
+                .map(str::to_string)
+                .or_else(|| extract_string(value.get("model")))
+            {
                 current_model = Some(model);
             }
 
@@ -1534,5 +1566,47 @@ not-json\n\
         assert_eq!(messages[0].tokens.input, 100);
         assert_eq!(messages[0].tokens.output, 50);
         assert_eq!(messages[0].tokens.cache_read, 5);
+    }
+
+    #[test]
+    fn test_routed_and_served_models_override_router_alias() {
+        let json = r#"{
+            "sessionId": "sess-routed",
+            "projectHash": "abc",
+            "startTime": "2026-09-21T10:00:00Z",
+            "lastUpdated": "2026-09-21T10:00:05Z",
+            "messages": [
+                {
+                    "id": "m1",
+                    "timestamp": "2026-09-21T10:00:01Z",
+                    "type": "gemini",
+                    "model": "router-alias",
+                    "served_model": "thinkingmachines/inkling-2-small",
+                    "tokens": { "input": 100, "output": 20 }
+                },
+                {
+                    "id": "m2",
+                    "timestamp": "2026-09-21T10:00:02Z",
+                    "type": "gemini",
+                    "model": "gemini-2.5-pro",
+                    "served_model": "   ",
+                    "routed_model": null,
+                    "tokens": { "input": 50, "output": 10 }
+                }
+            ]
+        }"#;
+        let file = tempfile::Builder::new()
+            .prefix("session-")
+            .suffix(".json")
+            .tempfile()
+            .unwrap();
+        std::fs::write(file.path(), json).unwrap();
+
+        let messages = parse_gemini_file(file.path());
+        let models: Vec<&str> = messages.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            models,
+            vec!["thinkingmachines/inkling-2-small", "gemini-2.5-pro"]
+        );
     }
 }
