@@ -2777,7 +2777,8 @@ fn parser_version(client: ClientId) -> u32 {
         // v2->v3: an explicit `totalTokenCount: 0` (OpenAI-compatible
         // provider without `total_tokens`) keeps the reasoning inside the
         // candidates instead of counting it twice.
-        ClientId::Qwen => 3,
+        // v3->v4: leave usage that `/branch` copied to its source session.
+        ClientId::Qwen => 4,
         ClientId::Mux => 1,
         ClientId::Crush => 1,
         // v1->v2: date recorded calls by the usage ledger.
@@ -8920,8 +8921,76 @@ mod tests {
     }
 
     #[test]
-    fn test_qwen_parser_version_invalidates_v2_entries() {
-        assert_eq!(parser_version(ClientId::Qwen), 3);
+    fn test_qwen_parser_version_invalidates_v3_entries() {
+        assert_eq!(parser_version(ClientId::Qwen), 4);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_qwen_v3_cache_of_branch_transcript_is_reparsed() {
+        let temp_home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(temp_home.path());
+
+        // A `/branch` transcript: one record copied from the source session
+        // and one the branch wrote itself.
+        let chats = temp_home.path().join(".qwen/projects/proj/chats");
+        fs::create_dir_all(&chats).unwrap();
+        let path = chats.join("branch.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"uuid": "u1", "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:24:56.857Z", "sessionId": "branch", "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20}, "forkedFrom": {"sessionId": "source", "messageUuid": "u1"}}"#,
+                "\n",
+                r#"{"uuid": "u2", "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:30:00.000Z", "sessionId": "branch", "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 60}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        // Seed the entry a v3 scan left for the unchanged file, which still
+        // holds the copied record.
+        let stale_rows = [(0, 100, 20), (1, 500, 60)]
+            .into_iter()
+            .map(|(index, input, output)| {
+                crate::sessions::UnifiedMessage::new_with_dedup(
+                    "qwen",
+                    "qwen3-coder-plus",
+                    "qwen",
+                    "branch",
+                    0,
+                    crate::TokenBreakdown {
+                        input,
+                        output,
+                        ..Default::default()
+                    },
+                    0.0,
+                    Some(format!("qwen:branch:{index}")),
+                )
+            })
+            .collect();
+        let mut cache = SourceMessageCache::load();
+        cache.insert(CachedSourceEntry::new(
+            CacheIdentity::for_client_at_version(ClientId::Qwen, 3),
+            &path,
+            SourceFingerprint::from_path(&path).unwrap(),
+            stale_rows,
+            Vec::new(),
+            None,
+        ));
+        cache.save_if_dirty();
+        drop(cache);
+
+        assert!(
+            SourceMessageCache::load()
+                .get(CacheIdentity::for_client(ClientId::Qwen), &path)
+                .is_none(),
+            "a v3-cached Qwen entry must be invalidated by the v4 parser version"
+        );
+
+        let messages = crate::sessions::qwen::parse_qwen_file(&path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 500);
+        assert_eq!(messages[0].tokens.output, 60);
     }
 
     #[test]
