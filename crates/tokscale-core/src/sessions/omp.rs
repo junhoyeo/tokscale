@@ -1,8 +1,7 @@
 //! Oh My Pi (omp) session parser
 //!
-//! Oh My Pi is a pi-mono descendant and writes the same session JSONL record
-//! format, so parsing delegates to `super::pi::parse_pi_format_file`; only the
-//! scan root and client id differ.
+//! Oh My Pi extends the Pi session JSONL format. The shared parser also reads
+//! OMP's `model_usage` records for calls outside the conversation.
 //!
 //! Layout is one level deeper than Pi's. A top-level session is
 //! `~/.omp/agent/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl`, and when that
@@ -31,6 +30,7 @@ pub fn parse_omp_file(path: &Path) -> Vec<UnifiedMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sessions::CostSource;
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -70,6 +70,108 @@ mod tests {
             messages[0].workspace_label,
             Some(crate::sessions::SharedStr::from("workspace"))
         );
+    }
+
+    #[test]
+    fn model_usage_bills_its_own_model_without_switching_the_conversation() {
+        let file = create_test_file(
+            r#"{"type":"session","version":3,"id":"mixed","cwd":"/tmp/project"}
+{"type":"message","id":"m1","timestamp":"2026-10-16T12:00:00Z","message":{"role":"assistant","provider":"openai","model":"gpt-5","usage":{"input":10,"output":5}}}
+{"type":"model_usage","id":"u1","parentId":"m1","timestamp":"2026-10-16T12:01:00Z","purpose":"title","role":"smol","api":"anthropic-messages","provider":"gateway","model":"claude-haiku-4-5","stopReason":"stop","duration":839.75,"usage":{"input":11,"output":2,"reasoning":1,"cacheRead":3,"cacheWrite":4,"totalTokens":20,"cost":{"total":0.01}}}
+{"type":"usage","id":"warm","kind":"cache_warm","usage":{"cacheRead":7}}"#,
+        );
+
+        let rows = parse_omp_file(file.path());
+        assert_eq!(rows.len(), 3);
+        let call = &rows[1];
+        assert_eq!(call.client, "omp");
+        assert_eq!(call.session_id, "mixed");
+        assert_eq!(call.provider_id, "gateway");
+        assert_eq!(call.model_id, "claude-haiku-4-5");
+        assert_eq!(call.timestamp, 1792152060000);
+        assert_eq!(call.duration_ms, Some(840));
+        assert_eq!(call.tokens.input, 11);
+        assert_eq!(call.tokens.output, 2);
+        assert_eq!(call.tokens.cache_read, 3);
+        assert_eq!(call.tokens.cache_write, 4);
+        assert_eq!(call.tokens.total(), 20);
+        assert_eq!(call.cost, 0.01);
+        assert_eq!(call.cost_source, CostSource::ProviderReported);
+        assert_eq!(rows[2].model_id, "gpt-5");
+        assert_eq!(rows[2].provider_id, "openai");
+        assert_eq!(rows[2].tokens.cache_read, 7);
+
+        let pi = super::super::pi::parse_pi_file(file.path());
+        assert_eq!(pi.len(), 2);
+        assert_eq!(pi[0].tokens.total(), 15);
+        assert_eq!(pi[1].tokens.total(), 7);
+    }
+
+    #[test]
+    fn malformed_model_usage_does_not_hide_a_billed_failed_attempt() {
+        let file = create_test_file(
+            r#"{"type":"session","id":"attempts"}
+{"type":"model_usage","id":"","api":"test","provider":"p","model":"m","usage":{"input":99}}
+{"type":"model_usage","id":"a","provider":"p","model":"m","usage":{"input":99}}
+{"type":"model_usage","id":"b","api":"test","provider":"p","model":" ","usage":{"input":99}}
+{"type":"model_usage","id":"c","api":"test","model":"m","usage":{"input":99}}
+{"type":"model_usage","id":"d","api":"test","provider":"p","model":"m","usage":{"input":"invalid"}}
+{"type":"model_usage","id":"e","timestamp":"2026-10-16T12:01:00Z","api":"test","provider":"p","model":"m","stopReason":"error","duration":"840","usage":{"input":6,"output":-1,"cost":{"total":0}}}"#,
+        );
+
+        let rows = parse_omp_file(file.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tokens.total(), 6);
+        assert_eq!(rows[0].duration_ms, None);
+        assert_eq!(rows[0].cost_source, CostSource::ProviderReported);
+    }
+
+    #[test]
+    fn model_usage_fork_copies_share_a_key_distinct_from_assistant_replies() {
+        let records = r#"{"type":"model_usage","id":"same","timestamp":"2026-10-16T12:01:00Z","api":"test","provider":"p","model":"m","usage":{"input":6}}
+{"type":"message","id":"same","timestamp":"2026-10-16T12:01:00Z","message":{"role":"assistant","provider":"p","model":"m","usage":{"input":6}}}"#;
+        let make = |session| {
+            create_test_file(&format!(
+                "{{\"type\":\"session\",\"id\":\"{session}\"}}\n{records}"
+            ))
+        };
+        let original = parse_omp_file(make("original").path());
+        let fork = parse_omp_file(make("fork").path());
+        let key = original[0].dedup_key.as_deref().unwrap();
+        assert_eq!(fork[0].dedup_key.as_deref(), Some(key));
+        assert_ne!(original[1].dedup_key.as_deref(), Some(key));
+    }
+
+    #[test]
+    fn reset_forks_leave_inherited_model_usage_to_the_parent() {
+        let records = r#"{"type":"model_usage","id":"old","api":"test","provider":"p","model":"m","usage":{"input":6,"cost":{"total":0}}}
+{"type":"message","id":"reply","message":{"role":"assistant","provider":"p","model":"m","usage":{"input":5}}}
+{"type":"model_usage","id":"last","api":"test","provider":"p","model":"m","usage":{"input":4,"cost":{"total":0}}}"#;
+        let tail = r#"{"type":"model_usage","id":"new","api":"test","provider":"p","model":"m","usage":{"input":3}}"#;
+        for (header, boundary, expected) in [
+            (
+                r#"{"type":"session","id":"fork","inheritedThroughEntryId":"last"}"#,
+                "",
+                vec![5, 3],
+            ),
+            (
+                r#"{"type":"session","id":"legacy"}"#,
+                r#"{"type":"custom","id":"boundary","customType":"tan-fork-boundary"}"#,
+                vec![5, 3],
+            ),
+            (
+                r#"{"type":"session","id":"stale","inheritedThroughEntryId":"missing"}"#,
+                "",
+                vec![6, 5, 4, 3],
+            ),
+        ] {
+            let file = create_test_file(&format!("{header}\n{records}\n{boundary}\n{tail}"));
+            let inputs: Vec<_> = parse_omp_file(file.path())
+                .iter()
+                .map(|row| row.tokens.input)
+                .collect();
+            assert_eq!(inputs, expected, "{header}");
+        }
     }
 
     #[test]

@@ -74,6 +74,12 @@ pub struct PiSessionHeader {
     pub parent_session: Option<String>,
     #[serde(rename = "rlmDepth")]
     pub rlm_depth: Option<u32>,
+    #[serde(
+        default,
+        rename = "inheritedThroughEntryId",
+        deserialize_with = "deserialize_standalone_field"
+    )]
+    pub inherited_through_entry_id: Option<String>,
 }
 
 impl PiSessionHeader {
@@ -306,6 +312,17 @@ where
 }
 
 impl PiSessionEntry {
+    fn ends_omp_inherited_prefix(&self, marker: Option<&str>) -> bool {
+        match marker {
+            Some(id) => self.id.as_deref() == Some(id),
+            None => {
+                self.entry_type == "custom"
+                    && self.extra_fields.get("customType").and_then(|v| v.as_str())
+                        == Some("tan-fork-boundary")
+            }
+        }
+    }
+
     fn has_damaged_timestamp(&self) -> bool {
         self.timestamp
             .as_deref()
@@ -718,9 +735,26 @@ const PI_OPERATION_ENTRY_TYPES: &[&str] = &["compaction", "branch_summary", "usa
 
 fn pi_emitted_record<'a>(
     entry: &'a PiSessionEntry,
+    client: &str,
     options: PiParseOptions,
     is_rlm_subagent: bool,
 ) -> Option<PiEmittedRecord<'a>> {
+    if client == ClientId::Omp.as_str() && entry.entry_type == "model_usage" {
+        // OMP journals each off-transcript attempt, including billed failures.
+        // Unlike legacy Pi `usage`, it must never inherit the conversation model.
+        non_blank_trimmed(entry.id.as_deref())?;
+        non_blank_trimmed(entry.extra_fields.get("api")?.as_str())?;
+        return Some(PiEmittedRecord {
+            message: None,
+            usage: entry.usage.as_ref()?,
+            recorded_model: Some(non_blank_trimmed(entry.model.as_deref())?),
+            recorded_provider: Some(non_blank_trimmed(entry.provider.as_deref())?),
+            updates_current_model: false,
+            uses_tools_summary_bucket: false,
+            uses_reported_cost: true,
+        });
+    }
+
     let message = entry.message.as_ref();
     let role = message.and_then(|message| message.role.as_deref());
     let is_message = entry.entry_type == "message";
@@ -812,7 +846,13 @@ fn pi_emitted_record<'a>(
 /// [`pi_emitted_record`] under the preset RLM transcripts are parsed with, as a
 /// yes/no answer for a walk that already holds the emitted messages.
 pub(crate) fn rlm_entry_emits_message(entry: &PiSessionEntry, is_rlm_subagent: bool) -> bool {
-    pi_emitted_record(entry, PiParseOptions::prime_agent(), is_rlm_subagent).is_some()
+    pi_emitted_record(
+        entry,
+        ClientId::PrimeAgent.as_str(),
+        PiParseOptions::prime_agent(),
+        is_rlm_subagent,
+    )
+    .is_some()
 }
 
 fn parse_pi_format_file_inner(
@@ -835,6 +875,7 @@ fn parse_pi_format_file_inner(
     let mut buffer = Vec::with_capacity(4096);
 
     let mut session_id: Option<String> = None;
+    let mut inherited_through = None;
     let mut workspace_key: Option<String> = None;
     let mut workspace_label: Option<String> = None;
     let mut agent: Option<String> = None;
@@ -908,6 +949,7 @@ fn parse_pi_format_file_inner(
             }
 
             observer.observe_header(&header);
+            inherited_through = header.inherited_through_entry_id;
             let clean_cwd = header
                 .cwd
                 .as_deref()
@@ -929,6 +971,22 @@ fn parse_pi_format_file_inner(
         let Some(entry) = parse_json_line::<PiSessionEntry>(trimmed, &mut buffer) else {
             return ControlFlow::Continue(());
         };
+
+        // OMP reset forks copy earlier calls with zeroed costs. Drop only the
+        // copied model_usage rows once the boundary is actually seen: a stale
+        // header marker must not hide new calls, even if the fork scans first.
+        if client == ClientId::Omp.as_str()
+            && entry.ends_omp_inherited_prefix(inherited_through.as_deref())
+        {
+            messages.retain(|row| {
+                !row.dedup_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("omp:model_usage:"))
+            });
+            if entry.entry_type == "model_usage" {
+                return ControlFlow::Continue(());
+            }
+        }
 
         if entry.entry_type == "model_change" {
             // Pi persists the selected model immediately. Keep the selection
@@ -997,7 +1055,7 @@ fn parse_pi_format_file_inner(
             updates_current_model,
             uses_tools_summary_bucket,
             uses_reported_cost,
-        }) = pi_emitted_record(&entry, options, is_rlm_subagent)
+        }) = pi_emitted_record(&entry, client, options, is_rlm_subagent)
         else {
             observer.observe_entry(&entry, None);
             return ControlFlow::Continue(());
@@ -1127,7 +1185,17 @@ fn parse_pi_format_file_inner(
         if reported_cost.is_some() {
             unified.mark_provider_reported_cost();
         }
-        unified.duration_ms = duration_ms;
+        // OMP stats uses the journal timestamp directly, not timestamp - duration.
+        unified.duration_ms = if entry.entry_type == "model_usage" {
+            entry
+                .extra_fields
+                .get("duration")
+                .and_then(serde_json::Value::as_f64)
+                .map(|duration| duration.round() as i64)
+                .filter(|duration| *duration > 0)
+        } else {
+            duration_ms
+        };
         if let Some(namespace) = dedup_namespace {
             if options.cross_session_dedup {
                 let has_completion = match namespace {
