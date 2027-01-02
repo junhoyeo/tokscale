@@ -55,7 +55,7 @@ use std::path::Path;
 /// v5 includes standalone `usage` in Prime Agent, tolerates unrelated root
 /// metadata, and separates operation dedup identities from assistant messages.
 /// Other billed operations retain their member offsets in `message_cache.rs`.
-pub const PI_FORMAT_PARSER_BASE_VERSION: u32 = 5;
+pub const PI_FORMAT_PARSER_BASE_VERSION: u32 = 6;
 
 /// Pi session header (first line of JSONL)
 #[derive(Debug, Deserialize)]
@@ -267,6 +267,24 @@ pub struct PiSessionEntry {
     pub provider: Option<String>,
     #[serde(default, deserialize_with = "deserialize_standalone_field")]
     pub model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_standalone_field",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_standalone_field",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_standalone_field",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     #[serde(rename = "modelId")]
     pub model_id: Option<String>,
     pub name: Option<String>,
@@ -306,6 +324,12 @@ where
 }
 
 impl PiSessionEntry {
+    fn routed_model(&self) -> Option<&str> {
+        non_blank_trimmed(self.served_model.as_deref())
+            .or_else(|| non_blank_trimmed(self.routed_model.as_deref()))
+            .or_else(|| non_blank_trimmed(self.response_model.as_deref()))
+    }
+
     fn has_damaged_timestamp(&self) -> bool {
         self.timestamp
             .as_deref()
@@ -322,6 +346,24 @@ pub struct PiMessage {
     pub role: Option<String>,
     pub usage: Option<PiUsage>,
     pub model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_standalone_field",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_standalone_field",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_standalone_field",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     pub provider: Option<String>,
     #[serde(rename = "responseId")]
     pub response_id: Option<String>,
@@ -337,6 +379,14 @@ pub struct PiMessage {
     pub timestamp: Option<serde_json::Value>,
     #[serde(rename = "durationMs")]
     pub duration_ms: Option<serde_json::Value>,
+}
+
+impl PiMessage {
+    fn routed_model(&self) -> Option<&str> {
+        non_blank_trimmed(self.served_model.as_deref())
+            .or_else(|| non_blank_trimmed(self.routed_model.as_deref()))
+            .or_else(|| non_blank_trimmed(self.response_model.as_deref()))
+    }
 }
 
 /// The camelCase usage block of a Pi record: `utils::CamelUsage`'s
@@ -735,11 +785,11 @@ fn pi_emitted_record<'a>(
     ) = if is_message && role == Some("assistant") {
         // A reply names the model it was billed against. Pi always records
         // one; a record without a model has no price, so it stays out as
-        // before. Existing assistant output remains unchanged.
+        // before. Prefer concrete served/routed model fields over an alias.
         let message = message?;
         (
             message.usage.as_ref()?,
-            Some(message.model.as_deref()?),
+            Some(message.routed_model().or(message.model.as_deref())?),
             // Preserve recorded spellings, but infer a missing/blank provider.
             message.provider.as_deref().filter(|p| !p.trim().is_empty()),
             true,
@@ -751,7 +801,9 @@ fn pi_emitted_record<'a>(
         // These records are new to this parser, so surrounding whitespace is
         // normalized away rather than stored as part of an identifier.
         let message = message?;
-        let recorded_model = non_blank_trimmed(message.model.as_deref());
+        let recorded_model = message
+            .routed_model()
+            .or_else(|| non_blank_trimmed(message.model.as_deref()));
         (
             message.usage.as_ref()?,
             recorded_model,
@@ -765,7 +817,9 @@ fn pi_emitted_record<'a>(
         // provider fields. Older compaction/branch-summary records do not.
         (
             entry.usage.as_ref()?,
-            non_blank_trimmed(entry.model.as_deref()),
+            entry
+                .routed_model()
+                .or_else(|| non_blank_trimmed(entry.model.as_deref())),
             non_blank_trimmed(entry.provider.as_deref()),
             false,
             entry.entry_type != "usage",
@@ -2602,6 +2656,37 @@ not valid json
             prime_rows[0].dedup_key.as_deref(),
             Some("prime-agent:response:  resp-with-spaces  "),
             "Prime Agent must preserve whitespace in response dedup keys"
+        );
+    }
+
+    #[test]
+    fn test_routed_and_served_model_attribution_over_router_alias() {
+        let file = create_test_file(concat!(
+            r#"{"type":"session","id":"sess-routed","cwd":"/work"}"#,
+            "\n",
+            r#"{"type":"message","id":"m1","message":{"role":"assistant","provider":"custom-router","model":"router-alias","served_model":"thinkingmachines/inkling-2-small","routed_model":null,"usage":{"input":100,"output":20}}}"#,
+            "\n",
+            r#"{"type":"message","id":"m2","message":{"role":"assistant","provider":"custom-router","model":"auto","served_model":"  ","routedModel":"nvidia/nemotron-3.5-lightning","usage":{"input":110,"output":25}}}"#,
+            "\n",
+            r#"{"type":"message","id":"m3","message":{"role":"assistant","provider":"custom-router","model":"auto","responseModel":"poolside/laguna-xs-2.1","usage":{"input":120,"output":30}}}"#,
+            "\n",
+            r#"{"type":"message","id":"m4","message":{"role":"assistant","provider":"openai","model":"gpt-5","served_model":"","routed_model":null,"usage":{"input":130,"output":35}}}"#,
+            "\n",
+            r#"{"type":"usage","id":"u1","provider":"custom-router","model":"router-alias","servedModel":"thinkingmachines/inkling-2-small","usage":{"input":40,"output":10}}"#,
+            "\n"
+        ));
+
+        let rows = parse_pi_format_file(file.path(), "pi", "openai");
+        let models: Vec<&str> = rows.iter().map(|r| r.model_id.as_str()).collect();
+        assert_eq!(
+            models,
+            vec![
+                "thinkingmachines/inkling-2-small",
+                "nvidia/nemotron-3.5-lightning",
+                "poolside/laguna-xs-2.1",
+                "gpt-5",
+                "thinkingmachines/inkling-2-small",
+            ]
         );
     }
 }

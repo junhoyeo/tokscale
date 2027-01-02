@@ -99,6 +99,24 @@ struct FxSnapshot {
 struct FxModelUsage {
     #[serde(default)]
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     /// `Option` so an omitted field and an explicit `null` stay distinguishable
     /// from a recorded `0`; see [`reported_cost`].
     #[serde(default)]
@@ -366,6 +384,25 @@ struct FxForkOrigin {
     seq: u64,
 }
 
+fn deserialize_optional_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::to_string))
+}
+
+fn non_blank_owned(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn non_blank_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 #[derive(Deserialize)]
 struct FxModelCall {
     at_ms: Option<i64>,
@@ -373,9 +410,25 @@ struct FxModelCall {
     provider: Option<String>,
     model: Option<String>,
     /// The model a custom connection's reply named, if not the requested one.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "servedModel"
+    )]
     served_model: Option<String>,
     /// The model the gateway resolved an alias to.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "routedModel"
+    )]
     routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
 }
@@ -470,7 +523,10 @@ fn read_native_log(path: &Path) -> Option<FxNativeLog> {
                 // matches nothing leaves the rest for later calls.
                 let claimed = frame.data.and_then(|call| {
                     let index = unclaimed.iter().position(|usage| call.added(usage))?;
-                    let raw_model = call.served_model.or(call.routed_model).or(call.model)?;
+                    let raw_model = non_blank_owned(call.served_model)
+                        .or_else(|| non_blank_owned(call.routed_model))
+                        .or_else(|| non_blank_owned(call.response_model))
+                        .or_else(|| non_blank_owned(call.model))?;
                     let tokens = unclaimed.remove(index);
                     // Both lists are in reply order, so older usage has no call.
                     unattributed.extend(unclaimed.drain(..index));
@@ -631,7 +687,11 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
 
     let mut messages = Vec::new();
     for model_usage in snapshot.models.as_deref().unwrap_or(&[]) {
-        let raw_model = model_usage.model.as_deref().unwrap_or(UNKNOWN_MODEL);
+        let raw_model = non_blank_trimmed(model_usage.served_model.as_deref())
+            .or_else(|| non_blank_trimmed(model_usage.routed_model.as_deref()))
+            .or_else(|| non_blank_trimmed(model_usage.response_model.as_deref()))
+            .or_else(|| non_blank_trimmed(model_usage.model.as_deref()))
+            .unwrap_or(UNKNOWN_MODEL);
         let tokens = model_usage.tokens.breakdown();
         if tokens.total() == 0 {
             continue;
@@ -1844,6 +1904,47 @@ mod tests {
         // 600 uncached input at $1, 400 cached at $0.10, 500 output at $4.
         assert!((messages[0].cost - 0.00264).abs() < 1e-9);
         assert_eq!(messages[0].estimate_status, EstimateStatus::CurrentEstimate);
+    }
+
+    #[test]
+    fn native_log_attributes_served_and_routed_models_over_router_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let native_session = dir.path().join("sessions/v2/sess-routed");
+        std::fs::create_dir_all(&native_session).unwrap();
+        let log = write_file(
+            &native_session,
+            "log.jsonl",
+            concat!(
+                r#"{"v":1,"seq":1,"ts":1000,"kind":"set","key":"usage","value":{"input_tokens":100,"output_tokens":20}}"#,
+                "\n",
+                r#"{"v":1,"seq":2,"ts":1010,"kind":"item","turn":1,"type":"model_call","data":{"at_ms":1000,"provider":"custom-router","model":"router-alias","served_model":"thinkingmachines/inkling-2-small","routed_model":null,"input_tokens":100,"output_tokens":20}}"#,
+                "\n",
+                r#"{"v":1,"seq":3,"ts":2000,"kind":"set","key":"usage","value":{"input_tokens":250,"output_tokens":50}}"#,
+                "\n",
+                r#"{"v":1,"seq":4,"ts":2010,"kind":"item","turn":2,"type":"model_call","data":{"at_ms":2000,"provider":"custom-router","model":"auto","served_model":"   ","routed_model":"nvidia/nemotron-3.5-lightning","input_tokens":150,"output_tokens":30}}"#,
+                "\n",
+                r#"{"v":1,"seq":5,"ts":3000,"kind":"set","key":"usage","value":{"input_tokens":450,"output_tokens":90}}"#,
+                "\n",
+                r#"{"v":1,"seq":6,"ts":3010,"kind":"item","turn":3,"type":"model_call","data":{"at_ms":3000,"provider":"custom-router","model":"auto","servedModel":"poolside/laguna-xs-2.1","input_tokens":200,"output_tokens":40}}"#,
+                "\n",
+                r#"{"v":1,"seq":7,"ts":4000,"kind":"set","key":"usage","value":{"input_tokens":550,"output_tokens":110}}"#,
+                "\n",
+                r#"{"v":1,"seq":8,"ts":4010,"kind":"item","turn":4,"type":"model_call","data":{"at_ms":4000,"provider":"custom-router","model":"claude-sonnet-4","served_model":"","routed_model":null,"input_tokens":100,"output_tokens":20}}"#,
+                "\n"
+            ),
+        );
+
+        let messages = parse_fx_file(&log);
+        let models: Vec<&str> = messages.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            models,
+            vec![
+                "thinkingmachines/inkling-2-small",
+                "nvidia/nemotron-3.5-lightning",
+                "poolside/laguna-xs-2.1",
+                "claude-sonnet-4",
+            ]
+        );
     }
 
     #[test]
