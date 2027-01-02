@@ -318,8 +318,10 @@ impl OpenCodeSchemaConfig {
         }
     }
 
-    /// Kilo reads a single `message` table and has no duplicate sources, so it
-    /// keeps neither fingerprints nor workspace/duration metadata.
+    /// Kilo reads a single `message` table and keeps no workspace/duration
+    /// metadata. A fork copies the source session's assistant messages under
+    /// new ids with their tokens and times intact, so those copies collapse by
+    /// fingerprint as OpenCode's do.
     pub(crate) const fn kilo(fallback_timestamp: i64) -> Self {
         Self {
             query_groups: KILO_QUERY_GROUPS,
@@ -332,7 +334,6 @@ impl OpenCodeSchemaConfig {
             record_duration: false,
             cost_provenance: CostProvenance::Never,
             capture_workspace: false,
-            dedup: DedupMode::Off,
             ..Self::base("kilo")
         }
     }
@@ -1085,7 +1086,13 @@ impl SchemaAccumulator {
             reasoning,
             cache_read,
             cache_write,
-            cost_bits: cost.to_bits(),
+            // A client whose costs are always re-derived gives the stored cost
+            // no weight, and Kilo zeroes it on the copies a fork writes.
+            cost_bits: if cfg.cost_provenance == CostProvenance::Never {
+                0
+            } else {
+                cost.to_bits()
+            },
             agent: agent.map(crate::sessions::SharedStr::from),
             surface: surface.map(crate::sessions::SharedStr::from),
         };

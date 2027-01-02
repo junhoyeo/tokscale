@@ -2320,7 +2320,9 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // `parser_generation()` keys: without it a warm aggregate would
             // keep replaying totals that counted those rows as a "legacy"
             // model.
-            (ClientId::Kilo, 1),
+            // v2->v3: assistant messages a fork copied into a new session
+            // collapse into the source message instead of counting twice.
+            (ClientId::Kilo, 2),
         ],
     },
     SharedParserFamily {
@@ -12514,7 +12516,7 @@ mod tests {
                     (ClientId::OpenCode, 3),
                     (ClientId::MiMoCode, 5),
                     (ClientId::MiMoDesktop, 5),
-                    (ClientId::Kilo, 1),
+                    (ClientId::Kilo, 2),
                 ],
             ),
             (
@@ -13808,13 +13810,14 @@ mod tests {
     /// moved 2 -> 3, so Roo/Kilo Code land on 3 and Cline keeps its own
     /// offset; Kilo CLI moves by its own offset instead. Cline's offset then
     /// moved 3 -> 4 when its manifest-inherited billing evidence became
-    /// session-level, so it lands on 7.
+    /// session-level, so it lands on 7. Kilo CLI's offset then moved 1 -> 2
+    /// when forked copies began collapsing into their source, so it lands on 3.
     #[test]
     fn test_roo_kilo_family_parser_versions_after_cache_overlap_fix() {
         assert_eq!(parser_version(ClientId::RooCode), 3);
         assert_eq!(parser_version(ClientId::KiloCode), 3);
         assert_eq!(parser_version(ClientId::Cline), 7);
-        assert_eq!(parser_version(ClientId::Kilo), 2);
+        assert_eq!(parser_version(ClientId::Kilo), 3);
     }
 
     /// A warm v1 entry for a `base3-free*` chat holds no rows — that is what

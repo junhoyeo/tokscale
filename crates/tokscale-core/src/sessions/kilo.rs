@@ -281,6 +281,70 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_kilo_sqlite_counts_forked_copies_once() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_kilo_sqlite_db(&dir);
+        let conn = Connection::open(&db_path).unwrap();
+
+        // Kilo stores a message's id and session only in their columns, and a
+        // fork copies each assistant message under a new id with its cost set
+        // to zero and everything else kept.
+        let turn = |cost: f64, created: f64, input: i64| {
+            format!(
+                r#"{{"role": "assistant", "modelID": "claude-sonnet-4", "providerID": "anthropic", "cost": {cost}, "tokens": {{"input": {input}, "output": 300, "reasoning": 0, "cache": {{"read": 75, "write": 25}}}}, "time": {{"created": {created}, "completed": {}}}}}"#,
+                created + 2000.0
+            )
+        };
+        insert_kilo_message(
+            &conn,
+            "msg_a",
+            "ses_source",
+            &turn(0.42, 1700000000000.0, 1200),
+        );
+        insert_kilo_message(
+            &conn,
+            "msg_b",
+            "ses_source",
+            &turn(0.51, 1700000060000.0, 1500),
+        );
+        insert_kilo_message(
+            &conn,
+            "msg_c",
+            "ses_fork",
+            &turn(0.0, 1700000000000.0, 1200),
+        );
+        insert_kilo_message(
+            &conn,
+            "msg_d",
+            "ses_fork",
+            &turn(0.0, 1700000060000.0, 1500),
+        );
+        insert_kilo_message(
+            &conn,
+            "msg_e",
+            "ses_fork",
+            &turn(0.0, 1700000120000.0, 1800),
+        );
+        drop(conn);
+
+        let mut messages = parse_kilo_sqlite(&db_path);
+        messages.sort_by_key(|message| message.timestamp);
+
+        let summary: Vec<(&str, i64)> = messages
+            .iter()
+            .map(|message| (message.session_id.as_ref(), message.tokens.input))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("ses_source", 1200),
+                ("ses_source", 1500),
+                ("ses_fork", 1800)
+            ]
+        );
+    }
+
+    #[test]
     fn test_parse_kilo_sqlite_returns_empty_for_missing_db() {
         let messages = parse_kilo_sqlite(std::path::Path::new("/nonexistent/kilo.db"));
         assert!(messages.is_empty());
