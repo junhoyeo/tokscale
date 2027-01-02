@@ -973,49 +973,6 @@ pub(crate) fn value_routed_model(value: &Value) -> Option<&str> {
     value.as_object().and_then(map_routed_model)
 }
 
-/// Optional upstream model fields emitted by routers/proxies alongside a
-/// requested model alias. Flatten into deserialized session records and
-/// resolve via [`RoutedModelFields::resolve`].
-#[derive(Debug, Default, Clone, Deserialize)]
-pub(crate) struct RoutedModelFields {
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_string",
-        alias = "servedModel"
-    )]
-    pub(crate) served_model: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_string",
-        alias = "routedModel"
-    )]
-    pub(crate) routed_model: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_string",
-        alias = "responseModel"
-    )]
-    pub(crate) response_model: Option<String>,
-}
-
-impl RoutedModelFields {
-    /// Return the first non-blank trimmed upstream model name:
-    /// `served_model` -> `routed_model` -> `response_model`.
-    pub(crate) fn routed(&self) -> Option<&str> {
-        resolve_routed_model_override(
-            self.served_model.as_deref(),
-            self.routed_model.as_deref(),
-            self.response_model.as_deref(),
-        )
-    }
-
-    /// Prefer the concrete upstream model when present and non-blank,
-    /// falling back to `requested` verbatim otherwise.
-    pub(crate) fn resolve<'a>(&'a self, requested: Option<&'a str>) -> Option<&'a str> {
-        self.routed().or(requested)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1238,16 +1195,6 @@ mod tests {
         assert_eq!(
             value_routed_model(&val),
             Some("thinkingmachines/inkling-2-small")
-        );
-
-        let fields: RoutedModelFields = serde_json::from_value(serde_json::json!({
-            "served_model": 42,
-            "routedModel": "nvidia/nemotron-3.5-lightning"
-        }))
-        .unwrap();
-        assert_eq!(
-            fields.resolve(Some("router-alias")),
-            Some("nvidia/nemotron-3.5-lightning")
         );
     }
 }
