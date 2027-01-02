@@ -14128,6 +14128,32 @@ mod tests {
         );
     }
 
+    /// Kilo is read straight from its SQLite store with no per-source shard,
+    /// so `parser_generation()` is the only thing that retires a warm
+    /// aggregate still counting fork copies twice.
+    #[test]
+    fn test_kilo_fork_dedup_bump_moves_the_parser_generation() {
+        assert_eq!(parser_version(ClientId::Kilo), 3);
+
+        let stale_generation = parser_generation_for_versions(
+            ClientId::ALL.iter().copied().map(|client| {
+                if client == ClientId::Kilo {
+                    2
+                } else {
+                    parser_version(client)
+                }
+            }),
+            CLAUDE_RETAINED_PARSE_GENERATION,
+            Some(CacheIdentity::zed_observed().parser_version),
+        );
+        assert_ne!(
+            parser_generation(),
+            stale_generation,
+            "the Kilo bump must change the generation, or a warm aggregate keeps \
+             the fork copies it counted twice"
+        );
+    }
+
     #[test]
     fn test_antigravity_family_bump_moves_the_parser_generation() {
         assert_eq!(parser_version(ClientId::Antigravity), 3);

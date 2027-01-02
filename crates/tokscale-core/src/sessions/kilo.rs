@@ -295,51 +295,38 @@ mod tests {
                 created + 2000.0
             )
         };
-        insert_kilo_message(
-            &conn,
-            "msg_a",
-            "ses_source",
-            &turn(0.42, 1700000000000.0, 1200),
-        );
-        insert_kilo_message(
-            &conn,
-            "msg_b",
-            "ses_source",
-            &turn(0.51, 1700000060000.0, 1500),
-        );
-        insert_kilo_message(
-            &conn,
-            "msg_c",
-            "ses_fork",
-            &turn(0.0, 1700000000000.0, 1200),
-        );
-        insert_kilo_message(
-            &conn,
-            "msg_d",
-            "ses_fork",
-            &turn(0.0, 1700000060000.0, 1500),
-        );
-        insert_kilo_message(
-            &conn,
-            "msg_e",
-            "ses_fork",
-            &turn(0.0, 1700000120000.0, 1800),
-        );
+        // Copies are inserted first, so the result cannot lean on insertion
+        // order: the fork's later ids still put its copies after their sources.
+        for (row_id, session_id, cost, created, input) in [
+            ("msg_c", "ses_fork", 0.0, 1700000000000.0, 1200),
+            ("msg_d", "ses_fork", 0.0, 1700000060000.0, 1500),
+            ("msg_e", "ses_fork", 0.0, 1700000120000.0, 1800),
+            ("msg_a", "ses_source", 0.42, 1700000000000.0, 1200),
+            ("msg_b", "ses_source", 0.51, 1700000060000.0, 1500),
+        ] {
+            insert_kilo_message(&conn, row_id, session_id, &turn(cost, created, input));
+        }
         drop(conn);
 
         let mut messages = parse_kilo_sqlite(&db_path);
         messages.sort_by_key(|message| message.timestamp);
 
-        let summary: Vec<(&str, i64)> = messages
+        let summary: Vec<(&str, i64, f64)> = messages
             .iter()
-            .map(|message| (message.session_id.as_ref(), message.tokens.input))
+            .map(|message| {
+                (
+                    message.session_id.as_ref(),
+                    message.tokens.input,
+                    message.cost,
+                )
+            })
             .collect();
         assert_eq!(
             summary,
             vec![
-                ("ses_source", 1200),
-                ("ses_source", 1500),
-                ("ses_fork", 1800)
+                ("ses_source", 1200, 0.42),
+                ("ses_source", 1500, 0.51),
+                ("ses_fork", 1800, 0.0)
             ]
         );
     }

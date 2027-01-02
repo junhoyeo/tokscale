@@ -621,6 +621,10 @@ const MICODE_QUERY_GROUPS: &[&[&str]] = &[MICODE_QUERIES];
 /// merely spells its provider and model `legacy` while carrying real usage is
 /// somebody's actual spend and must survive. The `_` in the session prefix is
 /// escaped because it is a SQLite `LIKE` wildcard.
+///
+/// Rows are read in message-id order. Kilo ids ascend with creation time and
+/// a fork gives each copy a fresh id, so a source message is always read
+/// before its copies and the fingerprint merge keeps the source session.
 const KILO_QUERIES: &[&str] = &[r#"
         SELECT m.id, m.session_id, m.data, NULL AS workspace_root, NULL AS session_title, 1 AS eligible
         FROM message m
@@ -638,6 +642,7 @@ const KILO_QUERIES: &[&str] = &[r#"
             AND IFNULL(json_extract(m.data, '$.tokens.cache.read'), 0) = 0
             AND IFNULL(json_extract(m.data, '$.tokens.cache.write'), 0) = 0
           )
+        ORDER BY m.id
     "#];
 
 const KILO_QUERY_GROUPS: &[&[&str]] = &[KILO_QUERIES];
