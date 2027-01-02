@@ -143,7 +143,11 @@ fn parse_sdk_file(path: &Path) -> Vec<UnifiedMessage> {
         let Some(usage) = body.get("usage").filter(|v| v.is_object()) else {
             return;
         };
-        let model = text(body, "model").unwrap_or_else(|| "unknown".into());
+        let model = super::utils::value_routed_model(body)
+            .or_else(|| super::utils::value_routed_model(&record))
+            .map(str::to_string)
+            .or_else(|| text(body, "model"))
+            .unwrap_or_else(|| "unknown".into());
         if model == "<synthetic>" {
             return;
         }

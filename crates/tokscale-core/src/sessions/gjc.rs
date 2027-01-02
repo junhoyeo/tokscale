@@ -45,6 +45,24 @@ struct GjcEntry {
 struct GjcMessage {
     role: Option<String>,
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     provider: Option<String>,
     #[allow(dead_code)]
     api: Option<String>,
@@ -141,8 +159,13 @@ pub fn parse_gjc_file(path: &Path) -> Vec<UnifiedMessage> {
             None => return,
         };
 
-        let model = match message.model {
-            Some(m) => m,
+        let model = match super::utils::resolve_routed_model(
+            message.served_model.as_deref(),
+            message.routed_model.as_deref(),
+            message.response_model.as_deref(),
+            message.model.as_deref(),
+        ) {
+            Some(m) => m.to_string(),
             None => return,
         };
 

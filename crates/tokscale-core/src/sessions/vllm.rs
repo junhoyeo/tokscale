@@ -11,6 +11,24 @@ use std::path::Path;
 struct Receipt {
     id: String,
     model: String,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     created: i64,
     usage: Usage,
 }
@@ -70,7 +88,13 @@ fn public_model_id(raw: &str) -> Option<&str> {
 impl Receipt {
     fn into_message(self) -> Option<UnifiedMessage> {
         let id = self.id.trim();
-        let model = public_model_id(&self.model)?;
+        let raw_model = super::utils::resolve_routed_model(
+            self.served_model.as_deref(),
+            self.routed_model.as_deref(),
+            self.response_model.as_deref(),
+            Some(self.model.as_str()),
+        )?;
+        let model = public_model_id(raw_model)?;
         // Require the original API identity, timestamp, and internally
         // consistent counters. Never infer historical dates from file times.
         let timestamp = chrono::DateTime::from_timestamp(self.created, 0)?.timestamp_millis();

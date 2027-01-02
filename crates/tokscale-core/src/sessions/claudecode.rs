@@ -77,12 +77,41 @@ impl CcMirrorVariantMetadata {
 #[derive(Debug, Deserialize)]
 pub struct ClaudeMessage {
     pub model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     pub usage: Option<AnthropicUsage>,
     /// Message ID for deduplication (used with requestId)
     pub id: Option<String>,
     /// Optional billing or routing provider emitted by wrappers around Claude Code.
     #[serde(rename = "providerId", alias = "provider_id", alias = "provider")]
     pub provider_id: Option<String>,
+}
+
+impl ClaudeMessage {
+    fn resolved_model(&self) -> Option<&str> {
+        super::utils::resolve_routed_model(
+            self.served_model.as_deref(),
+            self.routed_model.as_deref(),
+            self.response_model.as_deref(),
+            self.model.as_deref(),
+        )
+    }
 }
 
 /// Resolve the subagent display name for a sidechain transcript file.
@@ -1109,7 +1138,8 @@ fn parse_claude_lines(
                     }
                 };
 
-                if let Some(model) = message.model.as_deref() {
+                let resolved_model = message.resolved_model().map(str::to_string);
+                if let Some(model) = resolved_model.as_deref() {
                     if is_claude_synthetic_placeholder_model(model) {
                         last_model = None;
                         last_provider_hint = None;
@@ -1148,7 +1178,7 @@ fn parse_claude_lines(
                     },
                 );
                 let duplicate_provider_choice = claude_provider_choice_from_parts(
-                    message.model.as_deref(),
+                    resolved_model.as_deref(),
                     message
                         .provider_id
                         .as_deref()
@@ -1178,7 +1208,7 @@ fn parse_claude_lines(
                         split_reporting_dedup_keys.insert(hash.clone());
                     }
                     let existing = &mut messages[existing_idx];
-                    let same_model = message.model.as_deref().is_none_or(|raw| {
+                    let same_model = resolved_model.as_deref().is_none_or(|raw| {
                         raw == existing
                             .pricing_model_id
                             .as_deref()
@@ -1219,7 +1249,7 @@ fn parse_claude_lines(
                     }
                     existing_idx
                 } else {
-                    let raw_model = match message.model {
+                    let raw_model = match resolved_model {
                         Some(m) => m,
                         None => {
                             ends_turn_row(&mut messages);
@@ -1504,7 +1534,8 @@ pub(crate) fn claude_advisor_messages(
             if iteration.get("type").and_then(Value::as_str) != Some("advisor_message") {
                 return None;
             }
-            let model = iteration.get("model").and_then(Value::as_str)?;
+            let model = super::utils::value_routed_model(iteration)
+                .or_else(|| iteration.get("model").and_then(Value::as_str))?;
             if model.trim().is_empty() || is_claude_synthetic_placeholder_model(model) {
                 return None;
             }
@@ -2417,11 +2448,20 @@ fn is_human_turn(raw_line: &str) -> bool {
 }
 
 fn extract_claude_model(value: &Value) -> Option<String> {
-    extract_string(value.get("model")).or_else(|| {
-        value
-            .get("message")
-            .and_then(|msg| extract_string(msg.get("model")))
-    })
+    super::utils::value_routed_model(value)
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(super::utils::value_routed_model)
+                .map(str::to_string)
+        })
+        .or_else(|| extract_string(value.get("model")))
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|msg| extract_string(msg.get("model")))
+        })
 }
 
 fn extract_claude_provider(value: &Value) -> Option<String> {
@@ -5507,6 +5547,32 @@ mod resume_tests {
         assert!(
             plain.checkpoint.is_none(),
             "the plain parser must not construct a discarded checkpoint"
+        );
+    }
+
+    #[test]
+    fn test_routed_and_served_models_override_router_alias() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("routed.jsonl");
+        let content = concat!(
+            r#"{"type":"assistant","timestamp":"2026-09-21T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"router-alias","served_model":"thinkingmachines/inkling-2-small","routed_model":null,"usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-09-21T10:00:01Z","requestId":"r2","message":{"id":"m2","model":"auto","served_model":"  ","routedModel":"nvidia/nemotron-3.5-lightning","usage":{"input_tokens":110,"output_tokens":25}}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-09-21T10:00:02Z","requestId":"r3","message":{"id":"m3","model":"claude-sonnet-4-5","served_model":"","responseModel":"   ","usage":{"input_tokens":120,"output_tokens":30}}}"#,
+            "\n"
+        );
+        std::fs::write(&path, content).unwrap();
+
+        let messages = parse_claude_file(&path);
+        let models: Vec<&str> = messages.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(
+            models,
+            vec![
+                "thinkingmachines/inkling-2-small",
+                "nvidia/nemotron-3.5-lightning",
+                "claude-sonnet-4-5",
+            ]
         );
     }
 }

@@ -512,7 +512,21 @@ fn response_id_in(bytes: &[u8]) -> Option<String> {
 }
 
 fn model_in(bytes: &[u8]) -> Option<String> {
-    last_json_string_field(bytes, b"model").filter(|value| !value.trim().is_empty())
+    [
+        b"served_model".as_slice(),
+        b"servedModel".as_slice(),
+        b"routed_model".as_slice(),
+        b"routedModel".as_slice(),
+        b"response_model".as_slice(),
+        b"responseModel".as_slice(),
+        b"model".as_slice(),
+    ]
+    .into_iter()
+    .find_map(|key| {
+        last_json_string_field(bytes, key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
 }
 
 fn message_from_record(

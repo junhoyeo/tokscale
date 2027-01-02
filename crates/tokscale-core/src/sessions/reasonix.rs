@@ -21,6 +21,24 @@ struct ReasonixStat {
     ts: serde_json::Value,
     #[serde(default)]
     model: String,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     #[serde(default)]
     prompt: i64,
     #[serde(default)]
@@ -87,15 +105,21 @@ pub fn parse_reasonix_file(path: &Path) -> Vec<UnifiedMessage> {
         .enumerate()
         .filter_map(|(line_index, line)| {
             let record: ReasonixStat = serde_json::from_str(line.trim()).ok()?;
+            let raw_model = super::utils::resolve_routed_model_override(
+                record.served_model.as_deref(),
+                record.routed_model.as_deref(),
+                record.response_model.as_deref(),
+            )
+            .unwrap_or_else(|| record.model.trim());
             if record.has_damaged_key()
                 || record.turn
-                || record.model.trim().is_empty()
+                || raw_model.is_empty()
                 || (record.total <= 0 && record.requests <= 0)
             {
                 return None;
             }
             let timestamp = parse_timestamp_value(&record.ts)?;
-            let (provider_id, model_id) = split_model_ref(&record.model);
+            let (provider_id, model_id) = split_model_ref(raw_model);
             let cache_read = non_negative(record.cache_hit);
             let raw_input = non_negative(record.prompt);
             // An explicit nonzero cache miss is Reasonix's authoritative

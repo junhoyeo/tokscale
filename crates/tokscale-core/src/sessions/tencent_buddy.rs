@@ -55,12 +55,48 @@ struct BuddyLine {
 #[derive(Debug, Deserialize)]
 struct BuddyMessage {
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     usage: Option<BuddyUsage>,
 }
 
 #[derive(Debug, Deserialize)]
 struct BuddyProviderData {
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     #[serde(rename = "requestModelId")]
     request_model_id: Option<String>,
     #[serde(rename = "messageId")]
@@ -302,7 +338,23 @@ pub(crate) fn parse_jsonl_file(
 
         let provider_data = item.provider_data.as_ref();
         let model_id = provider_data
-            .and_then(|provider| provider.model.as_deref())
+            .and_then(|provider| {
+                super::utils::resolve_routed_model_override(
+                    provider.served_model.as_deref(),
+                    provider.routed_model.as_deref(),
+                    provider.response_model.as_deref(),
+                )
+            })
+            .or_else(|| {
+                item.message.as_ref().and_then(|message| {
+                    super::utils::resolve_routed_model_override(
+                        message.served_model.as_deref(),
+                        message.routed_model.as_deref(),
+                        message.response_model.as_deref(),
+                    )
+                })
+            })
+            .or_else(|| provider_data.and_then(|provider| provider.model.as_deref()))
             .or_else(|| provider_data.and_then(|provider| provider.request_model_id.as_deref()))
             .or_else(|| {
                 item.message

@@ -64,6 +64,24 @@ struct JcodeMessage {
     id: Option<String>,
     role: Option<String>,
     timestamp: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     token_usage: Option<JcodeTokenUsage>,
     tool_duration_ms: Option<i64>,
 }
@@ -291,9 +309,16 @@ fn parse_jcode_messages(
                 (Some(end), Some(duration)) => back_anchor_timestamp(end, duration),
                 _ => recorded_timestamp,
             };
+            let msg_model = super::utils::resolve_routed_model_override(
+                message.served_model.as_deref(),
+                message.routed_model.as_deref(),
+                message.response_model.as_deref(),
+            )
+            .map(str::to_string)
+            .unwrap_or_else(|| context.model.clone());
             let mut unified = UnifiedMessage::new_with_dedup(
                 "jcode",
-                context.model.clone(),
+                msg_model,
                 context.provider.clone(),
                 context.session_id.clone(),
                 timestamp,

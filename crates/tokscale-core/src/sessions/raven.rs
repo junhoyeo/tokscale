@@ -16,6 +16,24 @@ struct UsageRow {
     #[serde(rename = "_type")]
     kind: Option<String>,
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     session_key: Option<String>,
     root_session_key: Option<String>,
     finish_reason: Option<String>,
@@ -87,11 +105,13 @@ impl UsageRow {
             return None;
         }
 
-        let model = self
-            .model
-            .as_deref()
-            .filter(|model| !model.is_empty())
-            .unwrap_or("unknown");
+        let model = super::utils::resolve_routed_model_override(
+            self.served_model.as_deref(),
+            self.routed_model.as_deref(),
+            self.response_model.as_deref(),
+        )
+        .or_else(|| self.model.as_deref().filter(|model| !model.is_empty()))
+        .unwrap_or("unknown");
         let provider = inferred_provider_from_model_delimited(model).unwrap_or("unknown");
         let root = self
             .root_session_key

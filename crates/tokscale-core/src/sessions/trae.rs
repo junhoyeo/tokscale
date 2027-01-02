@@ -48,7 +48,9 @@ fn provider_for_model(name: &str) -> &'static str {
 
 /// Parse a single session JSON object into a `UnifiedMessage`.
 fn parse_session(client: &str, session: &serde_json::Value) -> Option<UnifiedMessage> {
-    let model_raw = session["model_name"].as_str().unwrap_or("");
+    let model_raw = super::utils::value_routed_model(session)
+        .or_else(|| session["model_name"].as_str())
+        .unwrap_or("");
     let mode = session["mode"].as_str().unwrap_or("");
     // Auto-mode sessions come back with `model_name: ""` because the
     // system picks a model per turn. Bucket them under `trae-<mode>` (e.g.

@@ -73,6 +73,24 @@ struct CommandCodeEntry {
     usage: Option<CommandCodeUsage>,
     /// The model in effect for this record (message or model_change).
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     /// Legacy flat-schema fields: `{"role":..., "content":..., "sessionId":...}`.
     role: Option<String>,
     content: Option<serde_json::Value>,
@@ -244,7 +262,13 @@ pub fn parse_commandcode_file(path: &Path) -> Vec<UnifiedMessage> {
         // Track the most-recently-seen model: `model_change` records update it
         // without emitting anything, and message records carry the model in
         // effect for that call.
-        if let Some(model) = entry.model.as_deref().filter(|model| !model.is_empty()) {
+        if let Some(model) = super::utils::resolve_routed_model_override(
+            entry.served_model.as_deref(),
+            entry.routed_model.as_deref(),
+            entry.response_model.as_deref(),
+        )
+        .or_else(|| entry.model.as_deref().filter(|model| !model.is_empty()))
+        {
             model_id = Some(model.to_string());
         }
 

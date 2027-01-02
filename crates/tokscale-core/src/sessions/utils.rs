@@ -910,6 +910,69 @@ pub(crate) struct CamelCost {
     pub(crate) total: Option<f64>,
 }
 
+/// Deserialize an optional JSON string, treating `null` and non-string values
+/// as `None` so unexpected payloads never fail deserialization of the parent
+/// record.
+pub(crate) fn deserialize_optional_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::to_string))
+}
+
+/// Return a trimmed string slice when non-empty, or `None` for absent/blank values.
+pub(crate) fn non_blank_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Return the first non-blank trimmed upstream model name:
+/// `served_model` -> `routed_model` -> `response_model`.
+pub(crate) fn resolve_routed_model_override<'a>(
+    served_model: Option<&'a str>,
+    routed_model: Option<&'a str>,
+    response_model: Option<&'a str>,
+) -> Option<&'a str> {
+    non_blank_trimmed(served_model)
+        .or_else(|| non_blank_trimmed(routed_model))
+        .or_else(|| non_blank_trimmed(response_model))
+}
+
+/// Prefer a concrete upstream model (`served_model` -> `routed_model` ->
+/// `response_model`) over a requested alias when present and non-blank,
+/// falling back to `requested_model` verbatim otherwise.
+pub(crate) fn resolve_routed_model<'a>(
+    served_model: Option<&'a str>,
+    routed_model: Option<&'a str>,
+    response_model: Option<&'a str>,
+    requested_model: Option<&'a str>,
+) -> Option<&'a str> {
+    resolve_routed_model_override(served_model, routed_model, response_model).or(requested_model)
+}
+
+/// Extract the first non-blank trimmed upstream model from a JSON object map
+/// (`served_model`/`servedModel` -> `routed_model`/`routedModel` ->
+/// `response_model`/`responseModel`).
+pub(crate) fn map_routed_model(map: &serde_json::Map<String, Value>) -> Option<&str> {
+    let pick = |snake: &str, camel: &str| {
+        non_blank_trimmed(map.get(snake).and_then(Value::as_str))
+            .or_else(|| non_blank_trimmed(map.get(camel).and_then(Value::as_str)))
+    };
+    pick("served_model", "servedModel")
+        .or_else(|| pick("routed_model", "routedModel"))
+        .or_else(|| pick("response_model", "responseModel"))
+}
+
+/// Extract the first non-blank trimmed upstream model from a `serde_json::Value`
+/// object (`served_model`/`servedModel` -> `routed_model`/`routedModel` ->
+/// `response_model`/`responseModel`).
+pub(crate) fn value_routed_model(value: &Value) -> Option<&str> {
+    value.as_object().and_then(map_routed_model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,6 +1155,46 @@ mod tests {
                     if sqlite_error.code == ErrorCode::CannotOpen
             ),
             "expected SQLITE_CANTOPEN, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn routed_model_helpers_prefer_concrete_upstream_over_alias() {
+        assert_eq!(
+            resolve_routed_model(
+                Some("  thinkingmachines/inkling-2-small  "),
+                Some("nvidia/nemotron-3.5-lightning"),
+                Some("poolside/laguna-xs-2.1"),
+                Some("router-alias"),
+            ),
+            Some("thinkingmachines/inkling-2-small")
+        );
+        assert_eq!(
+            resolve_routed_model(
+                Some("   "),
+                Some("nvidia/nemotron-3.5-lightning"),
+                None,
+                Some("auto"),
+            ),
+            Some("nvidia/nemotron-3.5-lightning")
+        );
+        assert_eq!(
+            resolve_routed_model(None, Some(""), Some("poolside/laguna-xs-2.1"), Some("auto")),
+            Some("poolside/laguna-xs-2.1")
+        );
+        assert_eq!(
+            resolve_routed_model(None, Some(" "), Some(""), Some("claude-sonnet-4")),
+            Some("claude-sonnet-4")
+        );
+
+        let val: Value = serde_json::json!({
+            "model": "auto",
+            "servedModel": "  thinkingmachines/inkling-2-small ",
+            "routed_model": 123
+        });
+        assert_eq!(
+            value_routed_model(&val),
+            Some("thinkingmachines/inkling-2-small")
         );
     }
 }

@@ -143,11 +143,15 @@ fn parse_usage_row(
         return None;
     }
 
-    let model_id = value
-        .get("modelId")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| text.to_string())
+    let model_id = super::utils::value_routed_model(value)
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("modelId")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| text.to_string())
+        })
         .or_else(|| fallback_model.map(|text| text.to_string()))
         .unwrap_or_else(|| "unknown".to_string());
     let raw_model = model_id.clone();

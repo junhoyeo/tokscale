@@ -16,6 +16,24 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Deserialize)]
 pub struct DroidSettingsJson {
     pub model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     #[serde(rename = "providerLock")]
     pub provider_lock: Option<String>,
     #[serde(rename = "providerLockTimestamp")]
@@ -145,6 +163,19 @@ fn session_model_and_router(
     settings: &DroidSettingsJson,
     jsonl: Option<&Path>,
 ) -> (String, bool, String) {
+    if let Some((routed, pricing_raw)) = super::utils::resolve_routed_model_override(
+        settings.served_model.as_deref(),
+        settings.routed_model.as_deref(),
+        settings.response_model.as_deref(),
+    )
+    .and_then(concrete_model)
+    {
+        let routed_from_alias = settings
+            .model
+            .as_deref()
+            .is_some_and(|raw| is_routing_model(&normalize_model_name(raw)));
+        return (routed, routed_from_alias, pricing_raw);
+    }
     match settings.model.as_deref() {
         Some(raw) => {
             let normalized = normalize_model_name(raw);

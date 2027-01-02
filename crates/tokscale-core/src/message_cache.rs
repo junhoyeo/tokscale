@@ -2294,7 +2294,8 @@ const SHARED_PARSER_FAMILIES: &[SharedParserFamily] = &[
             // invalidate cached v2 rows to make same-named files in
             // different sessions survive (#1198).
             // v3 -> v4: invalidate warm aggregates for Orca-managed account discovery.
-            (ClientId::OpenCode, 3),
+            // v4 -> v5: prefer concrete served/routed/response model fields over alias modelID.
+            (ClientId::OpenCode, 4),
             // +2 for MiMo Code's independent history. v1 retained MiMo's
             // embedded `cost` value but did not preserve its
             // provider-reported provenance; reparse cached rows so strict
@@ -2752,7 +2753,9 @@ fn parser_version(client: ClientId) -> u32 {
         // v4->v5: attribute native usage to its `model_call` records instead of
         // `fx-unknown`, count cached and reasoning tokens once in both formats,
         // and leave usage a fork copied to its source session.
-        ClientId::Fx => 5,
+        // v5->v6: prefer non-blank served/routed/response model fields (including
+        // camelCase aliases) over requested alias labels in native logs and snapshots.
+        ClientId::Fx => 6,
         // v1->v2: `amp threads export` payloads carry a per-message
         // `usage.timestamp`. Reparse old rows so those messages move off the
         // synthesized `created + messageId * 1000` time onto their real day.
@@ -9190,7 +9193,7 @@ mod tests {
 
     #[test]
     fn test_lossy_jsonl_parser_versions_invalidate_v3_entries() {
-        assert_eq!(parser_version(ClientId::PrimeAgent), 9);
+        assert_eq!(parser_version(ClientId::PrimeAgent), 10);
         assert_eq!(parser_version(ClientId::Reasonix), 4);
     }
 
@@ -9212,10 +9215,10 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 7,
-                ClientId::Senpi => 6,
-                ClientId::Omp => 5,
-                _ => 3,
+                ClientId::Pi => 8,
+                ClientId::Senpi => 7,
+                ClientId::Omp => 6,
+                _ => 4,
             };
             assert_eq!(
                 current.parser_version,
@@ -9263,10 +9266,10 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 5,
-                ClientId::Senpi => 4,
-                ClientId::Omp => 3,
-                _ => 1,
+                ClientId::Pi => 6,
+                ClientId::Senpi => 5,
+                ClientId::Omp => 4,
+                _ => 2,
             };
             assert_eq!(
                 current.parser_version,
@@ -9314,10 +9317,10 @@ mod tests {
         ] {
             let current = CacheIdentity::for_client(client);
             let expected_diff = match client {
-                ClientId::Pi => 6,
-                ClientId::Senpi => 5,
-                ClientId::Omp => 4,
-                _ => 2,
+                ClientId::Pi => 7,
+                ClientId::Senpi => 6,
+                ClientId::Omp => 5,
+                _ => 3,
             };
             assert_eq!(
                 current.parser_version,
@@ -9361,7 +9364,7 @@ mod tests {
         );
         let fingerprint = SourceFingerprint::from_path(source.path()).unwrap();
         let current = CacheIdentity::for_client(ClientId::Omp);
-        assert_eq!(current.parser_version, 9);
+        assert_eq!(current.parser_version, 10);
         let previous = CacheIdentity {
             namespace: current.namespace,
             parser_version: 7,
@@ -9393,7 +9396,7 @@ mod tests {
                 b"{\"type\":\"session\",\"version\":3,\"id\":\"root\",\"cwd\":\"/tmp/project\"}\n{\"type\":\"message\",\"id\":\"valid\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"usage\":{\"input\":20,\"output\":8}}}\n".as_slice(),
                 "stale-prime-v3",
                 "anthropic",
-                9,
+                10,
             ),
             (
                 ClientId::Reasonix,
@@ -9972,7 +9975,7 @@ mod tests {
     fn test_opencode_path_identity_parser_version_invalidates_v2_entries() {
         // An id-less JSON file does not change on disk when its fallback key
         // becomes path-scoped, so only this bump retires the colliding v2 key.
-        assert_eq!(parser_version(ClientId::OpenCode), 4);
+        assert_eq!(parser_version(ClientId::OpenCode), 5);
     }
 
     #[test]
@@ -9990,7 +9993,7 @@ mod tests {
         .unwrap();
 
         let current_identity = CacheIdentity::for_client(ClientId::OpenCode);
-        assert_eq!(current_identity.parser_version, 4);
+        assert_eq!(current_identity.parser_version, 5);
         let stale_identity = CacheIdentity {
             namespace: current_identity.namespace,
             parser_version: 2,
@@ -10057,7 +10060,7 @@ mod tests {
 
         let warm = SourceMessageCache::load();
         let cached = warm.get(current_identity, &source).unwrap();
-        assert_eq!(cached.parser_version, 4);
+        assert_eq!(cached.parser_version, 5);
         assert_eq!(cached.messages, rebuilt);
     }
 
@@ -12511,7 +12514,7 @@ mod tests {
             (
                 "opencode schema",
                 &[
-                    (ClientId::OpenCode, 3),
+                    (ClientId::OpenCode, 4),
                     (ClientId::MiMoCode, 5),
                     (ClientId::MiMoDesktop, 5),
                     (ClientId::Kilo, 1),
@@ -13268,7 +13271,7 @@ mod tests {
             SourceFingerprint::check_fx_path_samples_only(&usage_path, Some(&legacy)),
             Some(FingerprintStatus::Changed(_))
         ));
-        assert_eq!(parser_version(ClientId::Fx), 5);
+        assert_eq!(parser_version(ClientId::Fx), 6);
     }
 
     #[test]
@@ -13279,9 +13282,10 @@ mod tests {
         // this bump discards the v1 rows still holding the authoritative zero.
         // Generation 3 also rebuilds v2 rows missing the prefixed raw model key,
         // generation 4 reparses native logs that previously failed on `null`
-        // token fields, and generation 5 attributes native logs to paired
-        // `model_call` models instead of `fx-unknown`.
-        assert_eq!(parser_version(ClientId::Fx), 5);
+        // token fields, generation 5 attributes native logs to paired
+        // `model_call` models instead of `fx-unknown`, and generation 6
+        // prefers non-blank served/routed/response model fields over aliases.
+        assert_eq!(parser_version(ClientId::Fx), 6);
     }
 
     #[test]

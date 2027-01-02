@@ -31,6 +31,24 @@ struct CodeafUsageRecord {
     #[serde(default)]
     id: Option<String>,
     model: String,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     #[serde(default, rename = "in")]
     in_tokens: Option<i64>,
     #[serde(default)]
@@ -78,7 +96,12 @@ pub fn parse_codeaf_file(path: &Path) -> Vec<UnifiedMessage> {
             if timestamp <= 0 {
                 return None;
             }
-            let model = record.model.trim();
+            let model = super::utils::resolve_routed_model_override(
+                record.served_model.as_deref(),
+                record.routed_model.as_deref(),
+                record.response_model.as_deref(),
+            )
+            .unwrap_or_else(|| record.model.trim());
             if model.is_empty() {
                 return None;
             }

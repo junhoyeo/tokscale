@@ -50,6 +50,24 @@ struct HindsightRecord {
     provider: String,
     #[serde(default)]
     model: String,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     #[serde(default)]
     operation: Option<String>,
     #[serde(default)]
@@ -168,9 +186,17 @@ pub fn parse_hindsight_file(path: &Path) -> Vec<UnifiedMessage> {
 
             let dedup_key = format!("hindsight:{}", record.id);
 
+            let model = super::utils::resolve_routed_model_override(
+                record.served_model.as_deref(),
+                record.routed_model.as_deref(),
+                record.response_model.as_deref(),
+            )
+            .map(str::to_string)
+            .unwrap_or(record.model);
+
             let mut message = UnifiedMessage::new_with_dedup(
                 "hindsight",
-                record.model,
+                model,
                 record.provider.clone(),
                 session_id,
                 timestamp,

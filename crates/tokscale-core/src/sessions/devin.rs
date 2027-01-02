@@ -109,6 +109,24 @@ struct DevinCliSessionMeta {
     working_directory: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -127,11 +145,18 @@ impl DevinCliSessionMeta {
     }
 
     fn effective_model(&self) -> Option<String> {
-        self.model
-            .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-            .map(str::to_string)
+        super::utils::resolve_routed_model_override(
+            self.served_model.as_deref(),
+            self.routed_model.as_deref(),
+            self.response_model.as_deref(),
+        )
+        .or_else(|| {
+            self.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+        })
+        .map(str::to_string)
     }
 
     fn effective_title(&self) -> Option<String> {

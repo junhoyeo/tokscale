@@ -123,11 +123,16 @@ pub fn parse_mcode_file(path: &Path) -> Vec<UnifiedMessage> {
                 else {
                     continue;
                 };
-                let Some(model_id) = model
-                    .get("modelId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|model| !model.is_empty())
+                let Some(model_id) = super::utils::value_routed_model(model)
+                    .or_else(|| super::utils::value_routed_model(result))
+                    .or_else(|| super::utils::value_routed_model(&value))
+                    .or_else(|| {
+                        model
+                            .get("modelId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|model| !model.is_empty())
+                    })
                 else {
                     continue;
                 };

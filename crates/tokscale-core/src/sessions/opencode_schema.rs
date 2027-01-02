@@ -17,8 +17,8 @@
 //! opposite of the point.
 
 use super::utils::{
-    open_readonly_sqlite_snapshot, sqlite_for_each_row_on, sqlite_for_each_row_on_with_params,
-    SqliteScan,
+    deserialize_optional_string, open_readonly_sqlite_snapshot, resolve_routed_model_override,
+    sqlite_for_each_row_on, sqlite_for_each_row_on_with_params, SqliteScan,
 };
 use super::{
     normalize_opencode_agent_name, normalize_workspace_key, workspace_label_from_key,
@@ -77,6 +77,24 @@ pub struct OpenCodeSchemaMessage {
     pub role: Option<String>,
     #[serde(rename = "modelID", default)]
     pub model_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     #[serde(rename = "providerID", default)]
     pub provider_id: Option<String>,
     /// OpenCode v2 nests model + provider under a `model` object.
@@ -92,11 +110,32 @@ pub struct OpenCodeSchemaMessage {
 }
 
 impl OpenCodeSchemaMessage {
-    /// Resolve the model id from the top-level v1 field or the nested v2
-    /// `model.id`, preferring the explicit top-level value when both exist.
+    /// Resolve a concrete served/routed model id carried on the top-level
+    /// message, ignoring blank values so callers fall back cleanly to `modelID`.
+    pub(crate) fn resolve_routed_model_id(&self) -> Option<String> {
+        resolve_routed_model_override(
+            self.served_model.as_deref(),
+            self.routed_model.as_deref(),
+            self.response_model.as_deref(),
+        )
+        .map(str::to_string)
+    }
+
+    /// Resolve the model id, preferring concrete served/routed model fields
+    /// over the requested `modelID` or nested v2 `model.id`.
     pub(crate) fn resolve_model_id(&self) -> Option<String> {
-        self.model_id
-            .clone()
+        self.resolve_routed_model_id()
+            .or_else(|| {
+                self.model.as_ref().and_then(|m| {
+                    resolve_routed_model_override(
+                        m.served_model.as_deref(),
+                        m.routed_model.as_deref(),
+                        m.response_model.as_deref(),
+                    )
+                    .map(str::to_string)
+                })
+            })
+            .or_else(|| self.model_id.clone())
             .or_else(|| self.model.as_ref().and_then(|m| m.id.clone()))
     }
 
@@ -126,6 +165,24 @@ impl OpenCodeSchemaMessage {
 pub struct OpenCodeSchemaModel {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    pub served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    pub routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    pub response_model: Option<String>,
     #[serde(rename = "providerID", default)]
     pub provider_id: Option<String>,
 }
@@ -2226,5 +2283,34 @@ mod snapshot_tests {
             150,
             "the test writer must commit the replacement turn"
         );
+    }
+
+    #[test]
+    fn routed_and_served_models_override_router_alias() {
+        let cases = [
+            (
+                r#"{"role":"assistant","modelID":"router-alias","served_model":"thinkingmachines/inkling-2-small","routed_model":null,"providerID":"router","tokens":{"input":10,"output":5,"cache":{"read":0,"write":0}},"time":{"created":1700000000000.0}}"#,
+                Some("thinkingmachines/inkling-2-small"),
+            ),
+            (
+                r#"{"role":"assistant","modelID":"auto","served_model":"   ","routedModel":"nvidia/nemotron-3.5-lightning","providerID":"router","tokens":{"input":10,"output":5,"cache":{"read":0,"write":0}},"time":{"created":1700000000000.0}}"#,
+                Some("nvidia/nemotron-3.5-lightning"),
+            ),
+            (
+                r#"{"model":{"id":"auto","servedModel":"poolside/laguna-xs-2.1","providerID":"router"},"tokens":{"input":10,"output":5,"cache":{"read":0,"write":0}},"time":{"created":1700000000000.0}}"#,
+                Some("poolside/laguna-xs-2.1"),
+            ),
+            (
+                r#"{"role":"assistant","modelID":"claude-sonnet-4","served_model":"","routed_model":null,"responseModel":"   ","providerID":"anthropic","tokens":{"input":10,"output":5,"cache":{"read":0,"write":0}},"time":{"created":1700000000000.0}}"#,
+                Some("claude-sonnet-4"),
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let msg: OpenCodeSchemaMessage = serde_json::from_str(raw).unwrap();
+            assert_eq!(msg.resolve_model_id().as_deref(), expected);
+            let accepted = accepted_schema_usage(&msg, &OpenCodeSchemaConfig::opencode()).unwrap();
+            assert_eq!(accepted.model_id.as_str(), expected.unwrap());
+        }
     }
 }

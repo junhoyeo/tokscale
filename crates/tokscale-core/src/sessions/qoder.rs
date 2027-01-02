@@ -1212,11 +1212,14 @@ pub fn parse_qoder_file_with_migration_ledger(
                 if usage.is_none() && native_prompt.is_none() {
                     return;
                 }
-                let raw_model_candidate = data
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty());
+                let raw_model_candidate = super::utils::value_routed_model(data)
+                    .or_else(|| super::utils::value_routed_model(&value))
+                    .or_else(|| {
+                        data.get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                    });
 
                 let raw_model = match raw_model_candidate {
                     Some(m) if !m.eq_ignore_ascii_case("auto") => m,
@@ -1326,11 +1329,16 @@ pub fn parse_qoder_file_with_migration_ledger(
 
                 let message_val = value.get("message");
                 let raw_model_opt = message_val
-                    .and_then(|m| m.get("model"))
-                    .or_else(|| value.get("model"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                    .and_then(super::utils::value_routed_model)
+                    .or_else(|| super::utils::value_routed_model(&value))
+                    .or_else(|| {
+                        message_val
+                            .and_then(|m| m.get("model"))
+                            .or_else(|| value.get("model"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
 
                 if let Some(m) = raw_model_opt {
                     if is_synthetic_placeholder_model(m) {

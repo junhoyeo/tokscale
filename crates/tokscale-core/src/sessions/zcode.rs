@@ -38,6 +38,24 @@ struct ZcodeEntry {
     #[serde(default)]
     token_usage: Option<ZcodeUsage>,
     model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "servedModel"
+    )]
+    served_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "routedModel"
+    )]
+    routed_model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::utils::deserialize_optional_string",
+        alias = "responseModel"
+    )]
+    response_model: Option<String>,
     timestamp: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
@@ -134,7 +152,13 @@ pub fn parse_zcode_file(path: &Path) -> Vec<UnifiedMessage> {
         // model in effect at that point in the transcript. When the user
         // switches models mid-session, later messages must not be priced under
         // the first model.
-        if let Some(m) = entry.model.as_deref().filter(|m| !m.is_empty()) {
+        if let Some(m) = super::utils::resolve_routed_model_override(
+            entry.served_model.as_deref(),
+            entry.routed_model.as_deref(),
+            entry.response_model.as_deref(),
+        )
+        .or_else(|| entry.model.as_deref().filter(|m| !m.is_empty()))
+        {
             model_id = Some(canonicalize_model(m));
         }
 

@@ -176,10 +176,15 @@ fn parse_thread_row(db_path: &Path, row: ZedThreadRow) -> Option<ThreadSnapshot>
         _ => return None,
     };
 
-    let model_id = model.get("model")?.as_str()?.trim();
-    if model_id.is_empty() {
-        return None;
-    }
+    let model_id = super::utils::value_routed_model(model)
+        .or_else(|| super::utils::value_routed_model(&thread))
+        .or_else(|| {
+            model
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        })?;
 
     let subscribed = provider == OPENAI_SUBSCRIBED_PROVIDER;
     let (tokens, message_count) = thread_usage(&thread, subscribed)?;

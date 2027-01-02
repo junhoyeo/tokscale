@@ -58,9 +58,8 @@ pub fn parse_opencodereview_file(path: &Path) -> Vec<UnifiedMessage> {
         let explicit_timestamp = value.get("timestamp").and_then(parse_timestamp_value);
         let recorded_timestamp = explicit_timestamp.unwrap_or(fallback_timestamp);
 
-        let model_raw = value
-            .get("model")
-            .and_then(Value::as_str)
+        let model_raw = super::utils::value_routed_model(&value)
+            .or_else(|| value.get("model").and_then(Value::as_str))
             .unwrap_or("unknown");
         let model_id = pricing::aliases::resolve_alias(model_raw)
             .unwrap_or(model_raw)
