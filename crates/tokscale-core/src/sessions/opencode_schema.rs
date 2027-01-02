@@ -318,8 +318,10 @@ impl OpenCodeSchemaConfig {
         }
     }
 
-    /// Kilo reads a single `message` table and has no duplicate sources, so it
-    /// keeps neither fingerprints nor workspace/duration metadata.
+    /// Kilo reads a single `message` table and keeps no workspace/duration
+    /// metadata. A fork copies the source session's assistant messages under
+    /// new ids with their tokens and times intact, so those copies collapse by
+    /// fingerprint as OpenCode's do.
     pub(crate) const fn kilo(fallback_timestamp: i64) -> Self {
         Self {
             query_groups: KILO_QUERY_GROUPS,
@@ -332,7 +334,6 @@ impl OpenCodeSchemaConfig {
             record_duration: false,
             cost_provenance: CostProvenance::Never,
             capture_workspace: false,
-            dedup: DedupMode::Off,
             ..Self::base("kilo")
         }
     }
@@ -620,6 +621,10 @@ const MICODE_QUERY_GROUPS: &[&[&str]] = &[MICODE_QUERIES];
 /// merely spells its provider and model `legacy` while carrying real usage is
 /// somebody's actual spend and must survive. The `_` in the session prefix is
 /// escaped because it is a SQLite `LIKE` wildcard.
+///
+/// Rows are read in message-id order. Kilo ids ascend with creation time and
+/// a fork gives each copy a fresh id, so a source message is always read
+/// before its copies and the fingerprint merge keeps the source session.
 const KILO_QUERIES: &[&str] = &[r#"
         SELECT m.id, m.session_id, m.data, NULL AS workspace_root, NULL AS session_title, 1 AS eligible
         FROM message m
@@ -637,6 +642,7 @@ const KILO_QUERIES: &[&str] = &[r#"
             AND IFNULL(json_extract(m.data, '$.tokens.cache.read'), 0) = 0
             AND IFNULL(json_extract(m.data, '$.tokens.cache.write'), 0) = 0
           )
+        ORDER BY m.id
     "#];
 
 const KILO_QUERY_GROUPS: &[&[&str]] = &[KILO_QUERIES];
@@ -1085,7 +1091,13 @@ impl SchemaAccumulator {
             reasoning,
             cache_read,
             cache_write,
-            cost_bits: cost.to_bits(),
+            // A client whose costs are always re-derived gives the stored cost
+            // no weight, and Kilo zeroes it on the copies a fork writes.
+            cost_bits: if cfg.cost_provenance == CostProvenance::Never {
+                0
+            } else {
+                cost.to_bits()
+            },
             agent: agent.map(crate::sessions::SharedStr::from),
             surface: surface.map(crate::sessions::SharedStr::from),
         };
