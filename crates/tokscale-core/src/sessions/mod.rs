@@ -68,6 +68,7 @@ pub mod raven;
 pub mod reasonix;
 pub mod roocode;
 pub mod senpi;
+pub mod stepcode;
 pub mod synthetic;
 pub(crate) mod tencent_buddy;
 pub mod trae;

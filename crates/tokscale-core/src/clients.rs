@@ -4,6 +4,7 @@ pub enum PathRoot {
     GeminiHome,
     ReasonixHome,
     EmpryoConfig,
+    StepCodeAgent,
     XdgData,
     Config,
     /// The per-user application data directory, resolved via the `dirs` crate:
@@ -147,6 +148,7 @@ impl PathRoot {
                 }
             }
             PathRoot::EmpryoConfig => empryo_config_dir(home_dir, use_env_roots),
+            PathRoot::StepCodeAgent => stepcode_agent_dir(home_dir, use_env_roots),
             PathRoot::XdgData => {
                 if use_env_roots {
                     std::env::var("XDG_DATA_HOME")
@@ -220,6 +222,80 @@ impl PathRoot {
     pub fn resolve(&self, home_dir: &str) -> String {
         self.resolve_with_env_strategy(home_dir, true)
     }
+}
+
+/// Join `segments` onto `base` with Node `path.join` semantics: collapse `.`
+/// and `..` without crossing filesystem roots, and keep leading slashes on
+/// joined segments relative to `base`.
+fn stepcode_join_under(base: &str, segments: &[&str]) -> String {
+    let mut out = std::path::PathBuf::new();
+    let push_part = |out: &mut std::path::PathBuf, part: &str, allow_root: bool| {
+        for comp in std::path::Path::new(part).components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if matches!(
+                        out.components().next_back(),
+                        Some(std::path::Component::Normal(_))
+                    ) {
+                        out.pop();
+                    } else if !out.is_absolute() {
+                        out.push(comp);
+                    }
+                }
+                std::path::Component::Prefix(_) | std::path::Component::RootDir if allow_root => {
+                    out.push(comp);
+                }
+                std::path::Component::Normal(n) => out.push(n),
+                _ => {}
+            }
+        }
+    };
+    push_part(&mut out, base, true);
+    for seg in segments {
+        push_part(&mut out, seg, false);
+    }
+    out.to_string_lossy().into_owned()
+}
+
+fn stepcode_expand_env_dir(var: &str, home_dir: &str) -> Option<String> {
+    let raw = std::env::var(var).ok()?;
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value == "~" {
+        return Some(stepcode_join_under(home_dir, &[]));
+    }
+    if let Some(rel) = value
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| value.strip_prefix("~\\")).flatten())
+    {
+        return Some(stepcode_join_under(home_dir, &[rel]));
+    }
+    // Reject relative overrides (and drive-less `/foo` on Windows).
+    std::path::Path::new(value)
+        .is_absolute()
+        .then(|| stepcode_join_under(value, &[]))
+}
+
+fn stepcode_agent_dir(home_dir: &str, use_env_roots: bool) -> String {
+    if use_env_roots {
+        if let Some(dir) = stepcode_expand_env_dir("STEP_CODING_AGENT_DIR", home_dir) {
+            return dir;
+        }
+        if let Some(cfg) = std::env::var("STEPCODE_CONFIG_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            return stepcode_join_under(home_dir, &[cfg.trim(), "agent"]);
+        }
+    }
+    join_home(home_dir, ".stepcode/agent")
+}
+
+pub(crate) fn resolve_stepcode_session_dir_override(home_dir: &str) -> Option<String> {
+    stepcode_expand_env_dir("STEP_CODING_AGENT_SESSION_DIR", home_dir)
 }
 
 fn empryo_config_dir(home_dir: &str, use_env_roots: bool) -> String {
@@ -1325,6 +1401,17 @@ define_clients!(
         parse_local: true,
         // Endpoint receipts can repeat usage already logged by agent clients.
         submit_default: false
+    },
+    StepCode = 68 => {
+        id: "stepcode",
+        display: "Step Code",
+        logo: Some("https://github.com/stepfun-ai.png"),
+        root: PathRoot::StepCodeAgent,
+        relative: "sessions",
+        pattern: "*.jsonl",
+        headless: false,
+        parse_local: true,
+        submit_default: true
     }
 );
 

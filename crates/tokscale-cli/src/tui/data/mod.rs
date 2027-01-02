@@ -2438,6 +2438,7 @@ mod tests {
         assert_eq!(clients[65], ClientId::FactoryCloud);
         assert_eq!(clients[66], ClientId::Codeaf);
         assert_eq!(clients[67], ClientId::Vllm);
+        assert_eq!(clients[68], ClientId::StepCode);
     }
 
     #[test]
@@ -2511,6 +2512,7 @@ mod tests {
             "Factory Cloud",
             "Code AF",
             "vLLM",
+            "Step Code",
         ];
 
         assert_eq!(expected.len(), ClientId::COUNT);
@@ -2574,6 +2576,7 @@ mod tests {
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Qoder), 'Q');
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Codeaf), '&');
         assert_eq!(crate::tui::client_ui::hotkey(ClientId::Vllm), '^');
+        assert_eq!(crate::tui::client_ui::hotkey(ClientId::StepCode), '*');
     }
 
     #[test]
@@ -2734,6 +2737,10 @@ mod tests {
         assert_eq!(
             crate::tui::client_ui::from_hotkey('^'),
             Some(ClientId::Vllm)
+        );
+        assert_eq!(
+            crate::tui::client_ui::from_hotkey('*'),
+            Some(ClientId::StepCode)
         );
     }
 

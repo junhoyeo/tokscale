@@ -1426,6 +1426,18 @@ pub fn built_in_extra_scan_paths_for(
         ));
     }
 
+    if use_env_roots && enabled.contains(&ClientId::StepCode) {
+        // Desktop writes `<agentDir>/sessions` even when CLI sets `STEP_CODING_AGENT_SESSION_DIR`.
+        if let Some(root) = crate::clients::resolve_stepcode_session_dir_override(home_dir) {
+            let primary = ClientId::StepCode
+                .data()
+                .resolve_path_with_env_strategy(home_dir, use_env_roots);
+            if root != primary && !(cfg!(windows) && root.eq_ignore_ascii_case(&primary)) {
+                paths.push((ClientId::StepCode, PathBuf::from(root)));
+            }
+        }
+    }
+
     if enabled.contains(&ClientId::Senpi) {
         // The user layer applies to every project that does not override it,
         // so it is read once rather than per discovered project.
@@ -10770,6 +10782,78 @@ mod tests {
         assert_eq!(result.get(ClientId::Gjc).len(), 1);
 
         restore_env("GJC_CODING_AGENT_DIR", previous);
+    }
+
+    #[test]
+    #[serial]
+    fn stepcode_discovery_respects_env_overrides_node_join_and_explicit_home() {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let touch = |rel: &str| {
+            let f = root.path().join(rel);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            File::create(&f).unwrap();
+            f
+        };
+        let (default, configured, shared, agent, custom, extra) = (
+            touch("home/.stepcode/agent/sessions/--p--/default.jsonl"),
+            touch("home/alt/agent/sessions/--p--/desktop.jsonl"),
+            touch("shared/agent/sessions/--p--/sibling.jsonl"),
+            touch("home/inst/sessions/--p--/desktop.jsonl"),
+            touch("home/custom/cli.jsonl"),
+            touch("home/extra/extra.jsonl"),
+        );
+        let mut env = EnvGuard::capture(&[
+            "STEP_CODING_AGENT_DIR",
+            "STEPCODE_CONFIG_DIR",
+            "STEP_CODING_AGENT_SESSION_DIR",
+            "TOKSCALE_EXTRA_DIRS",
+        ]);
+        env.remove("TOKSCALE_EXTRA_DIRS");
+        env.remove("STEP_CODING_AGENT_DIR");
+        env.set("STEPCODE_CONFIG_DIR", " /alt ");
+        env.set("STEP_CODING_AGENT_SESSION_DIR", "relative-ignored");
+
+        let home_str = home.to_str().unwrap();
+        let scan = |use_env, settings: &ScannerSettings| -> HashSet<PathBuf> {
+            scan_all_clients_with_scanner_settings(
+                home_str,
+                &["stepcode".into()],
+                use_env,
+                settings,
+            )
+            .get(ClientId::StepCode)
+            .iter()
+            .cloned()
+            .collect()
+        };
+        let empty = ScannerSettings::default();
+        assert_eq!(scan(true, &empty), HashSet::from([configured.clone()]));
+        env.set("STEPCODE_CONFIG_DIR", "../shared");
+        assert_eq!(scan(true, &empty), HashSet::from([shared]));
+        env.set("STEPCODE_CONFIG_DIR", " /alt ");
+        env.set("STEP_CODING_AGENT_SESSION_DIR", home.join("custom"));
+        assert_eq!(
+            scan(true, &empty),
+            HashSet::from([configured, custom.clone()])
+        );
+        env.set("STEP_CODING_AGENT_DIR", "~//inst");
+        assert_eq!(scan(true, &empty), HashSet::from([agent.clone(), custom]));
+        env.set("STEP_CODING_AGENT_SESSION_DIR", home.join("inst/sessions"));
+        assert_eq!(scan(true, &empty), HashSet::from([agent]));
+        assert!(built_in_extra_scan_paths_for(
+            home_str,
+            &HashSet::from([ClientId::StepCode]),
+            true
+        )
+        .is_empty());
+        assert_eq!(scan(false, &empty), HashSet::from([default.clone()]));
+
+        let mut settings = ScannerSettings::default();
+        settings
+            .extra_scan_paths
+            .insert("stepcode".into(), vec![home.join("extra")]);
+        assert_eq!(scan(false, &settings), HashSet::from([default, extra]));
     }
 
     #[test]

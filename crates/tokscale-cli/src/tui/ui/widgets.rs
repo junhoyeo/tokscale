@@ -938,7 +938,8 @@ pub fn get_client_color(client: &str) -> Color {
         "devin-cloud" => Color::Rgb(148, 163, 184), // #94A3B8 Devin slate
         "factory-cloud" => Color::Rgb(16, 185, 129), // #10b981 Factory green
         "raven" => Color::Rgb(99, 102, 241),
-        _ => Color::Rgb(136, 136, 136), // #888888
+        "stepcode" => Color::Rgb(79, 168, 255), // #4FA8FF Step Code blue (step-blue theme accent)
+        _ => Color::Rgb(136, 136, 136),         // #888888
     }
 }
 
