@@ -8927,6 +8927,74 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn test_qwen_v3_cache_of_branch_transcript_is_reparsed() {
+        let temp_home = TempDir::new().unwrap();
+        let _env = sandbox_cache_env(temp_home.path());
+
+        // A `/branch` transcript: one record copied from the source session
+        // and one the branch wrote itself.
+        let chats = temp_home.path().join(".qwen/projects/proj/chats");
+        fs::create_dir_all(&chats).unwrap();
+        let path = chats.join("branch.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                r#"{"uuid": "u1", "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:24:56.857Z", "sessionId": "branch", "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 20}, "forkedFrom": {"sessionId": "source", "messageUuid": "u1"}}"#,
+                "\n",
+                r#"{"uuid": "u2", "type": "assistant", "model": "qwen3-coder-plus", "timestamp": "2026-02-23T14:30:00.000Z", "sessionId": "branch", "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 60}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        // Seed the entry a v3 scan left for the unchanged file, which still
+        // holds the copied record.
+        let stale_rows = [(0, 100, 20), (1, 500, 60)]
+            .into_iter()
+            .map(|(index, input, output)| {
+                crate::sessions::UnifiedMessage::new_with_dedup(
+                    "qwen",
+                    "qwen3-coder-plus",
+                    "qwen",
+                    "branch",
+                    0,
+                    crate::TokenBreakdown {
+                        input,
+                        output,
+                        ..Default::default()
+                    },
+                    0.0,
+                    Some(format!("qwen:branch:{index}")),
+                )
+            })
+            .collect();
+        let mut cache = SourceMessageCache::load();
+        cache.insert(CachedSourceEntry::new(
+            CacheIdentity::for_client_at_version(ClientId::Qwen, 3),
+            &path,
+            SourceFingerprint::from_path(&path).unwrap(),
+            stale_rows,
+            Vec::new(),
+            None,
+        ));
+        cache.save_if_dirty();
+        drop(cache);
+
+        assert!(
+            SourceMessageCache::load()
+                .get(CacheIdentity::for_client(ClientId::Qwen), &path)
+                .is_none(),
+            "a v3-cached Qwen entry must be invalidated by the v4 parser version"
+        );
+
+        let messages = crate::sessions::qwen::parse_qwen_file(&path);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].tokens.input, 500);
+        assert_eq!(messages[0].tokens.output, 60);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn test_kimi_current_cache_reused_with_current_workspace_metadata() {
         let cache_home = TempDir::new().unwrap();
         let source_home = TempDir::new().unwrap();
