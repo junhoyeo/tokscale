@@ -2845,6 +2845,7 @@ fn parser_version(client: ClientId) -> u32 {
         // v2: model path sanitization and distinct prefix-cache write tokens.
         // v3: reject one-character names derived from filesystem paths.
         ClientId::Vllm => 3,
+        ClientId::StepCode => 1,
         // Shared-family members are versioned by `SHARED_PARSER_FAMILIES`
         // through the roster lookup at the top of this function. Listing
         // them here keeps the match exhaustive at compile time; reaching

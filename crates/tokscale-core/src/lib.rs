@@ -5069,6 +5069,16 @@ fn parse_all_messages_streaming<S: MessageSink>(
         }
     }
 
+    parse_cached_lane_deduped(
+        &scan_result,
+        &mut source_cache,
+        pricing,
+        &mut all_messages,
+        &machine_labeler,
+        ClientId::StepCode,
+        sessions::stepcode::parse_stepcode_file,
+    );
+
     // Senpi and Omp share the Pi record format and its fork-copy behavior
     // (#1306); dedup the same way as the Pi lane.
     parse_cached_lane_deduped(
@@ -9354,6 +9364,23 @@ pub fn parse_local_clients_with_codex_rollouts(
     });
     counts.set(ClientId::Reasonix, reasonix_count);
     messages.extend(reasonix_msgs);
+
+    let stepcode_msgs_raw: Vec<UnifiedMessage> = scan_result
+        .get(ClientId::StepCode)
+        .par_iter()
+        .flat_map(|path| sessions::stepcode::parse_stepcode_file(path))
+        .collect();
+    let mut stepcode_seen: HashSet<String> = HashSet::new();
+    let stepcode_msgs: Vec<ParsedMessage> = stepcode_msgs_raw
+        .into_iter()
+        .filter(|message| should_keep_deduped_message(&mut stepcode_seen, message))
+        .map(|message| unified_to_parsed(&message))
+        .collect();
+    counts.set(
+        ClientId::StepCode,
+        summed_parsed_message_count(&stepcode_msgs),
+    );
+    messages.extend(stepcode_msgs);
 
     let senpi_msgs_raw: Vec<UnifiedMessage> = scan_result
         .get(ClientId::Senpi)
@@ -17437,6 +17464,128 @@ mod tests {
             1,
             "warm cache hit must not invoke the Cursor parser again"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_stepcode_lane_cache_dedup_pricing_and_local_parity() {
+        let (cache_home, source_home) = (
+            tempfile::TempDir::new().unwrap(),
+            tempfile::TempDir::new().unwrap(),
+        );
+        let _cache_env = redirect_cache_home(cache_home.path());
+        let logs = source_home.path().join(".stepcode/agent/sessions/--p--");
+        std::fs::create_dir_all(&logs).unwrap();
+        let m1 = r#"{"type":"message","id":"m1","timestamp":"2026-12-01T00:01:00Z","message":{"role":"assistant","model":"claude-test-alpha","provider":"anthropic","usage":{"input":100,"output":60,"cacheRead":30,"cacheWrite":10,"cacheWrite1h":4,"reasoning":20,"cost":{"total":0.0}}}}"#;
+        let aux = r#"{"type":"compaction","id":"c1","timestamp":"2026-12-01T00:02:00Z","usage":{"input":20,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.99}}}"#;
+        let m2 = r#"{"type":"message","id":"m2","timestamp":"2026-12-01T00:03:00Z","message":{"role":"assistant","model":"unlisted-xyz-999","usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.5}}}}"#;
+        let fork = logs.join("2026-12-01T00-00-00Z_fork.jsonl");
+        let fork_head = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"fork\",\"cwd\":\"/f\"}}\n{m1}\n{m2}\n{{\"type\":\"custom\",\"customType\":\"step.usage_lineage\",\"id\":\"l0\",\"data\":{{\"version\":1,\"sessionId\":\"fork\",\"origins\":{{\"m1\":{{\"sessionId\":\"p\",\"cwd\":\"/p\",\"role\":\"user\"}}}}}}}}\n"
+        );
+        std::fs::write(
+            logs.join("2026-12-01T01-00-00Z_parent.jsonl"),
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"p\",\"cwd\":\"/p\"}}\n{m1}\n{aux}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &fork,
+            format!("{fork_head}{{\"type\":\"message\",\"id\":\"m3\""),
+        )
+        .unwrap();
+
+        let alpha = pricing::ModelPricing {
+            input_cost_per_token: Some(0.001),
+            output_cost_per_token: Some(0.002),
+            cache_read_input_token_cost: Some(0.0001),
+            cache_creation_input_token_cost: Some(0.00125),
+            cache_creation_input_token_cost_above_1hr: Some(0.002),
+            ..Default::default()
+        };
+        let decoy = pricing::ModelPricing {
+            input_cost_per_token: Some(1.0),
+            output_cost_per_token: Some(1.0),
+            ..Default::default()
+        };
+        let pricing = pricing::PricingService::new(
+            HashMap::from([
+                ("anthropic/claude-test-alpha".into(), alpha),
+                ("vendor/text-summaries".into(), decoy),
+            ]),
+            HashMap::new(),
+        );
+        let (home, clients) = (
+            source_home.path().to_str().unwrap(),
+            ["stepcode".to_string()],
+        );
+        let scan = || parse_all_messages_with_pricing(home, &clients, Some(&pricing));
+        let total = |ms: &[UnifiedMessage]| ms.iter().map(|m| m.tokens.total()).sum::<i64>();
+        let cold = scan();
+        assert_eq!(
+            (
+                cold.len(),
+                total(&cold),
+                cold.iter().map(|m| m.message_count).sum::<i32>()
+            ),
+            (3, 240, 3)
+        );
+        let priced = cold
+            .iter()
+            .find(|m| m.model_id == "claude-test-alpha")
+            .unwrap();
+        // 100*0.001 + 60*0.002 + 30*0.0001 + 6*0.00125 + 4*0.002 = 0.2385
+        assert!((priced.cost - 0.2385).abs() < 1e-9);
+        assert_eq!(
+            (
+                priced.cost_source,
+                priced.session_id.as_str(),
+                priced.workspace_key.as_deref()
+            ),
+            (crate::CostSource::Estimated, "p", Some("/p"))
+        );
+        assert!(cold
+            .iter()
+            .filter(|m| m.model_id != "claude-test-alpha")
+            .all(|m| m.cost == 0.0 && m.cost_source == crate::CostSource::Unknown));
+        assert!(message_cache::SourceMessageCache::load()
+            .get(
+                message_cache::CacheIdentity::for_client(ClientId::StepCode),
+                &fork
+            )
+            .is_some());
+        assert_eq!(scan(), cold);
+
+        let local = parse_local_clients(LocalParseOptions {
+            home_dir: Some(home.into()),
+            clients: Some(clients.to_vec()),
+            use_env_roots: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            (
+                local.messages.len(),
+                local.counts.get(ClientId::StepCode),
+                local
+                    .messages
+                    .iter()
+                    .map(|m| m.input + m.output + m.cache_read + m.cache_write)
+                    .sum::<i64>(),
+            ),
+            (3, 3, 240)
+        );
+        assert!(parse_all_messages_with_pricing(
+            home,
+            &["pi".into(), "senpi".into()],
+            Some(&pricing)
+        )
+        .is_empty());
+
+        let m3 = r#"{"type":"message","id":"m3","timestamp":"2026-12-01T00:04:00Z","message":{"role":"assistant","model":"unlisted-xyz-999","usage":{"input":7,"output":3,"cacheRead":0,"cacheWrite":0}}}"#;
+        std::fs::write(&fork, format!("{fork_head}{m3}\n")).unwrap();
+        assert_eq!(total(&scan()), 250);
     }
 
     #[test]

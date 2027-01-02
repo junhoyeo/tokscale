@@ -449,6 +449,14 @@
       "source": ".github/assets/client-codeaf.png",
       "readme_row": "Code AF",
       "retrieved": "2026-12-29"
+    },
+    "gh-stepfun-ai.webp": {
+      "clients": [
+        "stepcode"
+      ],
+      "source": "https://github.com/stepfun-ai.png",
+      "readme_row": "Step Code",
+      "retrieved": "2027-01-01"
     }
   }
 }

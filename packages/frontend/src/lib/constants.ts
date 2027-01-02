@@ -97,6 +97,7 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   empryo: "Empryo",
   codeaf: "Code AF",
   vllm: "vLLM",
+  stepcode: "Step Code",
 };
 
 // Client logos from GitHub CDN (public repo)
@@ -178,6 +179,7 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
   empryo: `${GITHUB_CDN_BASE}/client-empryo.png`,
   codeaf: `${GITHUB_CDN_BASE}/client-codeaf.png`,
   vllm: "https://github.com/vllm-project.png",
+  stepcode: "https://github.com/stepfun-ai.png",
 };
 
 export const SOURCE_COLORS: Record<ClientType, string> = {
@@ -253,6 +255,7 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   // Code AF: a burnt orange that stays legible on both paper themes.
   codeaf: "#C2410C",
   vllm: "#0874B9",
+  stepcode: "#4FA8FF",
 };
 
 // Derived values
